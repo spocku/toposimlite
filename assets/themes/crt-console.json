@@ -32,6 +32,6 @@
   "ramp": ["#1b0a02", "#ff4d2e", "#ff8c1a", "#ffd35a"],
   "effects": {
     "scanlines": 0, "mesh": 0, "glow": 0, "band": 0, "tube": 0,
-    "grain": 0.055, "sweep": 1, "vignette": 1, "fine_scan": 1, "flicker": 1, "floor": 1
+    "grain": 0.055, "sweep": 1, "vignette": 0.5, "fine_scan": 1, "flicker": 1, "floor": 1
   }
 }

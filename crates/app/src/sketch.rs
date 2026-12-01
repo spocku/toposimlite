@@ -247,6 +247,9 @@ impl Sketch {
             .or(resp.hover_pos())
             .map(|p| f.from(p));
         let at = raw.map(fix);
+        // A drag is only reported after some movement; it began where the button went down.
+        let pressed = ui.input(|i| i.pointer.press_origin()).map(|p| f.from(p));
+        let from = pressed.map(fix);
         let slack = 6.0 / f.scale;
 
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -255,8 +258,9 @@ impl Sketch {
         match self.tool {
             Tool::Select => {
                 if resp.drag_started() || resp.clicked() {
-                    self.selected = raw.and_then(|p| self.hit(d, p, slack));
-                    self.grab = at;
+                    let spot = if resp.drag_started() { pressed } else { raw };
+                    self.selected = spot.and_then(|p| self.hit(d, p, slack));
+                    self.grab = spot.map(fix);
                 }
                 if resp.dragged() {
                     if let (Some(was), Some(now), Some(pick)) = (self.grab, at, self.selected) {
@@ -281,7 +285,7 @@ impl Sketch {
             }
             Tool::Rect | Tool::Circle => {
                 if resp.drag_started() {
-                    self.start = at;
+                    self.start = from;
                 }
                 if resp.drag_stopped() {
                     if let (Some(a), Some(b)) = (self.start.take(), at) {
@@ -324,6 +328,9 @@ impl Sketch {
             Tool::Brush => {
                 if resp.drag_started() || resp.clicked() {
                     self.points.clear();
+                    if resp.drag_started() {
+                        self.points.extend(pressed);
+                    }
                 }
                 if let (true, Some(p)) = (resp.dragged() || resp.clicked(), raw) {
                     let far = self
@@ -347,7 +354,7 @@ impl Sketch {
                     }
                 }
                 if resp.drag_started() {
-                    self.start = at;
+                    self.start = from;
                 }
                 if resp.drag_stopped() {
                     if let (Some(a), Some(b)) = (self.start.take(), at) {
@@ -647,5 +654,155 @@ mod tests {
         s.add_region(&mut d, [0.1, 0.05], [0.0, 0.0]);
         let r = d.supports[0].region;
         assert_eq!((r.min, r.max), ([0.0; 3], [0.1, 0.05, d.size[2]]));
+    }
+
+    /// Feeds real pointer events through the pad, one per frame.
+    struct Hand {
+        ctx: egui::Context,
+        sketch: Sketch,
+        design: Design,
+        theme: Theme,
+        time: f64,
+    }
+
+    impl Hand {
+        fn new(tool: Tool) -> Self {
+            let mut design = Design::empty();
+            design.size = [0.2, 0.1, 0.05];
+            Self {
+                ctx: egui::Context::default(),
+                sketch: Sketch {
+                    tool,
+                    ..Default::default()
+                },
+                design,
+                theme: crate::theme::load().0.remove(0),
+                time: 0.0,
+            }
+        }
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (s, d, t) = (&mut self.sketch, &mut self.design, &self.theme);
+            let mut out = self.ctx.clone().run_ui(input, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| s.show(ui, d, t));
+            });
+            out.textures_delta.clear();
+        }
+        fn at(&self, p: [f64; 2]) -> Pos2 {
+            let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+            Frame::new(r, &self.design).to(p)
+        }
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        fn drag(&mut self, a: [f64; 2], b: [f64; 2]) {
+            let (a, b) = (self.at(a), self.at(b));
+            self.frame(vec![egui::Event::PointerMoved(a)]);
+            self.button(a, true);
+            for i in 1..=6 {
+                self.frame(vec![egui::Event::PointerMoved(
+                    a + (b - a) * (i as f32 / 6.0),
+                )]);
+            }
+            self.button(b, false);
+            self.frame(vec![]);
+        }
+        fn click(&mut self, p: [f64; 2]) {
+            let p = self.at(p);
+            self.frame(vec![egui::Event::PointerMoved(p)]);
+            self.button(p, true);
+            self.button(p, false);
+            self.time += 1.0; // never a double click
+            self.frame(vec![]);
+        }
+    }
+
+    fn near(a: [f64; 2], b: [f64; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
+    }
+
+    #[test]
+    fn dragging_draws_a_snapped_rectangle() {
+        let mut h = Hand::new(Tool::Rect);
+        h.drag([0.0203, 0.0101], [0.1198, 0.0702]);
+        assert_eq!(h.design.shapes.len(), 1);
+        let Geometry::Rect { min, max } = h.design.shapes[0].geometry else {
+            panic!("not a rectangle")
+        };
+        assert!(
+            near(min, [0.02, 0.01]) && near(max, [0.12, 0.07]),
+            "{min:?} {max:?}"
+        );
+        assert_eq!(h.sketch.selected, Some(Pick::Shape(0)));
+    }
+
+    #[test]
+    fn dragging_draws_a_circle_and_a_stroke() {
+        let mut h = Hand::new(Tool::Circle);
+        h.drag([0.1, 0.05], [0.13, 0.05]);
+        let Geometry::Circle { center, radius } = h.design.shapes[0].geometry else {
+            panic!("not a circle")
+        };
+        assert!(near(center, [0.1, 0.05]) && (radius - 0.03).abs() < 1e-6);
+        let mut h = Hand::new(Tool::Brush);
+        h.drag([0.02, 0.05], [0.18, 0.05]);
+        assert!(h.design.shapes[0].geometry.contains([0.1, 0.05]));
+    }
+
+    #[test]
+    fn clicking_corners_closes_a_polygon() {
+        let mut h = Hand::new(Tool::Polygon);
+        for p in [[0.0, 0.0], [0.1, 0.0], [0.1, 0.06], [0.0, 0.0]] {
+            h.click(p);
+        }
+        let Geometry::Polygon { points } = &h.design.shapes[0].geometry else {
+            panic!("not a polygon")
+        };
+        assert_eq!(points.len(), 3);
+    }
+
+    #[test]
+    fn supports_and_loads_are_placed_and_shapes_move() {
+        let mut h = Hand::new(Tool::Support);
+        h.drag([0.0, 0.0], [0.0, 0.1]);
+        assert_eq!(h.design.supports.len(), 1);
+        assert!((h.design.supports[0].region.max[1] - 0.1).abs() < 1e-6);
+        h.sketch.tool = Tool::Load;
+        h.click([0.2, 0.05]);
+        assert_eq!(h.design.loads.len(), 1);
+        h.sketch.tool = Tool::Rect;
+        h.drag([0.05, 0.02], [0.1, 0.06]);
+        h.sketch.tool = Tool::Select;
+        h.drag([0.07, 0.04], [0.09, 0.05]);
+        let Geometry::Rect { min, .. } = h.design.shapes[0].geometry else {
+            panic!("not a rectangle")
+        };
+        assert!(near(min, [0.07, 0.03]), "{min:?}");
+    }
+
+    #[test]
+    fn a_drawn_part_can_be_built() {
+        let mut h = Hand::new(Tool::Rect);
+        h.drag([0.0, 0.0], [0.2, 0.1]);
+        h.sketch.tool = Tool::Support;
+        h.drag([0.0, 0.0], [0.0, 0.1]);
+        h.sketch.tool = Tool::Load;
+        h.click([0.2, 0.05]);
+        h.design.cells = 16;
+        h.design.build(100_000).unwrap();
     }
 }

@@ -2,9 +2,9 @@
 
 A Windows app for mechanical engineering students: draw a solid, choose a material, apply loads, see where stress goes, remove excess material, and test the result.
 
-> **Status: stage 1 of 6 done.** The GPU solver works on a built-in cantilever test. There is no download for general use yet.
+> **Status: stage 2 of 6 done.** You can draw, load, analyze and optimize a part and export STL. Bone-like structures, tests and a download come next.
 
-![Solving 524,288 elements](docs/images/stage-1.png)
+![An optimized cantilever](docs/images/stage-2-crt.png)
 
 ## What it will do
 
@@ -27,7 +27,8 @@ The first version targets an NVIDIA RTX 5050 laptop. Support for older systems i
 | What | Where |
 |---|---|
 | Full design | [docs/superpowers/specs](docs/superpowers/specs/2026-12-01-toposimlite-design.md) |
-| Speed and accuracy measurements | [docs/results/stage-1.md](docs/results/stage-1.md) |
+| How to use it | [docs/getting-started.md](docs/getting-started.md) |
+| Speed and accuracy measurements | [stage 1](docs/results/stage-1.md), [stage 2](docs/results/stage-2.md) |
 | What comes next | [ROADMAP.md](ROADMAP.md) |
 | What changed | [CHANGELOG.md](CHANGELOG.md) |
 | Suggest an idea or report a bug | Issues tab, New issue |
@@ -43,4 +44,4 @@ cargo test --workspace
 
 ## License
 
-[MIT](LICENSE): free to use, change and share.
+[MIT](LICENSE): free to use, change and share. Bundled fonts are under the SIL Open Font License (`assets/fonts`).

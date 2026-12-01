@@ -128,13 +128,13 @@ fn main() -> eframe::Result {
         viewport: window,
         ..Default::default()
     };
-    // Drawing on the second GPU leaves the dedicated one free for solving.
-    let dedicated = after("--ui-dedicated").is_some();
+    // Measured: the integrated chip needs 8 ms for this interface, the dedicated one 6 ms.
+    let integrated = after("--ui-integrated").is_some();
     if let egui_wgpu::WgpuSetup::CreateNew(s) = &mut options.wgpu_options.wgpu_setup {
-        s.power_preference = if dedicated {
-            wgpu::PowerPreference::HighPerformance
-        } else {
+        s.power_preference = if integrated {
             wgpu::PowerPreference::LowPower
+        } else {
+            wgpu::PowerPreference::HighPerformance
         };
     }
     let open = args

@@ -36,34 +36,41 @@
 - Geometry: rectangle, circle, polygon, brush stroke. Roles: design, keep, hole; later shapes win, holes beat design, keep beats holes.
 - Regions: point, box. Loads: force, pressure on exposed faces, torque about an axis, gravity.
 - `Problem` gains `active`, `keep` and `cases: Vec<LoadCase>`; `force` moves into cases. Validation is per connected body.
-- [ ] Tests: volumes of rectangle, circle (2 %), polygon; role order; total force and moment of every load kind exact; gravity equals weight; island with load rejected, loose island removed with a warning; JSON round trip; newer version and damaged file rejected.
+- [x] Tests: volumes of rectangle, circle (2 %), polygon; role order; total force and moment of every load kind exact; gravity equals weight; island with load rejected, loose island removed with a warning; JSON round trip; newer version and damaged file rejected.
 
 ### Task 2: Solver for real shapes
 
 `LinearSolver::solve(problem, force, modulus, u, opts)`; filter over active cells; keep cells fixed at 1; several weighted cases; 2D as a one-element slab with `u_z=0` on one face and loads scaled to the modelled thickness.
 
-- [ ] Tests: gradient with holes, keep cells and two cases against finite differences (1e-4); GPU against CPU with a hole (1e-5); 2D tension and bending against plane-stress theory; infeasible keep volume fails clearly.
+- [x] Tests: gradient with holes, keep cells and two cases against finite differences (1e-4); GPU against CPU with a hole (1e-5); 2D tension and bending against plane-stress theory; infeasible keep volume fails clearly.
 
 ### Task 3: Recovery and load paths
 
 `recover(problem, density, simp, u)->Fields{stress,strain,von_mises,principal}`; `load_paths(...)->Vec<Line>` along `-sigma*d` where `d` is the load direction (that field has no sources inside the body, so lines run from loads to supports).
 
-- [ ] Tests: uniaxial and pure shear exact; bending stress within 5 % away from ends; bar paths straight, ending at the support; density threshold hides void.
+- [x] Tests: uniaxial and pure shear exact; bending stress within 5 % away from ends; bar paths straight, ending at the support; density threshold hides void.
 
 ### Task 4: Surface and STL
 
 Marching tetrahedra on cell centres padded with zero, vertices shared by edge, so the surface is closed by construction. `check(mesh)->MeshReport{open_edges,bad_orientation,bodies,volume}`; binary STL in mm.
 
-- [ ] Tests: sphere volume 2 %; random fields have no open or misoriented edges; STL byte layout; a deliberately broken mesh is blocked.
+- [x] Tests: sphere volume 2 %; random fields have no open or misoriented edges; STL byte layout; a deliberately broken mesh is blocked.
 
 ### Task 5: App
 
 Files: `actions`, `theme`, `crt` (background shader), `state` (document, undo, autosave, run), `sketch`, `view`, `panels`. Left workflow, centre sketch/3D, right properties, status bar, event log.
 
-- [ ] Tests: undo/redo; stale results discarded after an edit; theme files parse; every action has a unique name.
-- [ ] Run on screen 1: new project, example, analyze, optimize, each result view, all three themes; screenshot each.
+- [x] Tests: undo/redo; stale results discarded after an edit; theme files parse; every action has a unique name.
+- [x] Run on screen 1: new project, example, analyze, optimize, each result view, all three themes; screenshot each.
 
 ### Task 6: Measure and publish
 
-- [ ] Frame times with the CRT background, step time against stage 1, short GPU submissions if they cost nothing.
-- [ ] `docs/results/stage-2.md`, getting started guide, README, roadmap, changelog; fmt, clippy, tests; merge, tag, push.
+- [x] Frame times with the CRT background, step time against stage 1, short GPU submissions if they cost nothing.
+- [x] `docs/results/stage-2.md`, getting started guide, README, roadmap, changelog; fmt, clippy, tests; merge, tag, push.
+
+## Execution notes
+
+- Shapes apply strictly in list order; the plan's role priority was contradictory.
+- Short GPU submissions were tried and dropped: they did not reduce hitches.
+- Added on request: a second preset, CRT Console, from the user's webpmesim document (CRT parts only).
+- Not driven automatically: native file windows, and mouse drawing in the real window.
