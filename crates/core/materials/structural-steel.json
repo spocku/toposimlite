@@ -1,0 +1,29 @@
+{
+  "name": "Structural steel (A36)",
+  "youngs": {
+    "value": 200000000000.0,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "poisson": {
+    "value": 0.26,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "density": {
+    "value": 7850,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "yield_strength": {
+    "value": 250000000.0,
+    "source": "ASTM A36 specified minimum",
+    "temperature": 20
+  },
+  "ultimate": {
+    "value": 400000000.0,
+    "source": "ASTM A36 specified minimum",
+    "temperature": 20
+  },
+  "warning": null
+}

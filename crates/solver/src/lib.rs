@@ -5,3 +5,5 @@ pub mod filter;
 pub mod gpu;
 pub mod oc;
 pub mod optimize;
+pub mod recover;
+pub mod surface;

@@ -16,7 +16,7 @@ pub fn elasticity(e: f64, nu: f64) -> [[f64; 6]; 6] {
 
 /// Strain-displacement matrix at local point `x` in [-1, 1]^3.
 /// Strain order: xx, yy, zz, xy, yz, zx (engineering shear).
-fn strain_matrix(x: [f64; 3], h: f64) -> [[f64; 24]; 6] {
+pub fn strain_matrix(x: [f64; 3], h: f64) -> [[f64; 24]; 6] {
     let mut b = [[0.0; 24]; 6];
     for c in 0..8 {
         let s: [f64; 3] = std::array::from_fn(|a| if c >> a & 1 == 1 { 1.0 } else { -1.0 });

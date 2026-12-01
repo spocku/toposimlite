@@ -66,10 +66,11 @@ impl fmt::Display for SolveError {
 impl std::error::Error for SolveError {}
 
 pub trait LinearSolver {
-    /// Solves K(modulus) u = f. `u` holds the starting guess and receives the result.
+    /// Solves K(modulus) u = force. `u` holds the starting guess and receives the result.
     fn solve(
         &mut self,
         problem: &Problem,
+        force: &[f64],
         modulus: &[f64],
         u: &mut [f64],
         opts: &SolveOpts,
@@ -118,14 +119,21 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// r = f - K u on free dofs; returns |r| / |f|.
-pub fn residual(p: &Problem, ke: &Ke, modulus: &[f64], u: &[f64], r: &mut [f64]) -> f64 {
+pub fn residual(
+    p: &Problem,
+    ke: &Ke,
+    force: &[f64],
+    modulus: &[f64],
+    u: &[f64],
+    r: &mut [f64],
+) -> f64 {
     apply(p, ke, modulus, u, r);
     let (mut rr, mut ff) = (0.0, 0.0);
     for d in 0..r.len() {
         if !p.fixed[d] {
-            r[d] = p.force[d] - r[d];
+            r[d] = force[d] - r[d];
             rr += r[d] * r[d];
-            ff += p.force[d] * p.force[d];
+            ff += force[d] * force[d];
         }
     }
     (rr / ff).sqrt()
@@ -138,6 +146,7 @@ impl LinearSolver for CpuSolver {
     fn solve(
         &mut self,
         p: &Problem,
+        force: &[f64],
         modulus: &[f64],
         u: &mut [f64],
         opts: &SolveOpts,
@@ -167,14 +176,14 @@ impl LinearSolver for CpuSolver {
             })
             .collect();
         let mut r = vec![0.0; n];
-        let mut rel = residual(p, &ke, modulus, u, &mut r);
+        let mut rel = residual(p, &ke, force, modulus, u, &mut r);
         let mut z: Vec<f64> = r.iter().zip(&inv).map(|(a, b)| a * b).collect();
         let mut d = z.clone();
         let mut q = vec![0.0; n];
         let mut rz = dot(&r, &z);
         let ff: f64 = (0..n)
             .filter(|&i| !p.fixed[i])
-            .map(|i| p.force[i].powi(2))
+            .map(|i| force[i].powi(2))
             .sum();
         let mut it = 0;
         while rel > opts.tolerance && it < opts.max_iterations {
@@ -202,7 +211,7 @@ impl LinearSolver for CpuSolver {
             it += 1;
         }
         // The running residual drifts; only the recomputed one is reported.
-        rel = residual(p, &ke, modulus, u, &mut r);
+        rel = residual(p, &ke, force, modulus, u, &mut r);
         if !rel.is_finite() || rel > opts.tolerance * 1.01 {
             return Err(SolveError::NotConverged {
                 iterations: it,
@@ -227,7 +236,13 @@ mod tests {
             ..Default::default()
         };
         CpuSolver
-            .solve(p, &vec![p.e0; p.grid.elements()], &mut u, &opts)
+            .solve(
+                p,
+                &p.cases[0].force,
+                &vec![p.e0; p.grid.elements()],
+                &mut u,
+                &opts,
+            )
             .unwrap();
         u
     }
@@ -237,14 +252,14 @@ mod tests {
         let g = Grid::new(5, 3, 3, 0.01);
         let mut p = Problem::cantilever(g);
         p.fixed.fill(false);
-        p.force.fill(0.0);
+        p.cases[0].force.fill(0.0);
         let total = 900.0;
         for k in 0..=3 {
             for j in 0..=3 {
                 let n = g.node(0, j, k);
                 p.fixed[3 * n] = true;
                 let w = |a: usize| if a == 0 || a == 3 { 0.5 } else { 1.0 };
-                p.force[3 * g.node(5, j, k)] = total * w(j) * w(k) / 9.0;
+                p.cases[0].force[3 * g.node(5, j, k)] = total * w(j) * w(k) / 9.0;
             }
         }
         p.fixed[1] = true;
@@ -273,11 +288,12 @@ mod tests {
             let g = Grid::new(10 * m, m, m, t / m as f64);
             let mut p = Problem::cantilever(g);
             // Spread the load over the end face so local denting does not count.
-            p.force.fill(0.0);
+            p.cases[0].force.fill(0.0);
             for k in 0..=m {
                 for j in 0..=m {
                     let w = |a: usize| if a == 0 || a == m { 0.5 } else { 1.0 };
-                    p.force[3 * g.node(g.nx, j, k) + 1] = -1000.0 * w(j) * w(k) / (m * m) as f64;
+                    p.cases[0].force[3 * g.node(g.nx, j, k) + 1] =
+                        -1000.0 * w(j) * w(k) / (m * m) as f64;
                 }
             }
             let u = solve(&p, 1e-9);
@@ -301,7 +317,7 @@ mod tests {
             max_iterations: 3,
             ..Default::default()
         };
-        let r = CpuSolver.solve(&p, &vec![p.e0; 128], &mut u, &opts);
+        let r = CpuSolver.solve(&p, &p.cases[0].force, &vec![p.e0; 128], &mut u, &opts);
         assert!(matches!(
             r,
             Err(SolveError::NotConverged { iterations: 3, .. })

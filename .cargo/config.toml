@@ -1,0 +1,3 @@
+# Solver tests time real GPU work; running them all at once would measure each other.
+[env]
+RUST_TEST_THREADS = "2"

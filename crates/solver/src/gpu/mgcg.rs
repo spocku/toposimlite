@@ -450,6 +450,7 @@ impl LinearSolver for GpuSolver {
     fn solve(
         &mut self,
         p: &Problem,
+        force: &[f64],
         modulus: &[f64],
         u: &mut [f64],
         opts: &SolveOpts,
@@ -468,7 +469,7 @@ impl LinearSolver for GpuSolver {
             }
         });
         let mut r = vec![0.0; u.len()];
-        let mut rel = residual(p, &ke64, modulus, u, &mut r);
+        let mut rel = residual(p, &ke64, force, modulus, u, &mut r);
         let mut iterations = 0;
         let zeros = vec![0.0f32; u.len() / 3 * 4];
         while rel > opts.tolerance && iterations < opts.max_iterations {
@@ -503,7 +504,7 @@ impl LinearSolver for GpuSolver {
                     }
                 });
             let before = rel;
-            rel = residual(p, &ke64, modulus, u, &mut r);
+            rel = residual(p, &ke64, force, modulus, u, &mut r);
             if !rel.is_finite() || rel > 0.9 * before {
                 break; // no longer improving
             }
@@ -545,6 +546,7 @@ mod tests {
         CpuSolver
             .solve(
                 p,
+                &p.cases[0].force,
                 modulus,
                 &mut a,
                 &SolveOpts {
@@ -553,14 +555,21 @@ mod tests {
                 },
             )
             .unwrap();
-        let rep = solver().solve(p, modulus, &mut b, &opts).unwrap();
+        let rep = solver()
+            .solve(p, &p.cases[0].force, modulus, &mut b, &opts)
+            .unwrap();
         let top = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         let worst = a
             .iter()
             .zip(&b)
             .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
         assert!(worst < 1e-5 * top, "displacement error {:e}", worst / top);
-        let work = |u: &[f64]| u.iter().zip(&p.force).map(|(u, f)| u * f).sum::<f64>();
+        let work = |u: &[f64]| {
+            u.iter()
+                .zip(&p.cases[0].force)
+                .map(|(u, f)| u * f)
+                .sum::<f64>()
+        };
         assert!((work(&a) / work(&b) - 1.0).abs() < 1e-5);
         rep
     }
@@ -634,7 +643,13 @@ mod tests {
             tolerance: 1e-10,
             ..Default::default()
         };
-        let r = solver().solve(&p, &vec![p.e0; p.grid.elements()], &mut u, &opts);
+        let r = solver().solve(
+            &p,
+            &p.cases[0].force,
+            &vec![p.e0; p.grid.elements()],
+            &mut u,
+            &opts,
+        );
         assert!(matches!(r, Err(SolveError::NotConverged { .. })), "{r:?}");
     }
 
@@ -655,7 +670,13 @@ mod tests {
             Instant::now()
         });
         let m = vec![p.e0; p.grid.elements()];
-        let r = s.solve(&p, &m, &mut vec![0.0; p.grid.dofs()], &opts);
+        let r = s.solve(
+            &p,
+            &p.cases[0].force,
+            &m,
+            &mut vec![0.0; p.grid.dofs()],
+            &opts,
+        );
         let asked = t.join().unwrap();
         assert!(asked.elapsed() < Duration::from_millis(250));
         assert_eq!(r.unwrap_err(), SolveError::Cancelled);
@@ -668,5 +689,37 @@ mod tests {
             gpu.zeroed(1 << 42),
             Err(GpuError::TooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn part_with_a_hole_matches_cpu() {
+        use topo_core::Cell;
+        let g = Grid::new(24, 12, 8, 0.01);
+        let mut p = Problem::cantilever(g);
+        for e in 0..g.elements() {
+            let [i, j, _] = g.elem_ijk(e);
+            if (8..14).contains(&i) && (4..9).contains(&j) {
+                p.cells[e] = Cell::Void;
+            }
+        }
+        // Points with no material around them are held, as `Design::build` does.
+        let mut alive = vec![false; g.nodes()];
+        for e in (0..g.elements()).filter(|&e| p.active(e)) {
+            g.elem_nodes(e).iter().for_each(|&n| alive[n] = true);
+        }
+        for n in (0..g.nodes()).filter(|&n| !alive[n]) {
+            p.fixed[3 * n..3 * n + 3].fill(true);
+        }
+        let m: Vec<f64> = (0..g.elements())
+            .map(|e| if p.active(e) { p.e0 } else { 0.0 })
+            .collect();
+        let rep = compare(&p, &m);
+        assert!(rep.iterations <= 200, "{rep:?}");
+    }
+
+    #[test]
+    fn thin_slab_matches_cpu() {
+        let p = Problem::cantilever(Grid::new(48, 24, 1, 0.01));
+        compare(&p, &vec![p.e0; p.grid.elements()]);
     }
 }

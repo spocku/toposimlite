@@ -1,0 +1,29 @@
+{
+  "name": "Aluminium 6061-T6",
+  "youngs": {
+    "value": 68900000000.0,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "poisson": {
+    "value": 0.33,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "density": {
+    "value": 2700,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "yield_strength": {
+    "value": 276000000.0,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "ultimate": {
+    "value": 310000000.0,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "warning": null
+}

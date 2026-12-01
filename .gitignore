@@ -8,3 +8,6 @@ desktop.ini
 .vscode/
 .idea/
 .superpowers/
+
+# Not ours to publish: no licence text from its author
+VCR_OSD_MONO*.ttf

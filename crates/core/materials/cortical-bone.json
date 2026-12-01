@@ -1,0 +1,25 @@
+{
+  "name": "Cortical bone",
+  "youngs": {
+    "value": 17000000000.0,
+    "source": "Representative literature value; varies widely between samples",
+    "temperature": 20
+  },
+  "poisson": {
+    "value": 0.3,
+    "source": "Representative literature value; varies widely between samples",
+    "temperature": 20
+  },
+  "density": {
+    "value": 1900,
+    "source": "Representative literature value; varies widely between samples",
+    "temperature": 20
+  },
+  "yield_strength": null,
+  "ultimate": {
+    "value": 130000000.0,
+    "source": "Representative literature value; varies widely between samples",
+    "temperature": 20
+  },
+  "warning": "Bone is stronger along its grain. This model treats it as equally strong in every direction."
+}

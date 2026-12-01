@@ -1,0 +1,29 @@
+{
+  "name": "Titanium Ti-6Al-4V (annealed)",
+  "youngs": {
+    "value": 113800000000.0,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "poisson": {
+    "value": 0.342,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "density": {
+    "value": 4430,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "yield_strength": {
+    "value": 880000000.0,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "ultimate": {
+    "value": 950000000.0,
+    "source": "Typical room-temperature handbook value; check your supplier's data sheet",
+    "temperature": 20
+  },
+  "warning": null
+}

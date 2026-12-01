@@ -1,0 +1,1124 @@
+//! The editable project, and how it becomes a solver problem.
+use crate::material::{library, Material};
+use crate::problem::{Cell, LoadCase, Problem, ProblemError};
+use crate::{Grid, Units};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+pub const FILE_VERSION: u32 = 1;
+/// About 1 kB of graphics memory per cell was measured in stage 1.
+pub const BYTES_PER_CELL: u64 = 1100;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Geometry {
+    Rect { min: [f64; 2], max: [f64; 2] },
+    Circle { center: [f64; 2], radius: f64 },
+    Polygon { points: Vec<[f64; 2]> },
+    Stroke { points: Vec<[f64; 2]>, width: f64 },
+}
+
+impl Geometry {
+    pub fn contains(&self, p: [f64; 2]) -> bool {
+        match self {
+            Geometry::Rect { min, max } => {
+                let lo = |a: usize| min[a].min(max[a]);
+                let hi = |a: usize| min[a].max(max[a]);
+                (0..2).all(|a| p[a] >= lo(a) && p[a] <= hi(a))
+            }
+            Geometry::Circle { center, radius } => {
+                (p[0] - center[0]).hypot(p[1] - center[1]) <= *radius
+            }
+            Geometry::Polygon { points } => {
+                let mut inside = false;
+                for (i, a) in points.iter().enumerate() {
+                    let b = points[(i + 1) % points.len()];
+                    if (a[1] > p[1]) != (b[1] > p[1])
+                        && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
+                    {
+                        inside = !inside;
+                    }
+                }
+                inside
+            }
+            Geometry::Stroke { points, width } => {
+                let near = |a: [f64; 2], b: [f64; 2]| {
+                    let d = [b[0] - a[0], b[1] - a[1]];
+                    let l = d[0] * d[0] + d[1] * d[1];
+                    let t = if l > 0.0 {
+                        (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (p[0] - a[0] - t * d[0]).hypot(p[1] - a[1] - t * d[1]) <= width / 2.0
+                };
+                match points.len() {
+                    0 => false,
+                    1 => near(points[0], points[0]),
+                    _ => points.windows(2).any(|w| near(w[0], w[1])),
+                }
+            }
+        }
+    }
+
+    pub fn translate(&mut self, d: [f64; 2]) {
+        let mv = |p: &mut [f64; 2]| {
+            p[0] += d[0];
+            p[1] += d[1];
+        };
+        match self {
+            Geometry::Rect { min, max } => {
+                mv(min);
+                mv(max);
+            }
+            Geometry::Circle { center, .. } => mv(center),
+            Geometry::Polygon { points } | Geometry::Stroke { points, .. } => {
+                points.iter_mut().for_each(mv)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    Design,
+    Keep,
+    Hole,
+}
+
+/// Shapes apply in list order; a later one wins where they overlap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shape {
+    pub geometry: Geometry,
+    pub role: Role,
+    /// Depth range in metres; the full depth when absent.
+    pub z: Option<[f64; 2]>,
+}
+
+/// Box in metres. A box thinner than a cell picks the nearest layer of points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Region {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Support {
+    pub name: String,
+    pub region: Region,
+    pub fix: [bool; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum LoadKind {
+    /// Total force, N.
+    Force([f64; 3]),
+    /// Pa, pushing into the exposed faces.
+    Pressure(f64),
+    /// Total torque vector, N m, about the middle of the region.
+    Torque([f64; 3]),
+    /// m/s^2 on the whole part; the region is not used.
+    Gravity([f64; 3]),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Load {
+    pub name: String,
+    pub region: Region,
+    pub kind: LoadKind,
+    pub case: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Case {
+    pub name: String,
+    pub weight: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptSettings {
+    pub volume_fraction: f64,
+    /// Cells.
+    pub radius: f64,
+    pub penalty: f64,
+    pub max_iterations: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Design {
+    pub version: u32,
+    pub name: String,
+    pub units: Units,
+    /// Width, height, depth in metres.
+    pub size: [f64; 3],
+    pub two_d: bool,
+    /// Cells along the longest edge.
+    pub cells: usize,
+    pub material: Material,
+    pub shapes: Vec<Shape>,
+    pub supports: Vec<Support>,
+    pub loads: Vec<Load>,
+    pub cases: Vec<Case>,
+    pub optimize: OptSettings,
+}
+
+pub struct Built {
+    pub problem: Problem,
+    /// Real depth over modelled depth: 1 in 3D. Multiply energies by it.
+    pub depth_scale: f64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BuildError {
+    BadSize,
+    TooManyCells {
+        cells: u64,
+        limit: u64,
+    },
+    NoMaterial,
+    NoSupports,
+    NoLoads,
+    SupportMisses(String),
+    LoadMisses(String),
+    BadNumber(String),
+    /// A loaded body that nothing holds.
+    LooseBody(String),
+    Problem(ProblemError),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadSize => f.write_str("Width, height and depth must be positive."),
+            Self::TooManyCells { cells, limit } => write!(
+                f,
+                "This mesh needs about {:.1} GB of graphics memory ({cells} cells, limit {limit}). Use fewer cells.",
+                (cells * BYTES_PER_CELL) as f64 / 1e9
+            ),
+            Self::NoMaterial => f.write_str("There is no solid yet. Draw a shape."),
+            Self::NoSupports => f.write_str("Add at least one support."),
+            Self::NoLoads => f.write_str("Add at least one load."),
+            Self::SupportMisses(n) => write!(f, "Support \"{n}\" does not touch the part."),
+            Self::LoadMisses(n) => write!(f, "Load \"{n}\" does not touch the part."),
+            Self::BadNumber(n) => write!(f, "\"{n}\" has a value that is not usable."),
+            Self::LooseBody(n) => write!(
+                f,
+                "Load \"{n}\" acts on a piece that is not fully held. Connect it or add supports."
+            ),
+            Self::Problem(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for BuildError {}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OpenError {
+    Newer(u32),
+    Damaged(String),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Newer(v) => write!(
+                f,
+                "This project was made by a newer toposimlite (format {v}). Update the app to open it."
+            ),
+            Self::Damaged(m) => write!(f, "This is not a readable toposimlite project: {m}"),
+        }
+    }
+}
+impl std::error::Error for OpenError {}
+
+impl Design {
+    pub fn empty() -> Self {
+        Self {
+            version: FILE_VERSION,
+            name: "Untitled".into(),
+            units: Units::SiMm,
+            size: [0.2, 0.1, 0.05],
+            two_d: false,
+            cells: 64,
+            material: library().remove(0),
+            shapes: vec![],
+            supports: vec![],
+            loads: vec![],
+            cases: vec![Case {
+                name: "Case 1".into(),
+                weight: 1.0,
+            }],
+            optimize: OptSettings {
+                volume_fraction: 0.3,
+                radius: 1.5,
+                penalty: 3.0,
+                max_iterations: 100,
+            },
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("a project is always writable")
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, OpenError> {
+        #[derive(Deserialize)]
+        struct Head {
+            version: u32,
+        }
+        let damaged = |e: serde_json::Error| OpenError::Damaged(e.to_string());
+        let head: Head = serde_json::from_str(text).map_err(damaged)?;
+        if head.version > FILE_VERSION {
+            return Err(OpenError::Newer(head.version));
+        }
+        let d: Design = serde_json::from_str(text).map_err(damaged)?;
+        if d.cases.is_empty() || d.loads.iter().any(|l| l.case >= d.cases.len()) {
+            return Err(OpenError::Damaged("a load has no load case".into()));
+        }
+        Ok(d)
+    }
+
+    pub fn grid(&self) -> Result<Grid, BuildError> {
+        if !self.size.iter().all(|v| v.is_finite() && *v > 0.0) || self.cells < 2 {
+            return Err(BuildError::BadSize);
+        }
+        let used = if self.two_d { 2 } else { 3 };
+        let longest = self.size[..used].iter().fold(0.0f64, |m, v| m.max(*v));
+        let h = longest / self.cells as f64;
+        let n = |a: usize| ((self.size[a] / h).round() as usize).max(1);
+        let nz = if self.two_d { 1 } else { n(2) };
+        Ok(Grid::new(n(0), n(1), nz, h))
+    }
+
+    /// Cells from the sketch alone; also used for the preview.
+    pub fn voxels(&self, g: &Grid) -> Vec<Cell> {
+        (0..g.elements())
+            .map(|e| {
+                let p = g.elem_ijk(e);
+                let x = p.map(|v| (v as f64 + 0.5) * g.h);
+                let mut c = Cell::Void;
+                for s in &self.shapes {
+                    let in_z = self.two_d
+                        || s.z
+                            .is_none_or(|[a, b]| x[2] >= a.min(b) && x[2] <= a.max(b));
+                    if in_z && s.geometry.contains([x[0], x[1]]) {
+                        c = match s.role {
+                            Role::Design => Cell::Design,
+                            Role::Keep => Cell::Keep,
+                            Role::Hole => Cell::Void,
+                        };
+                    }
+                }
+                c
+            })
+            .collect()
+    }
+
+    pub fn build(&self, max_cells: u64) -> Result<Built, BuildError> {
+        let g = self.grid()?;
+        let total = g.elements() as u64;
+        if total > max_cells {
+            return Err(BuildError::TooManyCells {
+                cells: total,
+                limit: max_cells,
+            });
+        }
+        let mut warnings = vec![];
+        let cells = self.voxels(&g);
+        if cells.iter().all(|c| *c == Cell::Void) {
+            return Err(BuildError::NoMaterial);
+        }
+        if self.supports.is_empty() {
+            return Err(BuildError::NoSupports);
+        }
+        if self.loads.is_empty() {
+            return Err(BuildError::NoLoads);
+        }
+        let real: [f64; 3] = [g.nx as f64 * g.h, g.ny as f64 * g.h, g.nz as f64 * g.h];
+        let used = if self.two_d { 2 } else { 3 };
+        for a in 0..used {
+            if (real[a] / self.size[a] - 1.0).abs() > 0.02 {
+                warnings.push(format!(
+                    "{} is modelled as {} instead of {}. More cells bring it closer.",
+                    ["Width", "Height", "Depth"][a],
+                    self.units.text(crate::Quantity::Length, real[a]),
+                    self.units.text(crate::Quantity::Length, self.size[a])
+                ));
+            }
+        }
+        for (i, s) in self.shapes.iter().enumerate() {
+            let alone = Design {
+                shapes: vec![Shape {
+                    role: Role::Keep,
+                    ..s.clone()
+                }],
+                ..self.clone()
+            };
+            if alone.voxels(&g).iter().all(|c| *c == Cell::Void) {
+                warnings.push(format!(
+                    "Shape {} covers no cell. It is too small or outside the box.",
+                    i + 1
+                ));
+            }
+        }
+
+        let mut p = Problem {
+            grid: g,
+            e0: self.material.youngs.value,
+            nu: self.material.poisson.value,
+            density: self.material.density.value,
+            cells,
+            fixed: vec![false; g.dofs()],
+            cases: self
+                .cases
+                .iter()
+                .map(|c| LoadCase {
+                    name: c.name.clone(),
+                    weight: c.weight,
+                    force: vec![0.0; g.dofs()],
+                    gravity: [0.0; 3],
+                })
+                .collect(),
+        };
+        for s in &self.supports {
+            if !s
+                .region
+                .min
+                .iter()
+                .chain(&s.region.max)
+                .all(|v| v.is_finite())
+            {
+                return Err(BuildError::BadNumber(s.name.clone()));
+            }
+            let nodes = self.pick(&p, &s.region);
+            if nodes.is_empty() {
+                return Err(BuildError::SupportMisses(s.name.clone()));
+            }
+            for (n, _) in nodes {
+                for a in 0..3 {
+                    // A 2D slab stays free to thin out; only its middle plane is held in z.
+                    p.fixed[3 * n + a] |= s.fix[a] && !(self.two_d && a == 2);
+                }
+            }
+        }
+        if self.two_d {
+            for n in 0..(g.nx + 1) * (g.ny + 1) {
+                p.fixed[3 * n + 2] = true; // the slab's middle plane
+            }
+        }
+
+        let depth_scale = if self.two_d { self.size[2] / g.h } else { 1.0 };
+        let mut touched: Vec<(String, Vec<usize>)> = vec![];
+        for l in &self.loads {
+            let numbers: Vec<f64> = match &l.kind {
+                LoadKind::Force(v) | LoadKind::Torque(v) | LoadKind::Gravity(v) => v.to_vec(),
+                LoadKind::Pressure(v) => vec![*v],
+            };
+            if !numbers.iter().all(|v| v.is_finite()) || l.case >= p.cases.len() {
+                return Err(BuildError::BadNumber(l.name.clone()));
+            }
+            if let LoadKind::Gravity(v) = l.kind {
+                for (a, x) in v.iter().enumerate() {
+                    let flat = self.two_d && a == 2;
+                    p.cases[l.case].gravity[a] += if flat { 0.0 } else { *x };
+                }
+                continue;
+            }
+            let nodes = self.pick(&p, &l.region);
+            if nodes.is_empty() {
+                return Err(BuildError::LoadMisses(l.name.clone()));
+            }
+            let f = match &l.kind {
+                LoadKind::Force(v) => share_force(&nodes, v.map(|x| x / depth_scale)),
+                LoadKind::Torque(v) => share_torque(&g, &nodes, v.map(|x| x / depth_scale)),
+                LoadKind::Pressure(v) => pressure(&p, &nodes, *v),
+                LoadKind::Gravity(_) => unreachable!(),
+            };
+            if f.is_empty() {
+                return Err(BuildError::LoadMisses(l.name.clone()));
+            }
+            touched.push((l.name.clone(), f.iter().map(|(n, _)| *n).collect()));
+            for (n, v) in f {
+                for a in 0..3 {
+                    if !(self.two_d && a == 2) {
+                        p.cases[l.case].force[3 * n + a] += v[a];
+                    }
+                }
+            }
+        }
+
+        // Pieces nothing holds: an error when loaded, otherwise left out.
+        let bodies = p.bodies();
+        if bodies.len() > 1 {
+            let mut dropped = 0;
+            for b in &bodies {
+                if p.rigid_modes_held(b) == 6 {
+                    continue;
+                }
+                let mut on = vec![false; g.nodes()];
+                b.iter()
+                    .flat_map(|&e| g.elem_nodes(e))
+                    .for_each(|n| on[n] = true);
+                if let Some((name, _)) = touched.iter().find(|(_, t)| t.iter().any(|&n| on[n])) {
+                    return Err(BuildError::LooseBody(name.clone()));
+                }
+                for &e in b {
+                    p.cells[e] = Cell::Void;
+                }
+                dropped += 1;
+            }
+            if dropped == bodies.len() {
+                return Err(BuildError::Problem(ProblemError::Unsupported));
+            }
+            if dropped > 0 {
+                warnings.push(format!(
+                    "{dropped} loose piece(s) are not held by any support and were left out."
+                ));
+            }
+        }
+        // Points with no material around them take no part.
+        let mut alive = vec![false; g.nodes()];
+        for e in (0..g.elements()).filter(|&e| p.active(e)) {
+            g.elem_nodes(e).iter().for_each(|&n| alive[n] = true);
+        }
+        // Cases nobody loads are ignored rather than solved as zero.
+        let used: Vec<bool> = (0..p.cases.len())
+            .map(|c| self.loads.iter().any(|l| l.case == c))
+            .collect();
+        let mut keep = used.iter();
+        p.cases.retain(|_| *keep.next().unwrap());
+        for (n, ok) in alive.iter().enumerate() {
+            if !ok {
+                p.fixed[3 * n..3 * n + 3].fill(true);
+            }
+        }
+        p.validate().map_err(BuildError::Problem)?;
+        Ok(Built {
+            problem: p,
+            depth_scale,
+            warnings,
+        })
+    }
+
+    /// Points of the part inside a region, each with its share (number of cells around it).
+    fn pick(&self, p: &Problem, r: &Region) -> Vec<(usize, f64)> {
+        let g = &p.grid;
+        let mut out = vec![];
+        let used = if self.two_d { 2 } else { 3 };
+        let n = [g.nx, g.ny, g.nz];
+        let mut range = [[0usize, 0]; 3];
+        for a in 0..3 {
+            range[a] = [0, n[a]];
+            if a >= used {
+                continue;
+            }
+            let (lo, hi) = (r.min[a].min(r.max[a]) / g.h, r.min[a].max(r.max[a]) / g.h);
+            if hi - lo < 1.0 {
+                let mid = ((lo + hi) / 2.0).round();
+                if mid < 0.0 || mid > n[a] as f64 {
+                    return out;
+                }
+                range[a] = [mid as usize; 2];
+            } else {
+                let (l, h) = (
+                    (lo - 1e-6).ceil().max(0.0),
+                    (hi + 1e-6).floor().min(n[a] as f64),
+                );
+                if h < l {
+                    return out;
+                }
+                range[a] = [l as usize, h as usize];
+            }
+        }
+        for k in range[2][0]..=range[2][1] {
+            for j in range[1][0]..=range[1][1] {
+                for i in range[0][0]..=range[0][1] {
+                    let mut around = 0;
+                    for c in 0..8 {
+                        let (a, b, d) = (c & 1, c >> 1 & 1, c >> 2);
+                        if i >= a
+                            && j >= b
+                            && k >= d
+                            && i - a < g.nx
+                            && j - b < g.ny
+                            && k - d < g.nz
+                            && p.active(g.elem(i - a, j - b, k - d))
+                        {
+                            around += 1;
+                        }
+                    }
+                    if around > 0 {
+                        out.push((g.node(i, j, k), around as f64));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Ready-made starting points.
+    pub fn examples() -> Vec<Design> {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64, role| Shape {
+            geometry: Geometry::Rect {
+                min: [x0, y0],
+                max: [x1, y1],
+            },
+            role,
+            z: None,
+        };
+        let region = |min: [f64; 3], max: [f64; 3]| Region { min, max };
+        let support = |name: &str, r: Region, fix| Support {
+            name: name.into(),
+            region: r,
+            fix,
+        };
+        let force = |name: &str, r: Region, f, case| Load {
+            name: name.into(),
+            region: r,
+            kind: LoadKind::Force(f),
+            case,
+        };
+        let base = Design::empty();
+
+        let cantilever = Design {
+            name: "3D cantilever".into(),
+            size: [0.2, 0.1, 0.05],
+            shapes: vec![rect(0.0, 0.0, 0.2, 0.1, Role::Design)],
+            supports: vec![support(
+                "Wall",
+                region([0.0; 3], [0.0, 0.1, 0.05]),
+                [true; 3],
+            )],
+            loads: vec![force(
+                "Tip force",
+                region([0.2, 0.0, 0.0], [0.2, 0.0, 0.05]),
+                [0.0, -2500.0, 0.0],
+                0,
+            )],
+            ..base.clone()
+        };
+        let mut mbb = Design {
+            name: "2D MBB beam (half)".into(),
+            size: [0.18, 0.06, 0.01],
+            two_d: true,
+            cells: 180,
+            shapes: vec![rect(0.0, 0.0, 0.18, 0.06, Role::Design)],
+            supports: vec![
+                support(
+                    "Symmetry",
+                    region([0.0; 3], [0.0, 0.06, 0.01]),
+                    [true, false, false],
+                ),
+                support(
+                    "Roller",
+                    region([0.18, 0.0, 0.0], [0.18, 0.0, 0.01]),
+                    [false, true, false],
+                ),
+            ],
+            loads: vec![force(
+                "Centre force",
+                region([0.0, 0.06, 0.0], [0.0, 0.06, 0.01]),
+                [0.0, -1200.0, 0.0],
+                0,
+            )],
+            ..base.clone()
+        };
+        mbb.optimize.volume_fraction = 0.5;
+        mbb.optimize.radius = 2.4;
+        let mut bracket = Design {
+            name: "3D L-bracket".into(),
+            size: [0.1, 0.1, 0.03],
+            cells: 80,
+            shapes: vec![
+                rect(0.0, 0.0, 0.1, 0.1, Role::Design),
+                rect(0.04, 0.04, 0.1, 0.1, Role::Hole),
+                rect(0.09, 0.02, 0.1, 0.04, Role::Keep),
+            ],
+            supports: vec![support(
+                "Top",
+                region([0.0, 0.1, 0.0], [0.04, 0.1, 0.03]),
+                [true; 3],
+            )],
+            loads: vec![force(
+                "Hook",
+                region([0.09, 0.04, 0.0], [0.1, 0.04, 0.03]),
+                [0.0, -2400.0, 0.0],
+                0,
+            )],
+            ..base.clone()
+        };
+        bracket.optimize.volume_fraction = 0.4;
+        let mut bridge = Design {
+            name: "2D bridge".into(),
+            size: [0.2, 0.075, 0.01],
+            two_d: true,
+            cells: 200,
+            shapes: vec![
+                rect(0.0, 0.0, 0.2, 0.075, Role::Design),
+                rect(0.0, 0.0, 0.2, 0.004, Role::Keep),
+            ],
+            supports: vec![
+                support(
+                    "Left",
+                    region([0.0; 3], [0.0, 0.0, 0.01]),
+                    [true, true, false],
+                ),
+                support(
+                    "Right",
+                    region([0.2, 0.0, 0.0], [0.2, 0.0, 0.01]),
+                    [false, true, false],
+                ),
+            ],
+            loads: vec![force(
+                "Deck",
+                region([0.0, 0.0, 0.0], [0.2, 0.0, 0.01]),
+                [0.0, -2800.0, 0.0],
+                0,
+            )],
+            ..base.clone()
+        };
+        bridge.optimize.volume_fraction = 0.35;
+        bridge.optimize.radius = 2.4;
+        let torque = Design {
+            name: "3D torque arm".into(),
+            size: [0.12, 0.06, 0.05],
+            cells: 72,
+            shapes: vec![
+                rect(0.0, 0.0, 0.12, 0.06, Role::Design),
+                rect(0.115, 0.0, 0.12, 0.06, Role::Keep),
+            ],
+            supports: vec![support(
+                "Wall",
+                region([0.0; 3], [0.0, 0.06, 0.05]),
+                [true; 3],
+            )],
+            loads: vec![
+                Load {
+                    name: "Twist".into(),
+                    region: region([0.12, 0.0, 0.0], [0.12, 0.06, 0.05]),
+                    kind: LoadKind::Torque([60.0, 0.0, 0.0]),
+                    case: 0,
+                },
+                force(
+                    "Bend",
+                    region([0.12, 0.0, 0.0], [0.12, 0.06, 0.05]),
+                    [0.0, -2000.0, 0.0],
+                    1,
+                ),
+            ],
+            cases: vec![
+                Case {
+                    name: "Twist".into(),
+                    weight: 1.0,
+                },
+                Case {
+                    name: "Bend".into(),
+                    weight: 1.0,
+                },
+            ],
+            ..base
+        };
+        vec![cantilever, bracket, torque, mbb, bridge]
+    }
+}
+
+fn share_force(nodes: &[(usize, f64)], f: [f64; 3]) -> Vec<(usize, [f64; 3])> {
+    let total: f64 = nodes.iter().map(|(_, w)| w).sum();
+    nodes
+        .iter()
+        .map(|(n, w)| (*n, f.map(|v| v * w / total)))
+        .collect()
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Rotational traction whose total force is zero and total moment is exactly `t`.
+fn share_torque(g: &Grid, nodes: &[(usize, f64)], t: [f64; 3]) -> Vec<(usize, [f64; 3])> {
+    let pos = |n: usize| g.node_ijk(n).map(|v| v as f64 * g.h);
+    let total: f64 = nodes.iter().map(|(_, w)| w).sum();
+    let mut c = [0.0; 3];
+    for (n, w) in nodes {
+        let x = pos(*n);
+        for a in 0..3 {
+            c[a] += w * x[a] / total;
+        }
+    }
+    // Moment of f = w (k x r) is M k, with M the weighted inertia matrix; solve M k = t.
+    let mut m = [[0.0; 4]; 3];
+    let arms: Vec<([f64; 3], f64)> = nodes
+        .iter()
+        .map(|(n, w)| {
+            let x = pos(*n);
+            (std::array::from_fn(|a| (x[a] - c[a]) / g.h), *w)
+        })
+        .collect();
+    for (r, w) in &arms {
+        let rr: f64 = r.iter().map(|v| v * v).sum();
+        for a in 0..3 {
+            for b in 0..3 {
+                m[a][b] += w * (if a == b { rr } else { 0.0 } - r[a] * r[b]);
+            }
+        }
+    }
+    for a in 0..3 {
+        m[a][3] = t[a] / g.h;
+    }
+    let scale = (0..3).map(|a| m[a][a]).fold(0.0, f64::max);
+    let mut used = [false; 3];
+    for _ in 0..3 {
+        let Some(p) = (0..3)
+            .filter(|&i| !used[i])
+            .max_by(|&a, &b| m[a][a].total_cmp(&m[b][b]))
+        else {
+            break;
+        };
+        used[p] = true;
+        if m[p][p] <= 1e-9 * scale {
+            if m[p][3].abs() > 1e-9 * t.iter().map(|v| v.abs()).sum::<f64>() / g.h {
+                return vec![]; // the region has no lever arm for this torque
+            }
+            m[p] = [0.0; 4];
+            m[p][p] = 1.0;
+            continue;
+        }
+        let d = m[p][p];
+        m[p].iter_mut().for_each(|v| *v /= d);
+        let row = m[p];
+        for (i, r) in m.iter_mut().enumerate() {
+            if i != p {
+                let f = r[p];
+                r.iter_mut().zip(row).for_each(|(v, q)| *v -= f * q);
+            }
+        }
+    }
+    let k = [m[0][3], m[1][3], m[2][3]];
+    nodes
+        .iter()
+        .zip(&arms)
+        .map(|((n, _), (r, w))| (*n, cross(k, *r).map(|v| v * w)))
+        .collect()
+}
+
+fn pressure(p: &Problem, nodes: &[(usize, f64)], value: f64) -> Vec<(usize, [f64; 3])> {
+    let g = &p.grid;
+    let mut on = vec![false; g.nodes()];
+    nodes.iter().for_each(|(n, _)| on[*n] = true);
+    let mut f = vec![[0.0; 3]; g.nodes()];
+    let mut hit = vec![false; g.nodes()];
+    let n = [g.nx, g.ny, g.nz];
+    let stride = [1, g.nx, g.nx * g.ny];
+    for e in (0..g.elements()).filter(|&e| p.active(e)) {
+        let q = g.elem_ijk(e);
+        let corners = g.elem_nodes(e);
+        for a in 0..3 {
+            for side in 0..2 {
+                let outside = if side == 1 {
+                    q[a] + 1 == n[a] || !p.active(e + stride[a])
+                } else {
+                    q[a] == 0 || !p.active(e - stride[a])
+                };
+                let face: Vec<usize> = (0..8)
+                    .filter(|c| c >> a & 1 == side)
+                    .map(|c| corners[c])
+                    .collect();
+                if outside && face.iter().all(|&m| on[m]) {
+                    let sign = if side == 1 { -1.0 } else { 1.0 };
+                    for m in face {
+                        f[m][a] += sign * value * g.h * g.h / 4.0;
+                        hit[m] = true;
+                    }
+                }
+            }
+        }
+    }
+    (0..g.nodes())
+        .filter(|&m| hit[m])
+        .map(|m| (m, f[m]))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMIT: u64 = 2_000_000;
+
+    fn block() -> Design {
+        let mut d = Design::examples().remove(0);
+        d.cells = 20;
+        d
+    }
+    fn total(p: &Problem, case: usize) -> [f64; 3] {
+        let mut t = [0.0; 3];
+        for (i, v) in p.cases[case].force.iter().enumerate() {
+            t[i % 3] += v;
+        }
+        t
+    }
+    fn moment(p: &Problem, about: [f64; 3]) -> [f64; 3] {
+        let g = &p.grid;
+        let mut t = [0.0; 3];
+        for n in 0..g.nodes() {
+            let x = g.node_ijk(n).map(|v| v as f64 * g.h);
+            let r = std::array::from_fn(|a| x[a] - about[a]);
+            let f = std::array::from_fn(|a| p.cases[0].force[3 * n + a]);
+            let m = cross(r, f);
+            (0..3).for_each(|a| t[a] += m[a]);
+        }
+        t
+    }
+    fn close(a: [f64; 3], b: [f64; 3], tol: f64) {
+        assert!((0..3).all(|i| (a[i] - b[i]).abs() < tol), "{a:?} vs {b:?}");
+    }
+
+    #[test]
+    fn every_example_builds_without_warnings() {
+        for d in Design::examples() {
+            let b = d.build(LIMIT).unwrap_or_else(|e| panic!("{}: {e}", d.name));
+            assert!(b.warnings.is_empty(), "{}: {:?}", d.name, b.warnings);
+        }
+    }
+
+    #[test]
+    fn shape_areas() {
+        let mut d = block();
+        d.cells = 200;
+        d.two_d = true;
+        let area = |d: &Design| {
+            let g = d.grid().unwrap();
+            let n = d.voxels(&g).iter().filter(|c| **c != Cell::Void).count();
+            n as f64 * g.h * g.h
+        };
+        let set = |d: &mut Design, geometry| {
+            d.shapes = vec![Shape {
+                geometry,
+                role: Role::Design,
+                z: None,
+            }]
+        };
+        set(
+            &mut d,
+            Geometry::Circle {
+                center: [0.1, 0.05],
+                radius: 0.04,
+            },
+        );
+        assert!((area(&d) / (std::f64::consts::PI * 0.0016) - 1.0).abs() < 0.02);
+        set(
+            &mut d,
+            Geometry::Polygon {
+                points: vec![[0.0, 0.0], [0.2, 0.0], [0.0, 0.1]],
+            },
+        );
+        assert!((area(&d) / 0.01 - 1.0).abs() < 0.02);
+        set(
+            &mut d,
+            Geometry::Stroke {
+                points: vec![[0.02, 0.05], [0.18, 0.05]],
+                width: 0.02,
+            },
+        );
+        let want = 0.16 * 0.02 + std::f64::consts::PI * 1e-4;
+        assert!((area(&d) / want - 1.0).abs() < 0.03);
+    }
+
+    #[test]
+    fn later_shape_wins_and_depth_range_applies() {
+        let d = Design::examples().remove(1);
+        let g = d.grid().unwrap();
+        let c = d.voxels(&g);
+        assert_eq!(c[g.elem(70, 70, 5)], Cell::Void);
+        assert_eq!(c[g.elem(75, 20, 5)], Cell::Keep);
+        assert_eq!(c[g.elem(5, 5, 5)], Cell::Design);
+        let mut d = block();
+        d.shapes[0].z = Some([0.0, 0.025]);
+        let g = d.grid().unwrap();
+        let c = d.voxels(&g);
+        assert_eq!(c[g.elem(3, 3, 0)], Cell::Design);
+        assert_eq!(c[g.elem(3, 3, g.nz - 1)], Cell::Void);
+    }
+
+    #[test]
+    fn force_total_is_exact() {
+        let mut d = block();
+        d.loads[0].kind = LoadKind::Force([10.0, -2500.0, 30.0]);
+        close(
+            total(&d.build(LIMIT).unwrap().problem, 0),
+            [10.0, -2500.0, 30.0],
+            1e-9,
+        );
+    }
+
+    #[test]
+    fn torque_is_exact_and_pushes_nowhere() {
+        let mut d = block();
+        d.loads[0].region = Region {
+            min: [0.2, 0.0, 0.0],
+            max: [0.2, 0.1, 0.05],
+        };
+        for t in [[60.0, 0.0, 0.0], [0.0, 20.0, 0.0], [5.0, 6.0, 7.0]] {
+            d.loads[0].kind = LoadKind::Torque(t);
+            let p = d.build(LIMIT).unwrap().problem;
+            close(total(&p, 0), [0.0; 3], 1e-9);
+            close(moment(&p, [0.3, -0.2, 0.1]), t, 1e-9);
+        }
+    }
+
+    #[test]
+    fn torque_without_lever_arm_is_refused() {
+        let mut d = block();
+        d.loads[0].region = Region {
+            min: [0.2, 0.0, 0.0],
+            max: [0.2, 0.0, 0.05],
+        };
+        d.loads[0].kind = LoadKind::Torque([0.0, 0.0, 5.0]);
+        assert!(matches!(d.build(LIMIT), Err(BuildError::LoadMisses(_))));
+    }
+
+    #[test]
+    fn pressure_total_is_exact() {
+        let mut d = block();
+        d.loads[0].region = Region {
+            min: [0.2, 0.0, 0.0],
+            max: [0.2, 0.1, 0.05],
+        };
+        d.loads[0].kind = LoadKind::Pressure(2e6);
+        close(
+            total(&d.build(LIMIT).unwrap().problem, 0),
+            [-2e6 * 0.005, 0.0, 0.0],
+            1e-6,
+        );
+    }
+
+    #[test]
+    fn pressure_away_from_a_surface_is_refused() {
+        let mut d = block();
+        d.loads[0].region = Region {
+            min: [0.1, 0.03, 0.02],
+            max: [0.1, 0.07, 0.03],
+        };
+        d.loads[0].kind = LoadKind::Pressure(2e6);
+        assert_eq!(
+            d.build(LIMIT).err(),
+            Some(BuildError::LoadMisses("Tip force".into()))
+        );
+    }
+
+    #[test]
+    fn two_d_loads_scale_with_modelled_depth() {
+        let d = Design::examples().remove(3);
+        let b = d.build(LIMIT).unwrap();
+        assert!((b.depth_scale - 10.0).abs() < 1e-9);
+        close(total(&b.problem, 0), [0.0, -120.0, 0.0], 1e-9);
+    }
+
+    #[test]
+    fn missing_pieces_are_named() {
+        let mut d = block();
+        d.loads[0].region = Region {
+            min: [0.5; 3],
+            max: [0.5; 3],
+        };
+        assert_eq!(
+            d.build(LIMIT).err(),
+            Some(BuildError::LoadMisses("Tip force".into()))
+        );
+        let mut d = block();
+        d.supports[0].region = Region {
+            min: [0.5; 3],
+            max: [0.5; 3],
+        };
+        assert_eq!(
+            d.build(LIMIT).err(),
+            Some(BuildError::SupportMisses("Wall".into()))
+        );
+        let mut d = block();
+        d.shapes.clear();
+        assert_eq!(d.build(LIMIT).err(), Some(BuildError::NoMaterial));
+        let mut d = block();
+        d.loads[0].kind = LoadKind::Force([f64::NAN, 0.0, 0.0]);
+        assert_eq!(
+            d.build(LIMIT).err(),
+            Some(BuildError::BadNumber("Tip force".into()))
+        );
+        let mut d = block();
+        d.cells = 2000;
+        assert!(matches!(
+            d.build(LIMIT),
+            Err(BuildError::TooManyCells { .. })
+        ));
+    }
+
+    fn slab(x0: f64, x1: f64, role: Role) -> Shape {
+        Shape {
+            geometry: Geometry::Rect {
+                min: [x0, 0.0],
+                max: [x1, 0.1],
+            },
+            role,
+            z: None,
+        }
+    }
+
+    #[test]
+    fn loaded_island_is_an_error_and_loose_island_is_dropped() {
+        let mut d = block();
+        d.shapes.push(slab(0.1, 0.12, Role::Hole));
+        assert_eq!(
+            d.build(LIMIT).err(),
+            Some(BuildError::LooseBody("Tip force".into()))
+        );
+        d.loads[0].region = Region {
+            min: [0.1, 0.0, 0.0],
+            max: [0.1, 0.0, 0.05],
+        };
+        let b = d.build(LIMIT).unwrap();
+        assert!(b.warnings[0].contains("loose"));
+        let g = b.problem.grid;
+        assert!(!b.problem.active(g.elem(18, 5, 2)));
+    }
+
+    #[test]
+    fn useless_shape_is_warned_about() {
+        let mut d = block();
+        d.shapes.push(Shape {
+            geometry: Geometry::Circle {
+                center: [0.101, 0.051],
+                radius: 1e-5,
+            },
+            role: Role::Hole,
+            z: None,
+        });
+        assert!(d.build(LIMIT).unwrap().warnings[0].contains("Shape 2"));
+    }
+
+    #[test]
+    fn files_round_trip() {
+        for d in Design::examples() {
+            assert_eq!(Design::from_json(&d.to_json()).unwrap(), d);
+        }
+    }
+
+    #[test]
+    fn bad_files_are_refused() {
+        let mut d = block();
+        d.version = 99;
+        assert_eq!(Design::from_json(&d.to_json()), Err(OpenError::Newer(99)));
+        let text = block().to_json();
+        assert!(matches!(
+            Design::from_json(&text[..100]),
+            Err(OpenError::Damaged(_))
+        ));
+        let mut d = block();
+        d.loads[0].case = 7;
+        assert!(matches!(
+            Design::from_json(&d.to_json()),
+            Err(OpenError::Damaged(_))
+        ));
+    }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "PLA (3D printed)",
+  "youngs": {
+    "value": 3500000000.0,
+    "source": "Representative literature value; varies widely between samples",
+    "temperature": 20
+  },
+  "poisson": {
+    "value": 0.36,
+    "source": "Representative literature value; varies widely between samples",
+    "temperature": 20
+  },
+  "density": {
+    "value": 1240,
+    "source": "Representative literature value; varies widely between samples",
+    "temperature": 20
+  },
+  "yield_strength": null,
+  "ultimate": {
+    "value": 50000000.0,
+    "source": "Representative literature value; varies widely between samples",
+    "temperature": 20
+  },
+  "warning": "Printed PLA is weaker between layers. This model treats it as equally strong in every direction."
+}

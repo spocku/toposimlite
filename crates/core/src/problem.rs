@@ -1,14 +1,36 @@
 use crate::Grid;
 use std::fmt;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Void,
+    /// The optimizer may remove it.
+    Design,
+    /// Must stay solid.
+    Keep,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadCase {
+    pub name: String,
+    pub weight: f64,
+    /// Newtons per dof.
+    pub force: Vec<f64>,
+    /// Acceleration, m/s^2. Weight follows the amount of material.
+    pub gravity: [f64; 3],
+}
+
 #[derive(Clone, Debug)]
 pub struct Problem {
     pub grid: Grid,
     /// Young's modulus, Pa.
     pub e0: f64,
     pub nu: f64,
+    /// kg/m^3; only used with gravity.
+    pub density: f64,
+    pub cells: Vec<Cell>,
     pub fixed: Vec<bool>,
-    pub force: Vec<f64>,
+    pub cases: Vec<LoadCase>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,7 +47,7 @@ pub enum ProblemError {
 impl fmt::Display for ProblemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::EmptyGrid => "The part has no elements.",
+            Self::EmptyGrid => "The part has no material.",
             Self::BadMaterial => {
                 "Young's modulus must be positive and Poisson's ratio between -1 and 0.5."
             }
@@ -39,26 +61,55 @@ impl fmt::Display for ProblemError {
 impl std::error::Error for ProblemError {}
 
 impl Problem {
-    /// Left face clamped, 1 kN downward along the bottom edge of the right face.
+    /// Solid block: left face clamped, 1 kN downward along the bottom edge of the right face.
     pub fn cantilever(grid: Grid) -> Self {
-        let mut p = Self {
-            grid,
-            e0: 210e9,
-            nu: 0.3,
-            fixed: vec![false; grid.dofs()],
-            force: vec![0.0; grid.dofs()],
-        };
+        let mut fixed = vec![false; grid.dofs()];
+        let mut force = vec![0.0; grid.dofs()];
         for k in 0..=grid.nz {
             for j in 0..=grid.ny {
                 let n = grid.node(0, j, k);
-                p.fixed[3 * n..3 * n + 3].fill(true);
+                fixed[3 * n..3 * n + 3].fill(true);
             }
         }
         for k in 0..=grid.nz {
             let w = if k == 0 || k == grid.nz { 0.5 } else { 1.0 };
-            p.force[3 * grid.node(grid.nx, 0, k) + 1] = -1000.0 * w / grid.nz as f64;
+            force[3 * grid.node(grid.nx, 0, k) + 1] = -1000.0 * w / grid.nz as f64;
         }
-        p
+        Self {
+            grid,
+            e0: 210e9,
+            nu: 0.3,
+            density: 7850.0,
+            cells: vec![Cell::Design; grid.elements()],
+            fixed,
+            cases: vec![LoadCase {
+                name: "Load".into(),
+                weight: 1.0,
+                force,
+                gravity: [0.0; 3],
+            }],
+        }
+    }
+
+    pub fn active(&self, e: usize) -> bool {
+        self.cells[e] != Cell::Void
+    }
+
+    /// Total force of a case, including weight, for a density field.
+    pub fn case_force(&self, case: usize, rho: &[f64]) -> Vec<f64> {
+        let c = &self.cases[case];
+        let mut f = c.force.clone();
+        if c.gravity != [0.0; 3] {
+            let w = self.density * self.grid.h.powi(3) / 8.0;
+            for (e, r) in rho.iter().enumerate().filter(|(e, _)| self.active(*e)) {
+                for n in self.grid.elem_nodes(e) {
+                    for a in 0..3 {
+                        f[3 * n + a] += w * r * c.gravity[a];
+                    }
+                }
+            }
+        }
+        f
     }
 
     pub fn validate(&self) -> Result<(), ProblemError> {
@@ -69,32 +120,86 @@ impl Problem {
         if !(self.e0.is_finite() && self.e0 > 0.0 && self.nu > -1.0 && self.nu < 0.5) {
             return Err(ProblemError::BadMaterial);
         }
-        if self.fixed.len() != g.dofs() || self.force.len() != g.dofs() {
+        if self.fixed.len() != g.dofs()
+            || self.cells.len() != g.elements()
+            || self.cases.iter().any(|c| c.force.len() != g.dofs())
+        {
             return Err(ProblemError::WrongSize);
         }
-        if self.force.iter().any(|f| !f.is_finite()) {
+        if !(0..g.elements()).any(|e| self.active(e)) {
+            return Err(ProblemError::EmptyGrid);
+        }
+        let finite = |v: &f64| v.is_finite();
+        if !self
+            .cases
+            .iter()
+            .all(|c| c.force.iter().chain(&c.gravity).all(finite) && c.weight.is_finite())
+        {
             return Err(ProblemError::NotFinite);
         }
-        if !self
-            .force
-            .iter()
-            .zip(&self.fixed)
-            .any(|(f, &x)| !x && *f != 0.0)
-        {
+        if self.cases.is_empty() {
             return Err(ProblemError::NoLoad);
         }
-        if self.rigid_modes_held() < 6 {
+        let ones = vec![1.0; g.elements()];
+        for i in 0..self.cases.len() {
+            let f = self.case_force(i, &ones);
+            if !f.iter().zip(&self.fixed).any(|(f, &x)| !x && *f != 0.0) {
+                return Err(ProblemError::NoLoad);
+            }
+        }
+        if self.bodies().iter().any(|b| self.rigid_modes_held(b) < 6) {
             return Err(ProblemError::Unsupported);
         }
         Ok(())
     }
 
-    /// Rank (0..=6) of the rigid-body motions stopped by the supports.
-    fn rigid_modes_held(&self) -> usize {
+    /// Groups of active cells joined face to face.
+    pub fn bodies(&self) -> Vec<Vec<usize>> {
         let g = &self.grid;
+        let mut seen: Vec<bool> = (0..g.elements()).map(|e| !self.active(e)).collect();
+        let mut out = vec![];
+        for start in 0..g.elements() {
+            if seen[start] {
+                continue;
+            }
+            seen[start] = true;
+            let mut body = vec![start];
+            let mut next = 0;
+            while next < body.len() {
+                let e = body[next];
+                next += 1;
+                let p = g.elem_ijk(e);
+                let n = [g.nx, g.ny, g.nz];
+                let stride = [1, g.nx, g.nx * g.ny];
+                for a in 0..3 {
+                    if p[a] > 0 && !seen[e - stride[a]] {
+                        seen[e - stride[a]] = true;
+                        body.push(e - stride[a]);
+                    }
+                    if p[a] + 1 < n[a] && !seen[e + stride[a]] {
+                        seen[e + stride[a]] = true;
+                        body.push(e + stride[a]);
+                    }
+                }
+            }
+            out.push(body);
+        }
+        out
+    }
+
+    /// Rank (0..=6) of the rigid-body motions of a body stopped by the supports.
+    pub fn rigid_modes_held(&self, body: &[usize]) -> usize {
+        let g = &self.grid;
+        let mut nodes: Vec<usize> = body.iter().flat_map(|&e| g.elem_nodes(e)).collect();
+        nodes.sort_unstable();
+        nodes.dedup();
         let s = g.nx.max(g.ny).max(g.nz) as f64;
         let mut m = [[0.0f64; 6]; 6];
-        for (d, _) in self.fixed.iter().enumerate().filter(|(_, &f)| f) {
+        for d in nodes
+            .iter()
+            .flat_map(|n| 3 * n..3 * n + 3)
+            .filter(|&d| self.fixed[d])
+        {
             let [i, j, k] = g.node_ijk(d / 3);
             let x = [
                 (i as f64 - g.nx as f64 / 2.0) / s,
@@ -157,7 +262,7 @@ mod tests {
     fn cantilever_is_valid_and_carries_1kn() {
         let p = cant();
         assert_eq!(p.validate(), Ok(()));
-        assert!((p.force.iter().sum::<f64>() + 1000.0).abs() < 1e-9);
+        assert!((p.cases[0].force.iter().sum::<f64>() + 1000.0).abs() < 1e-9);
     }
 
     #[test]
@@ -189,9 +294,32 @@ mod tests {
     #[test]
     fn rejects_load_only_on_supports() {
         let mut p = cant();
-        p.force.fill(0.0);
-        p.force[1] = 5.0; // a clamped node
+        p.cases[0].force.fill(0.0);
+        p.cases[0].force[1] = 5.0; // a clamped node
         assert_eq!(p.validate(), Err(ProblemError::NoLoad));
+    }
+
+    #[test]
+    fn rejects_floating_island() {
+        let mut p = cant();
+        for e in 0..p.grid.elements() {
+            if p.grid.elem_ijk(e)[0] == 2 {
+                p.cells[e] = Cell::Void;
+            }
+        }
+        assert_eq!(p.bodies().len(), 2);
+        assert_eq!(p.validate(), Err(ProblemError::Unsupported));
+    }
+
+    #[test]
+    fn gravity_totals_the_weight() {
+        let mut p = cant();
+        p.cases[0].gravity = [0.0, -9.81, 0.0];
+        p.cases[0].force.fill(0.0);
+        let f = p.case_force(0, &[0.5; 24]);
+        let want = -0.5 * 7850.0 * 24.0 * 1e-6 * 9.81;
+        let got: f64 = f.iter().skip(1).step_by(3).sum();
+        assert!((got / want - 1.0).abs() < 1e-12);
     }
 
     #[test]

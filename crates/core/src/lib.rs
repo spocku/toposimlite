@@ -1,5 +1,11 @@
-//! Geometry and problem definition. SI units throughout: m, N, Pa.
+//! Geometry, materials and problem definition. SI units throughout: m, N, Pa.
+pub mod design;
 mod grid;
+mod material;
 mod problem;
+mod units;
+pub use design::Design;
 pub use grid::Grid;
-pub use problem::{Problem, ProblemError};
+pub use material::{library, Material, Prop};
+pub use problem::{Cell, LoadCase, Problem, ProblemError};
+pub use units::{Quantity, Units};
