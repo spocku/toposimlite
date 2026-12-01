@@ -1,0 +1,335 @@
+//! GPU programs. Vectors are one vec4 per node (w unused). All 32-bit; accuracy is
+//! restored by the 64-bit correction loop in `mgcg.rs`.
+
+const COMMON: &str = "
+struct Dims { n: vec4<u32>, c: vec4<u32> }   // elements on this level, and on the next coarser
+fn nodes(n: vec3<u32>) -> u32 { return (n.x + 1u) * (n.y + 1u) * (n.z + 1u); }
+fn node_at(i: u32, n: vec3<u32>) -> vec3<u32> {
+  let a = n.x + 1u; let b = n.y + 1u;
+  return vec3(i % a, (i / a) % b, i / (a * b));
+}
+fn node_id(p: vec3<u32>, n: vec3<u32>) -> u32 { return p.x + (n.x + 1u) * (p.y + (n.y + 1u) * p.z); }
+fn elem_id(p: vec3<u32>, n: vec3<u32>) -> u32 { return p.x + n.x * (p.y + n.y * p.z); }
+fn corner(c: u32) -> vec3<u32> { return vec3(c & 1u, (c >> 1u) & 1u, c >> 2u); }
+fn free(m: u32) -> vec3<f32> {
+  return vec3(f32(1u - (m & 1u)), f32(1u - ((m >> 1u) & 1u)), f32(1u - ((m >> 2u) & 1u)));
+}
+";
+
+const APPLY: &str = "
+@group(0) @binding(0) var<uniform> dims: Dims;
+@group(0) @binding(1) var<storage, read> stiff: array<f32>;
+@group(0) @binding(2) var<storage, read> mask: array<u32>;
+@group(0) @binding(3) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> y: array<vec4<f32>>;
+//EXTRA
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let n = dims.n.xyz;
+  if (id.x >= nodes(n)) { return; }
+  let p = node_at(id.x, n);
+  var near: array<vec3<f32>, 27>;
+  for (var k = 0u; k < 27u; k++) {
+    let q = p + vec3(k % 3u, (k / 3u) % 3u, k / 9u);      // offset by +1
+    if (all(q >= vec3(1u)) && all(q <= n + vec3(1u))) {
+      let m = node_id(q - vec3(1u), n);
+      near[k] = x[m].xyz * free(mask[m]);
+    }
+  }
+  var s = vec3<f32>(0.0);
+  for (var c = 0u; c < 8u; c++) {
+    let o = corner(c);
+    if (any(p < o) || any(p - o >= n)) { continue; }
+    let e = elem_id(p - o, n);
+    var t = vec3<f32>(0.0);
+    for (var m = 0u; m < 8u; m++) {
+      let w = vec3(1u) - o + corner(m);
+      let v = near[w.x + 3u * w.y + 9u * w.z];
+      t += BLOCK;
+    }
+    s += SCALE * t;
+  }
+  s *= free(mask[id.x]);
+  y[id.x] = vec4(RESULT, 0.0);
+}
+";
+
+/// `y = A x`, or `y = b - A x` when `residual`.
+pub fn apply(fine: bool, residual: bool) -> String {
+    let mut extra = String::new();
+    if fine {
+        extra += "@group(0) @binding(5) var<storage, read> ke: array<mat3x3<f32>>;\n";
+    }
+    if residual {
+        extra += "@group(0) @binding(6) var<storage, read> b: array<vec4<f32>>;\n";
+    }
+    if !fine {
+        extra += "
+fn block(e: u32, c: u32, m: u32, v: vec3<f32>) -> vec3<f32> {
+  let i = e * 576u + (c * 8u + m) * 9u;
+  return vec3(stiff[i] * v.x + stiff[i + 1u] * v.y + stiff[i + 2u] * v.z,
+              stiff[i + 3u] * v.x + stiff[i + 4u] * v.y + stiff[i + 5u] * v.z,
+              stiff[i + 6u] * v.x + stiff[i + 7u] * v.y + stiff[i + 8u] * v.z);
+}\n";
+    }
+    let body = APPLY
+        .replace("//EXTRA", &extra)
+        .replace("BLOCK", if fine { "ke[c * 8u + m] * v" } else { "block(e, c, m, v)" })
+        .replace("SCALE", if fine { "stiff[e]" } else { "1.0" })
+        .replace(
+            "RESULT",
+            if residual { "b[id.x].xyz * free(mask[id.x]) - s" } else { "s" },
+        );
+    format!("{COMMON}{body}")
+}
+
+/// Inverse diagonal, scaled so every eigenvalue of `dinv * A` is at most 1.
+/// Fine: exact diagonal times a proven bound. Coarse: sum of absolute row values.
+pub fn diagonal(fine: bool) -> String {
+    let (extra, term) = if fine {
+        (
+            "@group(0) @binding(4) var<storage, read> ke: array<mat3x3<f32>>;
+             @group(0) @binding(5) var<uniform> bound: vec4<f32>;",
+            "let k = ke[c * 9u]; s += stiff[e] * bound.x * vec3(k[0][0], k[1][1], k[2][2]);",
+        )
+    } else {
+        (
+            "",
+            "for (var m = 0u; m < 8u; m++) { for (var q = 0u; q < 3u; q++) {
+               let i = e * 576u + (c * 8u + m) * 9u;
+               s += abs(vec3(stiff[i + q], stiff[i + 3u + q], stiff[i + 6u + q]));
+             } }",
+        )
+    };
+    format!(
+        "{COMMON}
+@group(0) @binding(0) var<uniform> dims: Dims;
+@group(0) @binding(1) var<storage, read> stiff: array<f32>;
+@group(0) @binding(2) var<storage, read> mask: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dinv: array<vec4<f32>>;
+{extra}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+  let n = dims.n.xyz;
+  if (id.x >= nodes(n)) {{ return; }}
+  let p = node_at(id.x, n);
+  var s = vec3<f32>(0.0);
+  for (var c = 0u; c < 8u; c++) {{
+    let o = corner(c);
+    if (any(p < o) || any(p - o >= n)) {{ continue; }}
+    let e = elem_id(p - o, n);
+    {term}
+  }}
+  let ok = s > vec3(0.0);
+  dinv[id.x] = vec4(select(vec3(0.0), 1.0 / max(s, vec3(1e-30)), ok) * free(mask[id.x]), 0.0);
+}}"
+    )
+}
+
+/// First coarse level: each matrix is a weighted sum of eight fixed child matrices.
+pub fn coarsen_fine() -> String {
+    format!(
+        "{COMMON}
+@group(0) @binding(0) var<uniform> dims: Dims;
+@group(0) @binding(1) var<storage, read> fine: array<f32>;
+@group(0) @binding(2) var<storage, read> child: array<f32>;
+@group(0) @binding(3) var<storage, read_write> coarse: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+  let n = dims.n.xyz; let c = dims.c.xyz;
+  if (any(id >= c)) {{ return; }}
+  let e = elem_id(id, c);
+  var w: array<f32, 8>;
+  for (var k = 0u; k < 8u; k++) {{
+    let q = 2u * id + corner(k);
+    if (all(q < n)) {{ w[k] = fine[elem_id(q, n)]; }}
+  }}
+  for (var i = 0u; i < 576u; i++) {{
+    var s = 0.0;
+    for (var k = 0u; k < 8u; k++) {{ s += w[k] * child[k * 576u + i]; }}
+    coarse[e * 576u + i] = s;
+  }}
+}}"
+    )
+}
+
+/// Deeper levels: Galerkin product of the eight child matrices.
+pub fn coarsen_coarse() -> String {
+    format!(
+        "{COMMON}
+@group(0) @binding(0) var<uniform> dims: Dims;
+@group(0) @binding(1) var<storage, read> fine: array<f32>;
+@group(0) @binding(2) var<storage, read> weight: array<f32>;   // child, child node, coarse node
+@group(0) @binding(3) var<storage, read_write> coarse: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+  let n = dims.n.xyz; let c = dims.c.xyz;
+  if (any(id >= c)) {{ return; }}
+  var out: array<f32, 576>;
+  for (var k = 0u; k < 8u; k++) {{
+    let q = 2u * id + corner(k);
+    if (any(q >= n)) {{ continue; }}
+    let f = elem_id(q, n) * 576u;
+    for (var a = 0u; a < 8u; a++) {{ for (var b = 0u; b < 8u; b++) {{
+      var m: array<f32, 9>;
+      for (var t = 0u; t < 9u; t++) {{ m[t] = fine[f + (a * 8u + b) * 9u + t]; }}
+      for (var i = 0u; i < 8u; i++) {{
+        let wi = weight[k * 64u + a * 8u + i];
+        if (wi == 0.0) {{ continue; }}
+        for (var j = 0u; j < 8u; j++) {{
+          let w = wi * weight[k * 64u + b * 8u + j];
+          if (w == 0.0) {{ continue; }}
+          for (var t = 0u; t < 9u; t++) {{ out[(i * 8u + j) * 9u + t] += w * m[t]; }}
+        }}
+      }}
+    }} }}
+  }}
+  let e = elem_id(id, c) * 576u;
+  for (var t = 0u; t < 576u; t++) {{ coarse[e + t] = out[t]; }}
+}}"
+    )
+}
+
+/// Chebyshev step. coef = (a, c, start, zero): d = a d + c dinv r; x += d.
+pub fn chebyshev() -> String {
+    "
+@group(0) @binding(0) var<uniform> coef: vec4<f32>;
+@group(0) @binding(1) var<storage, read> dinv: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> r: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> d: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> x: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = id.x;
+  if (i >= arrayLength(&x)) { return; }
+  var v = coef.y * dinv[i] * r[i];
+  if (coef.z == 0.0) { v += coef.x * d[i]; }
+  d[i] = v;
+  if (coef.w != 0.0) { x[i] = v; } else { x[i] += v; }
+}"
+    .into()
+}
+
+pub fn restrict() -> String {
+    format!(
+        "{COMMON}
+@group(0) @binding(0) var<uniform> dims: Dims;
+@group(0) @binding(1) var<storage, read> r: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> mask: array<u32>;      // coarse
+@group(0) @binding(3) var<storage, read_write> b: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+  let n = dims.n.xyz; let c = dims.c.xyz;
+  if (id.x >= nodes(c)) {{ return; }}
+  let p = 2u * node_at(id.x, c);
+  var s = vec3<f32>(0.0);
+  for (var k = 0u; k < 27u; k++) {{
+    let o = vec3(k % 3u, (k / 3u) % 3u, k / 9u);
+    let q = p + o;
+    if (any(q < vec3(1u)) || any(q > n + vec3(1u))) {{ continue; }}
+    let w = select(vec3(0.5), vec3(1.0), o == vec3(1u));
+    s += w.x * w.y * w.z * r[node_id(q - vec3(1u), n)].xyz;
+  }}
+  b[id.x] = vec4(s * free(mask[id.x]), 0.0);
+}}"
+    )
+}
+
+pub fn prolong() -> String {
+    format!(
+        "{COMMON}
+@group(0) @binding(0) var<uniform> dims: Dims;
+@group(0) @binding(1) var<storage, read> xc: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> mask: array<u32>;      // fine
+@group(0) @binding(3) var<storage, read_write> x: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+  let n = dims.n.xyz; let c = dims.c.xyz;
+  if (id.x >= nodes(n)) {{ return; }}
+  let p = node_at(id.x, n);
+  let lo = p / 2u; let hi = (p + vec3(1u)) / 2u;
+  var s = vec3<f32>(0.0);
+  for (var k = 0u; k < 8u; k++) {{
+    let q = select(lo, hi, corner(k) == vec3(1u));
+    s += 0.125 * xc[node_id(q, c)].xyz;
+  }}
+  x[id.x] += vec4(s * free(mask[id.x]), 0.0);
+}}"
+    )
+}
+
+/// Sums one chunk of 64 nodes per workgroup.
+pub fn dot_chunks() -> String {
+    "
+@group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> b: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> part: array<f32>;
+var<workgroup> w: array<f32, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) l: u32,
+        @builtin(workgroup_id) g: vec3<u32>) {
+  w[l] = 0.0;
+  if (id.x < arrayLength(&a)) { w[l] = dot(a[id.x].xyz, b[id.x].xyz); }
+  workgroupBarrier();
+  if (l == 0u) {
+    var s = 0.0;
+    for (var i = 0u; i < 64u; i++) { s += w[i]; }
+    part[g.x] = s;
+  }
+}"
+    .into()
+}
+
+/// Scalars: 0 rz, 1 pq, 2 alpha, 3 beta, 4 rr, 5 new rz.
+pub fn dot_total() -> String {
+    "
+@group(0) @binding(0) var<uniform> slot: vec4<u32>;             // scalar index, chunk count
+@group(0) @binding(1) var<storage, read> part: array<f32>;
+@group(0) @binding(2) var<storage, read_write> s: array<f32>;
+var<workgroup> w: array<f32, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) l: u32) {
+  var t = 0.0;
+  for (var i = l; i < slot.y; i += 64u) { t += part[i]; }
+  w[l] = t;
+  workgroupBarrier();
+  if (l == 0u) {
+    var u = 0.0;
+    for (var i = 0u; i < 64u; i++) { u += w[i]; }
+    s[slot.x] = u;
+    if (slot.x == 1u) { s[2] = select(0.0, s[0] / u, u > 0.0); }
+    if (slot.x == 5u) { s[3] = select(0.0, u / s[0], s[0] > 0.0); s[0] = u; }
+  }
+}"
+    .into()
+}
+
+pub fn update_x_r() -> String {
+    "
+@group(0) @binding(0) var<storage, read> s: array<f32>;
+@group(0) @binding(1) var<storage, read> p: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> q: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> x: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> r: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= arrayLength(&x)) { return; }
+  x[id.x] += s[2] * p[id.x];
+  r[id.x] -= s[2] * q[id.x];
+}"
+    .into()
+}
+
+/// p = z + beta p. Beta is zero on the first call, which makes p = z.
+pub fn update_p() -> String {
+    "
+@group(0) @binding(0) var<storage, read> s: array<f32>;
+@group(0) @binding(1) var<storage, read> z: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> p: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= arrayLength(&p)) { return; }
+  p[id.x] = z[id.x] + s[3] * p[id.x];
+}"
+    .into()
+}
