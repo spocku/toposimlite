@@ -88,9 +88,7 @@ impl GpuContext {
 
     pub(super) fn zeroed(&self, bytes: u64) -> Result<wgpu::Buffer, GpuError> {
         let l = self.device.limits();
-        let limit = l
-            .max_buffer_size
-            .min(l.max_storage_buffer_binding_size as u64);
+        let limit = l.max_buffer_size.min(l.max_storage_buffer_binding_size);
         if bytes > limit {
             return Err(GpuError::TooLarge { need: bytes, limit });
         }

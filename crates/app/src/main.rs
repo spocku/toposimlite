@@ -41,6 +41,15 @@ fn main() -> eframe::Result {
         .start_handler(|_| lower_priority())
         .build_global();
     let mut window = egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]);
+    // `--at x y` opens the window at a fixed place, for example on a second screen.
+    if let Some(i) = args.iter().position(|a| a == "--at") {
+        let n = |k: usize| args.get(i + k).and_then(|v| v.parse::<f32>().ok());
+        if let (Some(x), Some(y)) = (n(1), n(2)) {
+            window = window
+                .with_position([x, y])
+                .with_inner_size([1100.0, 700.0]);
+        }
+    }
     if test.is_some() {
         // A fully covered window gets no frames, so the test would never end.
         window = window.with_always_on_top().with_active(false);
@@ -174,16 +183,18 @@ impl App {
                 if let Some(s) = run.latest().filter(|s| (s.iteration, t) != done) {
                     let data = mesh::faces(grid, &s.density, f32::from_bits(t));
                     let version = versions.fetch_add(1, Ordering::Relaxed);
+                    // Checked under the lock so a reset can never be undone by a late result.
+                    let mut slot = out.lock().unwrap();
                     if watch.strong_count() > 1 {
-                        *out.lock().unwrap() = Arc::new(Faces {
+                        *slot = Arc::new(Faces {
                             grid,
                             data,
                             version,
                         });
+                        ctx.request_repaint();
                     }
                     done = (s.iteration, t);
                 }
-                ctx.request_repaint();
                 drop(run);
                 std::thread::sleep(Duration::from_millis(5));
             }

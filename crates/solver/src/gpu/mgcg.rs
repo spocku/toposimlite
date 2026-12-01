@@ -617,7 +617,7 @@ mod tests {
             .map(|e| {
                 let [_, j, _] = g.elem_ijk(e);
                 let i = g.elem_ijk(e)[0];
-                let solid = j < 2 || j >= 10 || i % 8 < 2 || i >= 22;
+                let solid = !(2..10).contains(&j) || i % 8 < 2 || i >= 22;
                 p.e0 * if solid { 1.0 } else { 1e-9 }
             })
             .collect();

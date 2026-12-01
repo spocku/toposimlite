@@ -42,22 +42,22 @@ Node index is `i + (nx+1)*(j + (ny+1)*k)`; element index is `i + nx*(j + ny*k)`;
 
 **Produces:** `Grid{nx,ny,nz,h}`, `Problem{grid,e0,nu,fixed:Vec<bool>,force:Vec<f64>}`, `Problem::validate()->Result<(),ProblemError>`, `Problem::cantilever(Grid)`, `h8_stiffness(nu,h)->[[f64;24];24]` for unit modulus.
 
-- [ ] Tests: matrix symmetric to 1e-12 relative; six rigid motions give zero force; six constant-strain fields give energy `0.5*eps:D:eps*h^3` to 1e-10; `validate` rejects no support, one fixed point (three pinned dofs only), and zero load.
-- [ ] See them fail, implement with 2x2x2 Gauss points, see them pass, commit.
+- [x] Tests: matrix symmetric to 1e-12 relative; six rigid motions give zero force; six constant-strain fields give energy `0.5*eps:D:eps*h^3` to 1e-10; `validate` rejects no support, one fixed point (three pinned dofs only), and zero load.
+- [x] See them fail, implement with 2x2x2 Gauss points, see them pass, commit.
 
 ### Task 2: CPU reference solver
 
 **Produces:** `trait LinearSolver { fn solve(&mut self,&Problem,&[f64] /*elem modulus*/,&mut [f64] /*u*/,SolveOpts)->Result<SolveReport,SolveError>; }`, `SolveReport{iterations,rel_residual}`, `CpuSolver`.
 
-- [ ] Tests: uniaxial patch test exact to 1e-8; slender cantilever tip deflection tends to Timoshenko as the mesh refines (under 3% at finest); iteration cap returns `SolveError::NotConverged`, not `Ok`.
-- [ ] Implement f64 Jacobi-PCG with rayon slabs, pass, commit.
+- [x] Tests: uniaxial patch test exact to 1e-8; slender cantilever tip deflection tends to Timoshenko as the mesh refines (under 3% at finest); iteration cap returns `SolveError::NotConverged`, not `Ok`.
+- [x] Implement f64 Jacobi-PCG with rayon slabs, pass, commit.
 
 ### Task 3: Filter, SIMP and OC
 
 **Produces:** `DensityFilter::new(Grid,radius)`, `.apply`, `.transpose`; `compliance_and_gradient`; `oc_update(x,dc,dv,target)->Vec<f64>`.
 
-- [ ] Tests: constant density is unchanged; `<Ax,y> == <x,A'y>` to 1e-12; finite differences agree with the complete gradient to 1e-4 relative on every element of a 6x4x3 problem; filtered volume after OC is within 1e-4 of target.
-- [ ] Implement only a density filter (no second sensitivity filter), pass, commit.
+- [x] Tests: constant density is unchanged; `<Ax,y> == <x,A'y>` to 1e-12; finite differences agree with the complete gradient to 1e-4 relative on every element of a 6x4x3 problem; filtered volume after OC is within 1e-4 of target.
+- [x] Implement only a density filter (no second sensitivity filter), pass, commit.
 
 ### Task 4: GPU multigrid CG
 
@@ -67,23 +67,30 @@ Node index is `i + (nx+1)*(j + (ny+1)*k)`; element index is `i + nx*(j + ny*k)`;
 - Node-based gather stencil over eight elements, so no atomics.
 - Outer loop: compute `r=f-Ku` in f64 on CPU; solve the correction on GPU in f32; repeat until relative residual is at most 1e-6.
 
-- [ ] Tests: GPU `Kx` matches CPU to 1e-5 for random fields; displacement matches CPU to 1e-5 for uniform and 1e-9-contrast densities; works on 12x10x7; cancellation flag returns within 250 ms; selected adapter is discrete.
-- [ ] Implement, pass, commit.
+- [x] Tests: GPU `Kx` matches CPU to 1e-5 for random fields; displacement matches CPU to 1e-5 for uniform and 1e-9-contrast densities; works on 12x10x7; cancellation flag returns within 250 ms; selected adapter is discrete.
+- [x] Implement, pass, commit.
 
 ### Task 5: Optimization run
 
 **Produces:** `Optimizer::spawn(Problem,Settings,Box<dyn LinearSolver+Send>)->RunHandle`; `RunHandle::{latest()->Option<Arc<Snapshot>>,pause,cancel}`; `RunState::{Running,Converged,Stopped,Failed(String)}`.
 
-- [ ] Tests: cantilever volume within 1e-4; final compliance below the uniform start; CPU and GPU final compliance within 0.1%; failed solve becomes `Failed`.
-- [ ] Implement, pass, commit.
+- [x] Tests: cantilever volume within 1e-4; final compliance below the uniform start; CPU and GPU final compliance within 0.1%; failed solve becomes `Failed`.
+- [x] Implement, pass, commit.
 
 ### Task 6: Minimal viewport
 
 Window with Run, Pause, Reset, resolution choice, orbit camera, density threshold, iteration/volume/compliance/residual readout and frame-time readout. Elements above threshold are drawn as instanced cubes; instance data is prepared off the UI thread.
 
-- [ ] Build, launch, capture a screenshot while solving, check it, commit.
+- [x] Build, launch, capture a screenshot while solving, check it, commit.
 
 ### Task 7: Measure and decide
 
-- [ ] Run 64x32x32, 128x64x32 and 128x64x64 (524,288 elements), ten steps each after one warm-up, at uniform and evolved density. Record median and worst step time, iterations, true f64 residual, GPU name, GPU memory, UI frame median and worst.
-- [ ] Write `docs/results/stage-1.md` with pass or fail for each target. Update README, ROADMAP and CHANGELOG to match. Run `cargo fmt --check`, `cargo clippy -D warnings` and all tests; commit and push.
+- [x] Run 64x32x32, 128x64x32 and 128x64x64 (524,288 elements), ten steps each after one warm-up, at uniform and evolved density. Record median and worst step time, iterations, true f64 residual, GPU name, GPU memory, UI frame median and worst.
+- [x] Write `docs/results/stage-1.md` with pass or fail for each target. Update README, ROADMAP and CHANGELOG to match. Run `cargo fmt --check`, `cargo clippy -D warnings` and all tests; commit and push.
+
+## Execution notes
+
+- The first CPU code was drafted while the compiler was still installing, so its tests were proven afterwards by deliberately breaking the code instead of being watched to fail first.
+- Coarse multigrid levels store Galerkin element matrices instead of averaging the modulus, for robustness at 1e-9 contrast.
+- Final review was done by the author, not a fresh reviewer.
+- No branch protection or automatic builds yet.
