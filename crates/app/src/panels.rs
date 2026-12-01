@@ -54,6 +54,11 @@ impl App {
 
     fn title(&self, ui: &mut Ui, text: &str) {
         ui.add_space(4.0);
+        let text = if self.theme().uppercase_titles {
+            text.to_uppercase()
+        } else {
+            text.to_owned()
+        };
         ui.label(
             RichText::new(text)
                 .color(color(&self.theme().heading))
@@ -587,10 +592,11 @@ impl App {
             });
         }
         let dim = color(&self.theme().text_dim);
+        let data = color(self.theme().data.as_ref().unwrap_or(&self.theme().text));
         egui::Grid::new("values").num_columns(2).show(ui, |ui| {
             let mut row = |a: &str, b: String| {
                 ui.label(RichText::new(a).color(dim));
-                ui.label(b);
+                ui.label(RichText::new(b).color(data));
                 ui.end_row();
             };
             if let Some(t) = totals {

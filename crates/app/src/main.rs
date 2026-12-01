@@ -636,23 +636,14 @@ impl App {
         let size = d.size.map(|v| v as f32);
         let big = size.iter().fold(0.0f32, |m, v| m.max(*v));
         let mut out = vec![];
-        let mut cage = |lo: [f32; 3], hi: [f32; 3], color: [f32; 3]| {
-            for a in 0..3 {
-                let (b, c) = ((a + 1) % 3, (a + 2) % 3);
-                for k in 0..4 {
-                    let mut p = lo;
-                    if k & 1 == 1 {
-                        p[b] = hi[b];
-                    }
-                    if k & 2 == 2 {
-                        p[c] = hi[c];
-                    }
-                    let mut q = p;
-                    q[a] = hi[a];
-                    out.push(view::Mark { a: p, b: q, color });
-                }
-            }
-        };
+        if let Some(c) = &t.ring {
+            rings(&mut out, size, theme::rgb(c).map(|v| v * 0.55));
+        }
+        if let Some(c) = &t.geometry {
+            axes(&mut out, size, theme::rgb(c).map(|v| v * 0.8));
+        }
+        let mut cage =
+            |lo: [f32; 3], hi: [f32; 3], color: [f32; 3]| cage_into(&mut out, lo, hi, color);
         let dim = theme::rgb(&t.text_dim).map(|v| v * 0.45);
         cage([0.0; 3], size, dim);
         let pad = 0.006 * big;
@@ -761,8 +752,70 @@ impl App {
             let draw = view::Draw::new(self.scene.clone(), &marks, &look);
             ui.painter()
                 .add(egui_wgpu::Callback::new_paint_callback(rect, draw));
+            if self.theme().hud {
+                self.hud(ui, rect);
+            }
             self.legend(ui, rect);
         }
+    }
+
+    /// Rulers, corner brackets, camera box and caption.
+    fn hud(&self, ui: &Ui, rect: Rect) {
+        let t = self.theme();
+        let p = ui.painter_at(rect);
+        let accent = color(&t.accent);
+        let soft = egui::Stroke::new(1.0, accent.gamma_multiply(0.5));
+        for i in 0..(rect.width() / 10.0) as usize {
+            let x = rect.left() + i as f32 * 10.0;
+            let len = if i % 5 == 0 { 9.0 } else { 4.0 };
+            let top = Pos2::new(x, rect.top());
+            p.line_segment([top, top + Vec2::new(0.0, len)], soft);
+        }
+        for i in 0..(rect.height() / 10.0) as usize {
+            let y = rect.top() + i as f32 * 10.0;
+            let len = if i % 5 == 0 { 9.0 } else { 4.0 };
+            let left = Pos2::new(rect.left(), y);
+            p.line_segment([left, left + Vec2::new(len, 0.0)], soft);
+        }
+        let inner = rect.shrink(16.0);
+        let bold = egui::Stroke::new(2.0, accent);
+        for (c, dx, dy) in [
+            (inner.left_top(), 1.0, 1.0),
+            (inner.right_top(), -1.0, 1.0),
+            (inner.left_bottom(), 1.0, -1.0),
+            (inner.right_bottom(), -1.0, -1.0),
+        ] {
+            p.line_segment([c, c + Vec2::new(26.0 * dx, 0.0)], bold);
+            p.line_segment([c, c + Vec2::new(0.0, 26.0 * dy)], bold);
+        }
+        let font = FontId::proportional(t.text_size);
+        let teal = color(t.geometry.as_ref().unwrap_or(&t.info));
+        let c = &self.camera;
+        let text = format!(
+            "YAW {:+04.0}\nPITCH {:+03.0}\nDIST {:.2}",
+            c.yaw.to_degrees() % 360.0,
+            c.pitch.to_degrees(),
+            c.distance
+        );
+        let boxed = |text: String, ink: Color32, edge: Color32, right: bool| {
+            let g = p.layout_no_wrap(text, font.clone(), ink);
+            let size = g.size() + Vec2::new(16.0, 10.0);
+            let min = if right {
+                inner.right_top() + Vec2::new(-size.x - 12.0, 12.0)
+            } else {
+                inner.left_top() + Vec2::new(12.0, 12.0)
+            };
+            let at = Rect::from_min_size(min, size);
+            let line = egui::Stroke::new(1.0, edge);
+            let fill = Color32::from_black_alpha(160);
+            p.rect(at, 0.0, fill, line, egui::StrokeKind::Inside);
+            p.galley(at.min + Vec2::new(8.0, 5.0), g, ink);
+        };
+        boxed(text, teal, teal, true);
+        let mode = self.scene.mode.label().to_uppercase();
+        let name = self.doc.design.name.to_uppercase();
+        let caption = format!("VIEWPORT // {name} // {mode}");
+        boxed(caption, color(&t.heading), accent, false);
     }
 
     fn legend(&self, ui: &Ui, rect: Rect) {
@@ -771,7 +824,8 @@ impl App {
         let p = ui.painter_at(rect);
         let font = FontId::proportional(t.text_size);
         let (text, dim) = (color(&t.text), color(&t.text_dim));
-        let foot = rect.left_bottom() + Vec2::new(16.0, -16.0);
+        let edge = if t.hud { 34.0 } else { 16.0 };
+        let foot = rect.left_bottom() + Vec2::new(edge, -edge);
         if self.scene.bend_factor > 0.0 {
             let m = format!("Bending shown x{:.0}", self.scene.bend_factor);
             p.text(
@@ -901,6 +955,83 @@ impl App {
     }
 }
 
+fn cage_into(out: &mut Vec<view::Mark>, lo: [f32; 3], hi: [f32; 3], color: [f32; 3]) {
+    for a in 0..3 {
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+        for k in 0..4 {
+            let mut p = lo;
+            if k & 1 == 1 {
+                p[b] = hi[b];
+            }
+            if k & 2 == 2 {
+                p[c] = hi[c];
+            }
+            let mut q = p;
+            q[a] = hi[a];
+            out.push(view::Mark { a: p, b: q, color });
+        }
+    }
+}
+
+/// Polar rings on the floor; the outer one is graduated.
+fn rings(out: &mut Vec<view::Mark>, size: [f32; 3], color: [f32; 3]) {
+    let big = size.iter().fold(0.0f32, |m, v| m.max(*v));
+    let at = |r: f32, t: f32| {
+        let (s, c) = t.sin_cos();
+        [size[0] / 2.0 + r * c, -0.02 * big, size[2] / 2.0 + r * s]
+    };
+    let n = 96;
+    let turn = |i: usize| i as f32 / n as f32 * std::f32::consts::TAU;
+    for k in 1..=4 {
+        let r = big * 0.2 * k as f32;
+        for i in 0..n {
+            out.push(view::Mark {
+                a: at(r, turn(i)),
+                b: at(r, turn(i + 1)),
+                color: color.map(|v| v * if k == 4 { 1.0 } else { 0.55 }),
+            });
+        }
+    }
+    for i in 0..72 {
+        let t = i as f32 / 72.0 * std::f32::consts::TAU;
+        let long = if i % 6 == 0 { 0.05 } else { 0.02 };
+        out.push(view::Mark {
+            a: at(big * 0.8, t),
+            b: at(big * (0.8 + long), t),
+            color,
+        });
+    }
+}
+
+/// Scale axes with tick marks from the corner of the part.
+fn axes(out: &mut Vec<view::Mark>, size: [f32; 3], color: [f32; 3]) {
+    let big = size.iter().fold(0.0f32, |m, v| m.max(*v));
+    let step = sketch::snap_step(big as f64 * 4.0) as f32;
+    let off = -0.03 * big;
+    for a in 0..3 {
+        let point = |v: f32, side: f32| {
+            let mut p = [off; 3];
+            p[a] = v;
+            p[(a + 1) % 3] += side;
+            p
+        };
+        let end = size[a] + 0.12 * big;
+        out.push(view::Mark {
+            a: point(off, 0.0),
+            b: point(end, 0.0),
+            color,
+        });
+        for i in 0..((end / step) as usize + 1).min(200) {
+            let v = i as f32 * step;
+            out.push(view::Mark {
+                a: point(v, 0.0),
+                b: point(v, -0.015 * big),
+                color,
+            });
+        }
+    }
+}
+
 fn file_name(s: &str) -> String {
     let keep = |c: char| {
         if c.is_alphanumeric() || "-_ ()".contains(c) {
@@ -1026,6 +1157,12 @@ impl eframe::App for App {
                 Tab::Model => self.viewport(ui),
             });
         });
+        if self.effects && self.theme().effects.over() {
+            let top = egui::LayerId::new(egui::Order::Debug, egui::Id::unique("screen"));
+            let whole = ctx.content_rect();
+            ctx.layer_painter(top)
+                .add(egui_wgpu::Callback::new_paint_callback(whole, crt::Overlay));
+        }
         let settled = !ctx.input(|i| i.pointer.any_down());
         self.doc.commit(before, settled);
         for a in std::mem::take(&mut self.queue) {

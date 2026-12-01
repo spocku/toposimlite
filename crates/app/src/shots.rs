@@ -24,7 +24,7 @@ pub struct Shots {
     notes: Vec<String>,
 }
 
-const STEPS: [&str; 12] = [
+const STEPS: [&str; 14] = [
     "1-sketch",
     "2-preview",
     "3-von-mises",
@@ -37,6 +37,8 @@ const STEPS: [&str; 12] = [
     "10-blueprint",
     "11-paper",
     "12-2d",
+    "13-console-preview",
+    "14-console-stress",
 ];
 
 impl Shots {
@@ -141,8 +143,17 @@ impl App {
                     self.options.mode = Mode::Density;
                 }
                 8 => self.options.mode = Mode::Principal,
-                9 => self.set_theme(ctx, 1),
-                10 => self.set_theme(ctx, 2),
+                9 => self.set_theme(ctx, 2),
+                10 => self.set_theme(ctx, 3),
+                12 => {
+                    self.set_theme(ctx, 1);
+                    self.load(Design::examples().remove(1));
+                    self.tab = Tab::Model;
+                }
+                13 => {
+                    self.do_action(ctx, Action::Analyze);
+                    self.options.mode = Mode::LoadPaths;
+                }
                 11 => {
                     self.set_theme(ctx, 0);
                     let mut d = Design::examples().remove(4);
@@ -158,7 +169,7 @@ impl App {
         }
         let t = s.began.elapsed().as_secs_f32();
         let solved = match s.step {
-            2 | 7 | 11 => !busy && self.run.is_some(),
+            2 | 7 | 11 | 13 => !busy && self.run.is_some(),
             6 => t > 8.0,
             _ => true,
         };

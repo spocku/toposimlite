@@ -11,11 +11,30 @@ pub struct Effects {
     pub glow: f32,
     pub band: f32,
     pub tube: f32,
+    /// The rest is drawn over everything.
+    #[serde(default)]
+    pub grain: f32,
+    #[serde(default)]
+    pub sweep: f32,
+    #[serde(default)]
+    pub vignette: f32,
+    #[serde(default)]
+    pub fine_scan: f32,
+    #[serde(default)]
+    pub flicker: f32,
+    /// Glow rising from the bottom edge.
+    #[serde(default)]
+    pub floor: f32,
 }
 
 impl Effects {
     pub fn any(&self) -> bool {
-        self.scanlines + self.mesh + self.glow + self.band + self.tube > 0.0
+        self.scanlines + self.mesh + self.glow + self.band + self.tube + self.floor > 0.0
+            || self.over()
+    }
+    /// Needs the overlay pass.
+    pub fn over(&self) -> bool {
+        self.grain + self.sweep + self.vignette + self.fine_scan + self.flicker > 0.0
     }
 }
 
@@ -49,6 +68,28 @@ pub struct Theme {
     /// Result colours from low to high.
     pub ramp: [String; 4],
     pub effects: Effects,
+    /// Fonts for card titles; the body font when empty.
+    #[serde(default)]
+    pub heading_fonts: Vec<String>,
+    /// Live values; the text colour when absent.
+    #[serde(default)]
+    pub data: Option<String>,
+    /// Scale axes in the 3D view.
+    #[serde(default)]
+    pub geometry: Option<String>,
+    /// Rings on the floor of the 3D view.
+    #[serde(default)]
+    pub ring: Option<String>,
+    /// Black bodies with glowing lines, instead of lit solids.
+    #[serde(default)]
+    pub neon: Option<String>,
+    #[serde(default)]
+    pub floor_glow: Option<String>,
+    /// Rulers, corner brackets and the camera box.
+    #[serde(default)]
+    pub hud: bool,
+    #[serde(default)]
+    pub uppercase_titles: bool,
 }
 
 pub fn color(s: &str) -> Color32 {
@@ -96,6 +137,7 @@ fn folders() -> Vec<PathBuf> {
 pub fn load() -> (Vec<Theme>, Vec<String>) {
     let mut themes: Vec<Theme> = [
         include_str!("../../../assets/themes/crt.json"),
+        include_str!("../../../assets/themes/crt-console.json"),
         include_str!("../../../assets/themes/blueprint.json"),
         include_str!("../../../assets/themes/paper.json"),
     ]
@@ -124,7 +166,21 @@ pub fn load() -> (Vec<Theme>, Vec<String>) {
     (themes, problems)
 }
 
-fn find_font(name: &str) -> Option<Vec<u8>> {
+const VT323: &[u8] = include_bytes!("../../../assets/fonts/VT323-Regular.ttf");
+
+fn find_font(name: &str) -> Option<egui::FontData> {
+    let bundled: &[u8] = match name {
+        "ShareTechMono-Regular.ttf" => {
+            include_bytes!("../../../assets/fonts/ShareTechMono-Regular.ttf")
+        }
+        "NotoSerifDisplay-CondensedExtraBold.ttf" => {
+            include_bytes!("../../../assets/fonts/NotoSerifDisplay-CondensedExtraBold.ttf")
+        }
+        _ => &[],
+    };
+    if !bundled.is_empty() {
+        return Some(egui::FontData::from_static(bundled));
+    }
     let mut dirs: Vec<PathBuf> = folders().into_iter().map(|d| d.join("fonts")).collect();
     if let Some(d) = std::env::var_os("LOCALAPPDATA") {
         dirs.push(PathBuf::from(d).join("Microsoft/Windows/Fonts"));
@@ -132,7 +188,9 @@ fn find_font(name: &str) -> Option<Vec<u8>> {
     if let Some(d) = std::env::var_os("WINDIR") {
         dirs.push(PathBuf::from(d).join("Fonts"));
     }
-    dirs.iter().find_map(|d| std::fs::read(d.join(name)).ok())
+    dirs.iter()
+        .find_map(|d| std::fs::read(d.join(name)).ok())
+        .map(egui::FontData::from_owned)
 }
 
 impl Theme {
@@ -140,29 +198,34 @@ impl Theme {
     pub fn apply(&self, ctx: &egui::Context) -> String {
         let mut fonts = egui::FontDefinitions::default();
         let mut used = String::from("default");
-        if !self.fonts.is_empty() {
-            let found = self.fonts.iter().find_map(|n| Some((n, find_font(n)?)));
-            let data = match found {
-                Some((n, d)) => {
-                    used = n.clone();
-                    egui::FontData::from_owned(d)
-                }
-                None => {
-                    used = "VT323 (bundled)".into();
-                    egui::FontData::from_static(include_bytes!(
-                        "../../../assets/fonts/VT323-Regular.ttf"
-                    ))
-                }
-            };
-            fonts.font_data.insert("theme".into(), Arc::new(data));
-            // The default fonts stay behind it for letters it lacks, such as sigma.
-            for f in [FontFamily::Proportional, FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(f)
-                    .or_default()
-                    .insert(0, "theme".into());
+        // The default fonts stay behind ours for letters they lack, such as sigma.
+        let mut put = |key: &str, names: &[String], families: &[FontFamily]| -> Option<String> {
+            if names.is_empty() {
+                return None;
             }
+            let (name, data) = names
+                .iter()
+                .find_map(|n| Some((n.clone(), find_font(n)?)))
+                .unwrap_or_else(|| ("VT323 (bundled)".into(), egui::FontData::from_static(VT323)));
+            fonts.font_data.insert(key.into(), Arc::new(data));
+            let fallback = fonts.families[&FontFamily::Proportional].clone();
+            for f in families {
+                let list = fonts
+                    .families
+                    .entry(f.clone())
+                    .or_insert_with(|| fallback.clone());
+                list.insert(0, key.into());
+            }
+            Some(name)
+        };
+        let body = [FontFamily::Proportional, FontFamily::Monospace];
+        if let Some(n) = put("theme", &self.fonts, &body) {
+            used = n;
+        }
+        let title = FontFamily::Name("title".into());
+        if put("title", &self.heading_fonts, std::slice::from_ref(&title)).is_none() {
+            let body = fonts.families[&FontFamily::Proportional].clone();
+            fonts.families.insert(title.clone(), body);
         }
         ctx.set_fonts(fonts);
         ctx.set_theme(if self.dark {
@@ -181,7 +244,9 @@ impl Theme {
             ]
             .into_iter()
             .map(|(t, z)| {
-                let family = if t == TextStyle::Monospace {
+                let family = if t == TextStyle::Heading {
+                    FontFamily::Name("title".into())
+                } else if t == TextStyle::Monospace {
                     FontFamily::Monospace
                 } else {
                     FontFamily::Proportional
@@ -283,9 +348,9 @@ mod tests {
     #[test]
     fn built_in_themes_load_with_valid_colours() {
         let (t, _) = load();
-        assert!(t.len() >= 3);
+        assert!(t.len() >= 4);
         assert_eq!(t[0].name, "CRT");
-        for t in &t[..3] {
+        for t in &t[..4] {
             let mut all = vec![
                 &t.background,
                 &t.phosphor,
@@ -303,6 +368,9 @@ mod tests {
                 &t.danger,
                 &t.info,
             ];
+            for c in [&t.data, &t.geometry, &t.ring, &t.neon, &t.floor_glow] {
+                all.extend(c);
+            }
             all.extend(&t.card);
             all.extend(&t.ramp);
             for c in all {
@@ -318,6 +386,23 @@ mod tests {
         assert_eq!(t.text, "#ffa062");
         assert_eq!(t.fonts[0], "VCR_OSD_MONO_1.001.ttf");
         assert_eq!(t.radius, 0);
+    }
+
+    #[test]
+    fn console_matches_the_webpmesim_crt_colours() {
+        let t = load()
+            .0
+            .into_iter()
+            .find(|t| t.name == "CRT Console")
+            .unwrap();
+        assert_eq!(t.accent, "#ff8c1a");
+        assert_eq!(t.heading, "#ffd24a");
+        assert_eq!(t.data.as_deref(), Some("#3dff7a"));
+        assert_eq!(t.geometry.as_deref(), Some("#3fe6c8"));
+        assert_eq!(t.ring.as_deref(), Some("#2bff6a"));
+        assert_eq!(t.neon.as_deref(), Some("#ff7a1a"));
+        assert_eq!(t.effects.grain, 0.055);
+        assert!(t.hud && t.effects.over());
     }
 
     #[test]

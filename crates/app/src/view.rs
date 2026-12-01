@@ -14,6 +14,7 @@ struct View {
   solid: vec4<f32>,        // plain colour, use-values flag
   clip: vec4<f32>,         // axis weights, position
   screen: vec4<f32>,       // width, height in pixels, line width, x-ray
+  neon: vec4<f32>,         // line colour, on
 }
 @group(0) @binding(0) var<uniform> u: View;
 fn ramp(t: f32) -> vec3<f32> {
@@ -45,10 +46,15 @@ struct S { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>,
   if (u.solid.w > 0.5) {
     if (u.cold.w > 0.5) { c = signed_color(i.v * 2.0 - 1.0); } else { c = ramp(i.v); }
   }
+  if (u.neon.w > 0.5 && u.solid.w < 0.5) {
+    // Unlit black body: only its outline glows.
+    let face = max(dot(n, u.eye.xyz), 0.0);
+    return vec4(u.neon.rgb * pow(1.0 - face, 4.0) * 0.9, select(1.0, 0.28, u.screen.w > 0.5));
+  }
   let lit = c * (0.42 + 0.58 * key) + u.solid.rgb * rim * 0.18;
   return vec4(lit, select(1.0, 0.28, u.screen.w > 0.5));
 }
-struct L { @builtin(position) pos: vec4<f32>, @location(0) c: vec3<f32>, @location(1) w: vec3<f32> }
+struct L { @builtin(position) pos: vec4<f32>, @location(0) c: vec3<f32>, @location(1) w: vec3<f32>, @location(2) s: f32 }
 @vertex fn line_vs(@builtin(vertex_index) i: u32, @location(0) a: vec3<f32>, @location(1) b: vec3<f32>,
                    @location(2) v: f32, @location(3) c: vec3<f32>) -> L {
   let pa = u.m * vec4((a - u.center.xyz) * u.center.w, 1.0);
@@ -58,7 +64,7 @@ struct L { @builtin(position) pos: vec4<f32>, @location(0) c: vec3<f32>, @locati
   var d = sb - sa;
   let len = length(d);
   d = select(vec2(1.0, 0.0), d / len, len > 1e-4);
-  let side = vec2(-d.y, d.x) * u.screen.z * 0.5;
+  let side = vec2(-d.y, d.x) * u.screen.z * select(0.5, 1.8, u.neon.w > 0.5);
   var ends = array<u32, 6>(0u, 1u, 1u, 0u, 1u, 0u);
   var sides = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
   let end = ends[i];
@@ -68,10 +74,17 @@ struct L { @builtin(position) pos: vec4<f32>, @location(0) c: vec3<f32>, @locati
   o.pos = p;
   o.c = select(c, signed_color(clamp(v, -1.0, 1.0) * 0.8 + sign(v) * 0.2), c.x < 0.0);
   o.w = select(a, b, end == 1u);
+  o.s = sides[i];
   return o;
 }
 @fragment fn line_fs(i: L) -> @location(0) vec4<f32> {
   if (dot(i.w, u.clip.xyz) > u.clip.w) { discard; }
+  if (u.neon.w > 0.5) {
+    let d = abs(i.s);
+    let core = 1.0 - smoothstep(0.16, 0.34, d);
+    let halo = exp(-d * d * 5.0) * 0.34;
+    return vec4(mix(i.c, vec3(1.0), core * 0.25), clamp(core + halo, 0.0, 1.0));
+  }
   return vec4(i.c, 1.0);
 }
 ";
@@ -229,7 +242,7 @@ pub fn install(rs: &egui_wgpu::RenderState) {
     };
     let solid = make("vs", "fs", &mesh_layout, false);
     let xray = make("vs", "fs", &mesh_layout, true);
-    let line = make("line_vs", "line_fs", &line_layout, false);
+    let line = make("line_vs", "line_fs", &line_layout, true);
     let uniform = buffer(d, 256, wgpu::BufferUsages::UNIFORM);
     let groups = [&solid, &xray, &line].map(|p| {
         d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -293,10 +306,19 @@ impl Draw {
             u[48 + axis] = 1.0;
             u[51] = at * s[axis];
         }
+        if let Some(n) = &look.theme.neon {
+            u[56..59].copy_from_slice(&rgb(n));
+            u[59] = 1.0;
+        }
         let xray = look.xray || !scene.segments.is_empty();
         u[52..56].copy_from_slice(&[look.size[0], look.size[1], 2.5, xray as u8 as f32]);
         let from = |q: &Segment| [q[0], q[1], q[2], q[3], q[4], q[5], q[6], -1.0, 0.0, 0.0];
         let mut lines: Vec<[f32; 10]> = scene.segments.iter().map(from).collect();
+        if let Some(n) = &look.theme.neon {
+            let c = rgb(n);
+            let edge = |e: &[f32; 6]| [e[0], e[1], e[2], e[3], e[4], e[5], 0.0, c[0], c[1], c[2]];
+            lines.extend(scene.edges.iter().map(edge));
+        }
         lines.extend(marks.iter().map(|m| {
             let (a, b, c) = (m.a, m.b, m.color);
             [a[0], a[1], a[2], b[0], b[1], b[2], 0.0, c[0], c[1], c[2]]

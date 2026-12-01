@@ -101,6 +101,8 @@ pub struct Scene {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub segments: Vec<Segment>,
+    /// Sharp edges of a plain part, for line-drawn themes.
+    pub edges: Vec<[f32; 6]>,
     pub legend: Legend,
     pub size: [f32; 3],
     pub surface: Arc<Surface>,
@@ -127,6 +129,7 @@ impl Scene {
             vertices: vec![],
             indices: vec![],
             segments: vec![],
+            edges: vec![],
             legend: Legend::default(),
             size: [0.2, 0.1, 0.05],
             surface: Arc::default(),
@@ -328,12 +331,53 @@ pub fn build(job: &Job) -> Scene {
         })
         .collect();
     scene.indices = mesh.triangles.iter().flatten().copied().collect();
+    if matches!(job.source, Source::Preview(_)) && mesh.triangles.len() < 600_000 {
+        scene.edges = sharp_edges(&mesh, job.depth_scale as f32);
+    }
     let mut out = mesh;
     out.points
         .iter_mut()
         .for_each(|p| p[2] *= job.depth_scale as f32);
     scene.surface = Arc::new(out);
     scene
+}
+
+/// Edges whose two faces meet at more than 30 degrees.
+fn sharp_edges(s: &Surface, depth: f32) -> Vec<[f32; 6]> {
+    let normal = |t: &[u32; 3]| {
+        let [a, b, c] = t.map(|i| s.points[i as usize]);
+        let u: [f32; 3] = std::array::from_fn(|i| b[i] - a[i]);
+        let v: [f32; 3] = std::array::from_fn(|i| c[i] - a[i]);
+        let n = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-30);
+        n.map(|x| x / l)
+    };
+    let mut edges: Vec<(u64, u32)> = Vec::with_capacity(3 * s.triangles.len());
+    for (i, t) in s.triangles.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            edges.push((((a.min(b) as u64) << 32) | a.max(b) as u64, i as u32));
+        }
+    }
+    edges.sort_unstable();
+    let mut out = vec![];
+    for pair in edges.chunk_by(|a, b| a.0 == b.0) {
+        let [x, y] = pair else { continue };
+        let (n, m) = (
+            normal(&s.triangles[x.1 as usize]),
+            normal(&s.triangles[y.1 as usize]),
+        );
+        if n[0] * m[0] + n[1] * m[1] + n[2] * m[2] < 0.866 {
+            let a = s.points[(x.0 >> 32) as usize];
+            let b = s.points[(x.0 & 0xffff_ffff) as usize];
+            out.push([a[0], a[1], a[2] * depth, b[0], b[1], b[2] * depth]);
+        }
+    }
+    out
 }
 
 fn legend(

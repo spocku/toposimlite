@@ -14,7 +14,9 @@ struct U {
   back: vec4<f32>,
   fx: vec4<f32>,        // scanlines, mesh, glow, band
   grid: vec4<f32>,      // trail width, height, origin x, origin y (pixels)
-  more: vec4<f32>,      // tube
+  more: vec4<f32>,      // tube, floor, grain, sweep
+  over: vec4<f32>,      // vignette, fine scan, flicker
+  floor_c: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> trail: array<f32>;
@@ -50,7 +52,37 @@ fn lit(uv: vec2<f32>) -> f32 {
   let band = 0.5 + 0.5 * cos(uv.y * tau + u.size.w * 0.4);
   let energy = 0.15 * tube * tube + 0.025 * band * tube * u.fx.w + glow * 0.24 + wave * 0.26;
   let light = energy * scan + dots * (0.035 * tube + glow * 0.4 + wave * 0.38);
-  return vec4(u.back.rgb + u.phosphor.rgb * light, 1.0);
+  let f = (uv - vec2(0.5, 1.15)) / vec2(1.2, 0.7);
+  let floor = clamp(1.0 - length(f) / 0.7, 0.0, 1.0) * u.more.y;
+  // A dot every 48 points, as on the console's dot-grid backdrop.
+  let q = (fract(point / 48.0) - 0.5) * 48.0;
+  let grid = (1.0 - smoothstep(1.0, 1.6, length(q))) * 0.10 * u.more.y;
+  return vec4(u.back.rgb + u.phosphor.rgb * (light + grid) + u.floor_c.rgb * floor * 0.22, 1.0);
+}
+fn hash(p: vec2<f32>) -> f32 {
+  let k = fract(vec3(p.x * 0.1031, p.y * 0.1030, (p.x + p.y) * 0.0973));
+  let d = dot(k, k.yzx + 33.33);
+  return fract((k.x + k.y + 2.0 * d) * (k.z + d));
+}
+@fragment fn fs_over(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+  let point = (frag.xy - u.grid.zw) / u.size.z;
+  let uv = point / u.size.xy;
+  let t = u.size.w;
+  // Scanlines: the third of every three points is darker.
+  let scan = step(2.0, point.y % 3.0) * 0.07 * u.over.y;
+  let e = min(min(point.x, point.y), min(u.size.x - point.x, u.size.y - point.y));
+  let edge = pow(clamp(1.0 - e / 150.0, 0.0, 1.0), 2.0) * 0.65 * u.over.x;
+  // Two slight dips in brightness every six seconds.
+  let c = fract(t / 6.0);
+  let dip = (step(0.47, c) * step(c, 0.48) * 0.015 + step(0.83, c) * step(c, 0.84) * 0.022) * u.over.z;
+  let dark = clamp(scan + edge + dip, 0.0, 1.0);
+  // Film grain changes six times a second.
+  let n = hash(floor(point) + (floor(t * 6.0) % 64.0) * 17.0) * u.more.z;
+  // A soft band moves down the screen every eight seconds.
+  let s = (uv.y - (fract(t / 8.0) * 1.24 - 0.12)) / 0.12;
+  let sweep = clamp(1.0 - abs(s * 2.0 + 1.0), 0.0, 1.0) * 0.018 * u.more.w;
+  let add = vec3(n) + vec3(0.30, 1.0, 0.42) * sweep;
+  return vec4(add * (1.0 - edge), dark);
 }
 ";
 
@@ -123,6 +155,7 @@ impl Tube {
     ) -> Background {
         let (f, e) = (rgb(&theme.phosphor), &theme.effects);
         let b = rgb(&theme.background);
+        let g = theme.floor_glow.as_deref().map_or([0.0; 3], rgb);
         let p = pointer.map(|p| p - rect.min);
         #[rustfmt::skip]
         let uniform = [
@@ -133,7 +166,9 @@ impl Tube {
             b[0], b[1], b[2], 0.0,
             e.scanlines, e.mesh, e.glow, e.band,
             self.dims[0] as f32, self.dims[1] as f32, rect.left() * ppp, rect.top() * ppp,
-            e.tube, 0.0, 0.0, 0.0,
+            e.tube, e.floor, e.grain, e.sweep,
+            e.vignette, e.fine_scan, e.flicker, 0.0,
+            g[0], g[1], g[2], 0.0,
         ];
         Background {
             uniform,
@@ -143,12 +178,17 @@ impl Tube {
 }
 
 pub struct Background {
-    uniform: [f32; 32],
+    uniform: [f32; 40],
     trail: Arc<Vec<f32>>,
 }
 
+/// The same frame's film grain, sweep, vignette and scanlines, over everything else.
+pub struct Overlay;
+
 struct Gpu {
     pipeline: wgpu::RenderPipeline,
+    over: wgpu::RenderPipeline,
+    over_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
     trail: wgpu::Buffer,
     group: wgpu::BindGroup,
@@ -160,43 +200,64 @@ pub fn install(rs: &egui_wgpu::RenderState) {
         label: Some("crt"),
         source: wgpu::ShaderSource::Wgsl(SHADER.into()),
     });
-    let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("crt"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: Default::default(),
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(rs.target_format.into())],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
+    let make = |entry: &str, blend: Option<wgpu::BlendState>| {
+        d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("crt"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: rs.target_format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let pipeline = make("fs", None);
+    let over = make(
+        "fs_over",
+        Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+    );
     let uniform = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 128,
+        size: 160,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let trail = trail_buffer(d, 4096);
     let group = bind(d, &pipeline, &uniform, &trail);
+    let over_group = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &over.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        }],
+    });
     rs.renderer.write().callback_resources.insert(Gpu {
         pipeline,
+        over,
+        over_group,
         uniform,
         trail,
         group,
@@ -265,6 +326,20 @@ impl CallbackTrait for Background {
         let Some(g) = res.get::<Gpu>() else { return };
         pass.set_pipeline(&g.pipeline);
         pass.set_bind_group(0, &g.group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+impl CallbackTrait for Overlay {
+    fn paint(
+        &self,
+        _: eframe::egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        res: &CallbackResources,
+    ) {
+        let Some(g) = res.get::<Gpu>() else { return };
+        pass.set_pipeline(&g.over);
+        pass.set_bind_group(0, &g.over_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
