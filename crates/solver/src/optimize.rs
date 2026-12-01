@@ -95,6 +95,17 @@ impl Drop for RunHandle {
     }
 }
 
+/// Lets the interface run first when both want the processor.
+pub fn lower_priority() {
+    #[cfg(windows)]
+    use thread_priority::ThreadPriority;
+    // Best effort: a refusal only costs smoothness.
+    #[cfg(windows)]
+    let _ = thread_priority::set_current_thread_priority(ThreadPriority::Os(
+        thread_priority::windows::WinAPIThreadPriority::BelowNormal.into(),
+    ));
+}
+
 pub struct Optimizer;
 
 impl Optimizer {
@@ -113,6 +124,7 @@ impl Optimizer {
         });
         let inner = shared.clone();
         let thread = thread::spawn(move || {
+            lower_priority();
             // A panic must show up as a failed run, not as one that never ends.
             let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run(&problem, &settings, solver.as_mut(), &inner)
