@@ -1,0 +1,9 @@
+/target/
+*.pdb
+*.log
+.env
+.env.*
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
