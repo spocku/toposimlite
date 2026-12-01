@@ -208,10 +208,11 @@ impl GpuSolver {
         let ke_buf = gpu.filled(&columns);
         let bound = gpu.uniform(&[eigen_bound(&ke) as f32, 0.0, 0.0, 0.0]);
 
-        let apply: [ComputePipeline; 2] =
-            [true, false].map(|f| gpu.pipeline(&shaders::apply(f, false)));
-        let resid: [ComputePipeline; 2] =
-            [true, false].map(|f| gpu.pipeline(&shaders::apply(f, true)));
+        let apply = gpu.pipeline(&shaders::apply_fine(&flat(&ke), false));
+        let resid = [
+            gpu.pipeline(&shaders::apply_fine(&flat(&ke), true)),
+            gpu.pipeline(&shaders::residual_coarse()),
+        ];
         let diag: [ComputePipeline; 2] = [true, false].map(|f| gpu.pipeline(&shaders::diagonal(f)));
         let cheb = gpu.pipeline(&shaders::chebyshev());
         let restrict = gpu.pipeline(&shaders::restrict());
@@ -255,7 +256,7 @@ impl GpuSolver {
         }
 
         let residual_step = |i: usize, l: &Level, x: &Buffer, rhs: &Buffer, y: &Buffer| {
-            let mut b = vec![
+            let b = [
                 (0, &l.dims),
                 (1, &l.stiff),
                 (2, &l.mask),
@@ -263,9 +264,6 @@ impl GpuSolver {
                 (4, y),
                 (6, rhs),
             ];
-            if i == 0 {
-                b.push((5, &ke_buf));
-            }
             step(&resid[(i > 0) as usize], groups(l.nodes), &b)
         };
         // Chebyshev on [low, 1]; `zero` starts from x = 0.
@@ -339,7 +337,7 @@ impl GpuSolver {
         let update_xr = gpu.pipeline(&shaders::update_x_r());
         let update_p = gpu.pipeline(&shaders::update_p());
         let product = step(
-            &apply[0],
+            &apply,
             groups(f.nodes),
             &[
                 (0, &f.dims),
@@ -347,7 +345,6 @@ impl GpuSolver {
                 (2, &f.mask),
                 (3, &p_buf),
                 (4, &q),
-                (5, &ke_buf),
             ],
         );
         let finish = |out: &mut Vec<Step>| {

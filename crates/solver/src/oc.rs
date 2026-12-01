@@ -65,32 +65,38 @@ pub fn compliance_and_gradient(
 /// Returns None when the bounds cannot reach the target volume.
 pub fn oc_update(x: &[f64], dc: &[f64], dv: &[f64], target: f64) -> Option<Vec<f64>> {
     const MOVE: f64 = 0.2;
-    let step = |lambda: f64| -> Vec<f64> {
+    let next = |x: f64, dc: f64, dv: f64, lambda: f64| -> f64 {
+        let want = x * ((-dc).max(0.0) / (dv * lambda)).sqrt();
+        want.clamp((x - MOVE).max(0.0), (x + MOVE).min(1.0))
+    };
+    let volume = |lambda: f64| -> f64 {
         x.par_iter()
             .zip(dc.par_iter().zip(dv))
-            .map(|(&x, (&dc, &dv))| {
-                let want = x * ((-dc).max(0.0) / (dv * lambda)).sqrt();
-                want.clamp((x - MOVE).max(0.0), (x + MOVE).min(1.0))
-            })
-            .collect()
+            .with_min_len(4096)
+            .map(|(&x, (&dc, &dv))| dv * next(x, dc, dv, lambda))
+            .sum()
     };
-    let volume = |y: &[f64]| -> f64 { y.par_iter().zip(dv).map(|(y, v)| y * v).sum() };
     // Bracket in log space so the units of compliance do not matter.
     let scale = dc.iter().zip(dv).map(|(c, v)| -c / v).fold(0.0, f64::max);
     if !(scale.is_finite() && scale > 0.0) {
         return None;
     }
     let (mut lo, mut hi) = ((scale * 1e-30).ln(), (scale * 1e6).ln());
-    for _ in 0..80 {
+    for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
-        if volume(&step(mid.exp())) > target {
+        if volume(mid.exp()) > target {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    let y = step((0.5 * (lo + hi)).exp());
-    ((volume(&y) - target).abs() <= 1e-4 * target).then_some(y)
+    let lambda = (0.5 * (lo + hi)).exp();
+    let y = x
+        .par_iter()
+        .zip(dc.par_iter().zip(dv))
+        .map(|(&x, (&dc, &dv))| next(x, dc, dv, lambda))
+        .collect();
+    ((volume(lambda) - target).abs() <= 1e-4 * target).then_some(y)
 }
 
 #[cfg(test)]

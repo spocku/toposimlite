@@ -45,53 +45,100 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var m = 0u; m < 8u; m++) {
       let w = vec3(1u) - o + corner(m);
       let v = near[w.x + 3u * w.y + 9u * w.z];
-      t += BLOCK;
+      t += block(e, c, m, v);
     }
-    s += SCALE * t;
+    s += t;
   }
   s *= free(mask[id.x]);
-  y[id.x] = vec4(RESULT, 0.0);
+  y[id.x] = vec4(b[id.x].xyz * free(mask[id.x]) - s, 0.0);
 }
 ";
 
-/// `y = A x`, or `y = b - A x` when `residual`.
-pub fn apply(fine: bool, residual: bool) -> String {
-    let mut extra = String::new();
-    if fine {
-        extra += "@group(0) @binding(5) var<storage, read> ke: array<mat3x3<f32>>;\n";
-    }
+/// Fine-level `y = A x` (or `y = b - A x`), fully unrolled with the element matrix `ke`
+/// (node pair, row, column) built in as constants.
+pub fn apply_fine(ke: &[f32], residual: bool) -> String {
+    use std::fmt::Write;
+    let mut w = String::from(COMMON);
+    w += "
+@group(0) @binding(0) var<uniform> dims: Dims;
+@group(0) @binding(1) var<storage, read> stiff: array<f32>;
+@group(0) @binding(2) var<storage, read> mask: array<u32>;
+@group(0) @binding(3) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> y: array<vec4<f32>>;
+";
     if residual {
-        extra += "@group(0) @binding(6) var<storage, read> b: array<vec4<f32>>;\n";
+        w += "@group(0) @binding(6) var<storage, read> b: array<vec4<f32>>;
+";
     }
-    if !fine {
-        extra += "
+    for (i, m) in ke.chunks(9).enumerate() {
+        let col = |c: usize| format!("{:e}, {:e}, {:e}", m[c], m[3 + c], m[6 + c]);
+        let (a, b, c) = (col(0), col(1), col(2));
+        writeln!(w, "const K{i} = mat3x3<f32>({a}, {b}, {c});").unwrap();
+    }
+    w += "
+fn at(q: vec3<u32>, n: vec3<u32>) -> vec3<f32> {          // q is offset by +1
+  if (any(q < vec3(1u)) || any(q > n + vec3(1u))) { return vec3(0.0); }
+  let m = node_id(q - vec3(1u), n);
+  return x[m].xyz * free(mask[m]);
+}
+fn el(q: vec3<u32>, n: vec3<u32>) -> f32 {                // q is offset by +1
+  if (any(q < vec3(1u)) || any(q > n)) { return 0.0; }
+  return stiff[elem_id(q - vec3(1u), n)];
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let n = dims.n.xyz;
+  if (id.x >= nodes(n)) { return; }
+  let p = node_at(id.x, n);
+";
+    for k in 0..27 {
+        let (i, j, l) = (k % 3, k / 3 % 3, k / 9);
+        writeln!(w, "let v{k} = at(p + vec3({i}u, {j}u, {l}u), n);").unwrap();
+    }
+    w += "var s = vec3<f32>(0.0);
+";
+    for c in 0..8usize {
+        let o = [c & 1, c >> 1 & 1, c >> 2];
+        write!(
+            w,
+            "s += el(p + vec3({}u, {}u, {}u), n) * (",
+            1 - o[0],
+            1 - o[1],
+            1 - o[2]
+        )
+        .unwrap();
+        for m in 0..8usize {
+            let q = [0, 1, 2].map(|t| 1 - o[t] + (m >> t & 1));
+            let near = q[0] + 3 * q[1] + 9 * q[2];
+            let plus = if m > 0 { " + " } else { "" };
+            write!(w, "{plus}K{} * v{near}", c * 8 + m).unwrap();
+        }
+        w += ");
+";
+    }
+    w += "s *= free(mask[id.x]);
+";
+    w += if residual {
+        "y[id.x] = vec4(b[id.x].xyz * free(mask[id.x]) - s, 0.0);
+}"
+    } else {
+        "y[id.x] = vec4(s, 0.0);
+}"
+    };
+    w
+}
+
+/// Coarse-level `y = b - A x` with one stored matrix per element.
+pub fn residual_coarse() -> String {
+    let extra = "
+@group(0) @binding(6) var<storage, read> b: array<vec4<f32>>;
 fn block(e: u32, c: u32, m: u32, v: vec3<f32>) -> vec3<f32> {
   let i = e * 576u + (c * 8u + m) * 9u;
   return vec3(stiff[i] * v.x + stiff[i + 1u] * v.y + stiff[i + 2u] * v.z,
               stiff[i + 3u] * v.x + stiff[i + 4u] * v.y + stiff[i + 5u] * v.z,
               stiff[i + 6u] * v.x + stiff[i + 7u] * v.y + stiff[i + 8u] * v.z);
-}\n";
-    }
-    let body = APPLY
-        .replace("//EXTRA", &extra)
-        .replace(
-            "BLOCK",
-            if fine {
-                "ke[c * 8u + m] * v"
-            } else {
-                "block(e, c, m, v)"
-            },
-        )
-        .replace("SCALE", if fine { "stiff[e]" } else { "1.0" })
-        .replace(
-            "RESULT",
-            if residual {
-                "b[id.x].xyz * free(mask[id.x]) - s"
-            } else {
-                "s"
-            },
-        );
-    format!("{COMMON}{body}")
+}";
+    format!("{COMMON}{}", APPLY.replace("//EXTRA", extra))
 }
 
 /// Inverse diagonal, scaled so every eigenvalue of `dinv * A` is at most 1.
