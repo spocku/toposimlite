@@ -1,0 +1,785 @@
+//! The cards around the drawing: workflow on the left, properties and results on the right.
+use crate::actions::{self, Action};
+use crate::scene::Mode;
+use crate::sketch::{role_color, Pick, Tool};
+use crate::theme::color;
+use crate::{App, Level, Tab};
+use eframe::egui::{self, RichText, Ui};
+use topo_core::design::*;
+use topo_core::{library, Cell, Design, Quantity, Units};
+use topo_solver::optimize::RunState;
+
+/// A number box in display units for a value stored in SI.
+fn number(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64, min: f64) -> egui::Response {
+    let (label, k) = u.unit(q);
+    let mut shown = *v / k;
+    let speed = (shown.abs() * 0.01).max(1e-4);
+    let r = ui.add(
+        egui::DragValue::new(&mut shown)
+            .speed(speed)
+            .range(min / k..=f64::MAX)
+            .max_decimals(4)
+            .suffix(format!(" {label}")),
+    );
+    if r.changed() && shown.is_finite() {
+        *v = shown * k;
+    }
+    r
+}
+
+fn any(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64) {
+    number(ui, u, q, v, f64::MIN);
+}
+
+impl App {
+    pub fn button(&mut self, ui: &mut Ui, a: Action) {
+        let i = actions::get(a);
+        let on = self.is_on(a);
+        let label = match a {
+            Action::Pause if self.paused => "Resume",
+            _ => i.label,
+        };
+        let enabled = self.enabled(a);
+        let hint = format!("{} ({})", i.hint, ui.ctx().format_shortcut(&i.shortcut));
+        let r = ui
+            .push_id(i.id, |ui| {
+                ui.add_enabled(enabled, egui::Button::selectable(on, label))
+            })
+            .inner
+            .on_hover_text(hint);
+        if r.clicked() {
+            self.queue.push(a);
+        }
+    }
+
+    fn title(&self, ui: &mut Ui, text: &str) {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(text)
+                .color(color(&self.theme().heading))
+                .heading(),
+        );
+    }
+
+    fn dim(&self, ui: &mut Ui, text: impl Into<String>) {
+        ui.label(
+            RichText::new(text.into())
+                .color(color(&self.theme().text_dim))
+                .small(),
+        );
+    }
+
+    pub fn left(&mut self, ui: &mut Ui) {
+        if self.restore.is_some() && ui.button("Restore last session").clicked() {
+            if let Some(d) = self.restore.take() {
+                self.load(d);
+            }
+        }
+        self.title(ui, "1 Solid");
+        let u = self.doc.design.units;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Size");
+            for v in &mut self.doc.design.size {
+                number(ui, u, Quantity::Length, v, 1e-6);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let d = &mut self.doc.design;
+            ui.selectable_value(&mut d.two_d, false, "3D solid");
+            ui.selectable_value(&mut d.two_d, true, "2D plate");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Detail");
+            let top = if self.doc.design.two_d { 600 } else { 160 };
+            ui.add(egui::Slider::new(&mut self.doc.design.cells, 8..=top).suffix(" cells"));
+        });
+        if let Ok(g) = self.doc.design.grid() {
+            let gb = g.elements() as f64 * BYTES_PER_CELL as f64 / 1e9;
+            let k = g.elements() as f64 / 1000.0;
+            let text = format!(
+                "{} x {} x {} = {k:.0}k cells, ~{gb:.2} GB",
+                g.nx, g.ny, g.nz
+            );
+            self.dim(ui, text);
+        }
+        if self.tab == Tab::Sketch {
+            ui.horizontal_wrapped(|ui| {
+                for (tool, name, hint) in Tool::ALL {
+                    if ui
+                        .selectable_label(self.sketch.tool == tool, name)
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        self.sketch.cancel();
+                        self.sketch.tool = tool;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Draws");
+                for (role, name) in [
+                    (Role::Design, "Solid"),
+                    (Role::Keep, "Must stay"),
+                    (Role::Hole, "Hole"),
+                ] {
+                    let c = role_color(self.theme(), role);
+                    let on = self.sketch.role == role;
+                    let text = if on {
+                        RichText::new(name)
+                    } else {
+                        RichText::new(name).color(c)
+                    };
+                    if ui.selectable_label(on, text).clicked() {
+                        self.sketch.role = role;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.sketch.snap, "Snap");
+                if self.sketch.tool == Tool::Brush {
+                    ui.label("Width");
+                    number(ui, u, Quantity::Length, &mut self.sketch.brush, 1e-5);
+                }
+            });
+        }
+
+        self.title(ui, "2 Material");
+        let materials = library();
+        let name = self.doc.design.material.name.clone();
+        egui::ComboBox::from_id_salt("material")
+            .selected_text(name)
+            .width(ui.available_width() - 8.0)
+            .show_ui(ui, |ui| {
+                for m in materials {
+                    let on = self.doc.design.material == m;
+                    if ui.selectable_label(on, &m.name).clicked() {
+                        self.doc.design.material = m;
+                    }
+                }
+            });
+        self.material_values(ui);
+
+        self.title(ui, "3 Supports and loads");
+        self.items(ui);
+
+        self.title(ui, "4 Solve");
+        ui.horizontal_wrapped(|ui| {
+            for a in [
+                Action::Analyze,
+                Action::Optimize,
+                Action::Pause,
+                Action::Stop,
+            ] {
+                self.button(ui, a);
+            }
+        });
+        let o = &mut self.doc.design.optimize;
+        let mut percent = o.volume_fraction * 100.0;
+        ui.label("Material to keep");
+        if ui
+            .add(
+                egui::Slider::new(&mut percent, 5.0..=95.0)
+                    .suffix(" %")
+                    .fixed_decimals(0),
+            )
+            .changed()
+        {
+            o.volume_fraction = percent / 100.0;
+        }
+        ui.label("Smallest member (cells)");
+        ui.add(egui::Slider::new(&mut o.radius, 1.1..=5.0).fixed_decimals(1));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Step limit");
+            ui.add(egui::DragValue::new(&mut o.max_iterations).range(5..=1000));
+            ui.label("Penalty");
+            ui.add(
+                egui::DragValue::new(&mut o.penalty)
+                    .range(1.0..=6.0)
+                    .speed(0.05),
+            );
+        });
+
+        self.title(ui, "5 Export");
+        ui.horizontal_wrapped(|ui| self.button(ui, Action::ExportStl));
+        self.dim(
+            ui,
+            "The shape shown in 3D, in millimetres. The surface is checked first.",
+        );
+    }
+
+    fn material_values(&mut self, ui: &mut Ui) {
+        let u = self.doc.design.units;
+        let custom = !library().contains(&self.doc.design.material);
+        egui::CollapsingHeader::new("Values and sources")
+            .id_salt("material values")
+            .show(ui, |ui| {
+                let m = &mut self.doc.design.material;
+                let before = m.clone();
+                ui.horizontal(|ui| {
+                    ui.label("E").on_hover_text(&m.youngs.source);
+                    number(ui, u, Quantity::Stress, &mut m.youngs.value, 1.0);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Poisson").on_hover_text(&m.poisson.source);
+                    ui.add(
+                        egui::DragValue::new(&mut m.poisson.value)
+                            .range(0.0..=0.49)
+                            .speed(0.002),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Density").on_hover_text(&m.density.source);
+                    ui.add(
+                        egui::DragValue::new(&mut m.density.value)
+                            .range(1.0..=30_000.0)
+                            .suffix(" kg/m3"),
+                    );
+                });
+                ui.horizontal(|ui| match &mut m.yield_strength {
+                    Some(y) => {
+                        ui.label("Yield").on_hover_text(&y.source);
+                        number(ui, u, Quantity::Stress, &mut y.value, 1.0);
+                    }
+                    None => {
+                        ui.label("Yield: no data");
+                        if ui.button("Add").clicked() {
+                            m.yield_strength = Some(topo_core::Prop {
+                                value: 100e6,
+                                source: "Entered by hand".into(),
+                                temperature: 20.0,
+                            });
+                        }
+                    }
+                });
+                // A changed value no longer comes from the library's source.
+                let hand = |new: &mut topo_core::Prop, old: &topo_core::Prop| {
+                    if new.value != old.value {
+                        new.source = "Entered by hand".into();
+                    }
+                };
+                hand(&mut m.youngs, &before.youngs);
+                hand(&mut m.poisson, &before.poisson);
+                hand(&mut m.density, &before.density);
+                if let (Some(a), Some(b)) = (&mut m.yield_strength, &before.yield_strength) {
+                    hand(a, b);
+                }
+                let source = m.youngs.source.clone();
+                self.dim(ui, source);
+                if custom {
+                    self.dim(ui, "Custom values, saved in this project.");
+                }
+            });
+        if let Some(w) = self.doc.design.material.warning.clone() {
+            ui.label(RichText::new(w).color(color(&self.theme().warning)).small());
+        }
+    }
+
+    fn items(&mut self, ui: &mut Ui) {
+        let d = &self.doc.design;
+        let mut rows: Vec<(Pick, String, egui::Color32)> = vec![];
+        for (i, s) in d.shapes.iter().enumerate() {
+            let what = match s.geometry {
+                Geometry::Rect { .. } => "rectangle",
+                Geometry::Circle { .. } => "circle",
+                Geometry::Polygon { .. } => "polygon",
+                Geometry::Stroke { .. } => "brush",
+            };
+            rows.push((
+                Pick::Shape(i),
+                format!("{} {what}", i + 1),
+                role_color(self.theme(), s.role),
+            ));
+        }
+        for (i, s) in d.supports.iter().enumerate() {
+            rows.push((Pick::Support(i), s.name.clone(), color(&self.theme().info)));
+        }
+        for (i, l) in d.loads.iter().enumerate() {
+            rows.push((Pick::Load(i), l.name.clone(), color(&self.theme().warning)));
+        }
+        if rows.is_empty() {
+            self.dim(
+                ui,
+                "Nothing yet. Open an example, or draw in the Sketch tab.",
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (pick, name, c) in rows {
+                let on = self.sketch.selected == Some(pick);
+                let text = if on {
+                    RichText::new(name)
+                } else {
+                    RichText::new(name).color(c)
+                };
+                if ui.selectable_label(on, text).clicked() {
+                    self.sketch.selected = Some(pick);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("+ Gravity").clicked() {
+                self.doc.design.loads.push(Load {
+                    name: "Gravity".into(),
+                    region: Region {
+                        min: [0.0; 3],
+                        max: [0.0; 3],
+                    },
+                    kind: LoadKind::Gravity([0.0, -9.81, 0.0]),
+                    case: 0,
+                });
+                self.sketch.selected = Some(Pick::Load(self.doc.design.loads.len() - 1));
+            }
+            if ui.button("+ Load case").clicked() {
+                let n = self.doc.design.cases.len() + 1;
+                self.doc.design.cases.push(Case {
+                    name: format!("Case {n}"),
+                    weight: 1.0,
+                });
+            }
+        });
+        if self.doc.design.cases.len() > 1 {
+            let mut gone = None;
+            for (i, c) in self.doc.design.cases.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(90.0));
+                    ui.label("weight");
+                    ui.add(
+                        egui::DragValue::new(&mut c.weight)
+                            .range(0.01..=100.0)
+                            .speed(0.01),
+                    );
+                    if i > 0 && ui.button("x").clicked() {
+                        gone = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = gone {
+                let d = &mut self.doc.design;
+                d.cases.remove(i);
+                for l in &mut d.loads {
+                    l.case = if l.case == i {
+                        0
+                    } else {
+                        l.case - (l.case > i) as usize
+                    };
+                }
+            }
+        }
+    }
+
+    pub fn right(&mut self, ui: &mut Ui) {
+        self.sketch.tidy(&self.doc.design);
+        if let Some(pick) = self.sketch.selected {
+            self.title(ui, "Selected");
+            self.properties(ui, pick);
+            self.button(ui, Action::Delete);
+            ui.separator();
+        }
+        self.title(ui, "Result");
+        self.result(ui);
+    }
+
+    fn region(ui: &mut Ui, u: Units, r: &mut Region, two_d: bool) {
+        for (a, name) in ["x", "y", "z"].into_iter().enumerate() {
+            if two_d && a == 2 {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.label(name);
+                any(ui, u, Quantity::Length, &mut r.min[a]);
+                ui.label("to");
+                any(ui, u, Quantity::Length, &mut r.max[a]);
+            });
+        }
+    }
+
+    fn vector(ui: &mut Ui, u: Units, q: Quantity, v: &mut [f64; 3], axes: &[usize]) {
+        for &a in axes {
+            ui.horizontal(|ui| {
+                ui.label(["x", "y", "z"][a]);
+                any(ui, u, q, &mut v[a]);
+            });
+        }
+    }
+
+    fn properties(&mut self, ui: &mut Ui, pick: Pick) {
+        let d = &mut self.doc.design;
+        let (u, two_d) = (d.units, d.two_d);
+        let depth = d.size[2];
+        match pick {
+            Pick::Shape(i) => {
+                let n = d.shapes.len();
+                let s = &mut d.shapes[i];
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut s.role, Role::Design, "Solid");
+                    ui.selectable_value(&mut s.role, Role::Keep, "Must stay");
+                    ui.selectable_value(&mut s.role, Role::Hole, "Hole");
+                });
+                let pair = |ui: &mut Ui, name: &str, p: &mut [f64; 2]| {
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        any(ui, u, Quantity::Length, &mut p[0]);
+                        any(ui, u, Quantity::Length, &mut p[1]);
+                    });
+                };
+                match &mut s.geometry {
+                    Geometry::Rect { min, max } => {
+                        pair(ui, "From", min);
+                        pair(ui, "To", max);
+                    }
+                    Geometry::Circle { center, radius } => {
+                        pair(ui, "Middle", center);
+                        ui.horizontal(|ui| {
+                            ui.label("Radius");
+                            number(ui, u, Quantity::Length, radius, 1e-6);
+                        });
+                    }
+                    Geometry::Polygon { points } => {
+                        for (k, p) in points.iter_mut().enumerate().take(24) {
+                            pair(ui, &format!("{}", k + 1), p);
+                        }
+                    }
+                    Geometry::Stroke { width, .. } => {
+                        ui.horizontal(|ui| {
+                            ui.label("Width");
+                            number(ui, u, Quantity::Length, width, 1e-6);
+                        });
+                    }
+                }
+                if !two_d {
+                    let mut part = s.z.is_some();
+                    if ui.checkbox(&mut part, "Only part of the depth").changed() {
+                        s.z = part.then_some([0.0, depth]);
+                    }
+                    if let Some(z) = &mut s.z {
+                        pair(ui, "Depth", z);
+                    }
+                }
+                // Later shapes win, so order matters.
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("Earlier"))
+                        .clicked()
+                    {
+                        d.shapes.swap(i, i - 1);
+                        self.sketch.selected = Some(Pick::Shape(i - 1));
+                    }
+                    if ui
+                        .add_enabled(i + 1 < n, egui::Button::new("Later"))
+                        .clicked()
+                    {
+                        d.shapes.swap(i, i + 1);
+                        self.sketch.selected = Some(Pick::Shape(i + 1));
+                    }
+                });
+                self.dim(ui, "Where shapes overlap, the later one wins.");
+            }
+            Pick::Support(i) => {
+                let s = &mut d.supports[i];
+                ui.text_edit_singleline(&mut s.name);
+                ui.horizontal(|ui| {
+                    ui.label("Hold");
+                    for (a, name) in ["x", "y", "z"].into_iter().enumerate() {
+                        if !(two_d && a == 2) {
+                            ui.checkbox(&mut s.fix[a], name);
+                        }
+                    }
+                });
+                Self::region(ui, u, &mut s.region, two_d);
+            }
+            Pick::Load(i) => {
+                let cases: Vec<String> = d.cases.iter().map(|c| c.name.clone()).collect();
+                let l = &mut d.loads[i];
+                ui.text_edit_singleline(&mut l.name);
+                ui.horizontal_wrapped(|ui| {
+                    let kinds = [
+                        ("Force", LoadKind::Force([0.0, -1000.0, 0.0])),
+                        ("Pressure", LoadKind::Pressure(1e6)),
+                        ("Torque", LoadKind::Torque([0.0, 0.0, 10.0])),
+                        ("Gravity", LoadKind::Gravity([0.0, -9.81, 0.0])),
+                    ];
+                    for (name, new) in kinds {
+                        let on = std::mem::discriminant(&l.kind) == std::mem::discriminant(&new);
+                        if ui.selectable_label(on, name).clicked() && !on {
+                            l.kind = new;
+                        }
+                    }
+                });
+                let flat: &[usize] = if two_d { &[0, 1] } else { &[0, 1, 2] };
+                match &mut l.kind {
+                    LoadKind::Force(v) => Self::vector(ui, u, Quantity::Force, v, flat),
+                    LoadKind::Pressure(v) => {
+                        any(ui, u, Quantity::Stress, v);
+                    }
+                    LoadKind::Torque(v) => {
+                        let axes: &[usize] = if two_d { &[2] } else { &[0, 1, 2] };
+                        Self::vector(ui, u, Quantity::Torque, v, axes)
+                    }
+                    LoadKind::Gravity(v) => {
+                        for &a in flat {
+                            ui.horizontal(|ui| {
+                                ui.label(["x", "y", "z"][a]);
+                                ui.add(egui::DragValue::new(&mut v[a]).speed(0.05).suffix(" m/s2"));
+                            });
+                        }
+                    }
+                }
+                if cases.len() > 1 {
+                    egui::ComboBox::from_label("Case")
+                        .selected_text(&cases[l.case])
+                        .show_ui(ui, |ui| {
+                            for (k, c) in cases.iter().enumerate() {
+                                ui.selectable_value(&mut l.case, k, c);
+                            }
+                        });
+                }
+                if !matches!(l.kind, LoadKind::Gravity(_)) {
+                    Self::region(ui, u, &mut l.region, two_d);
+                }
+            }
+        }
+    }
+
+    fn result(&mut self, ui: &mut Ui) {
+        let u = self.doc.design.units;
+        let Some(run) = &self.run else {
+            self.dim(
+                ui,
+                "Press Analyze to see stress and load paths, or Optimize to remove material.",
+            );
+            return;
+        };
+        let Some(s) = run.handle.latest() else {
+            let text = match run.handle.state() {
+                RunState::Failed(m) => m,
+                _ => "Preparing the first step...".into(),
+            };
+            ui.label(text);
+            return;
+        };
+        let scale = run.depth_scale;
+        let part = run
+            .problem
+            .cells
+            .iter()
+            .filter(|c| **c != Cell::Void)
+            .count() as f64;
+        let cell = run.problem.grid.h.powi(3) * scale;
+        let full = part * cell * run.problem.density;
+        let cases: Vec<String> = run.problem.cases.iter().map(|c| c.name.clone()).collect();
+        let totals = self
+            .scene
+            .totals
+            .filter(|_| self.scene.revision == self.doc.revision);
+        let yielding = self
+            .doc
+            .design
+            .material
+            .yield_strength
+            .as_ref()
+            .map(|y| y.value);
+        let (analyze, state) = (run.analyze, run.handle.state());
+
+        if cases.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                for (i, c) in cases.iter().enumerate() {
+                    ui.selectable_value(&mut self.options.case, i, c);
+                }
+            });
+        }
+        let dim = color(&self.theme().text_dim);
+        egui::Grid::new("values").num_columns(2).show(ui, |ui| {
+            let mut row = |a: &str, b: String| {
+                ui.label(RichText::new(a).color(dim));
+                ui.label(b);
+                ui.end_row();
+            };
+            if let Some(t) = totals {
+                row("Peak stress", u.text(Quantity::Stress, t.von_mises));
+                match yielding {
+                    Some(y) => row("Safety", format!("{:.2}", y / t.von_mises.max(1.0))),
+                    None => row("Safety", "no yield data".into()),
+                }
+                row("Peak strain", format!("{:.4} %", t.strain * 100.0));
+                row("Max move", u.text(Quantity::Length, t.displacement));
+            }
+            row("Mass", u.text(Quantity::Mass, full * s.volume));
+            if !analyze {
+                row("Was", u.text(Quantity::Mass, full));
+                row("Kept", format!("{:.1} %", s.volume * 100.0));
+                row("Step", s.iteration.to_string());
+                row("Change", format!("{:.3}", s.change));
+            }
+            row("Compliance", u.text(Quantity::Energy, s.compliance * scale));
+            row("True error", format!("{:.0e}", s.rel_residual));
+            row("Step time", format!("{:.2} s", s.step_time.as_secs_f64()));
+        });
+        match state {
+            RunState::Failed(m) => {
+                ui.colored_label(color(&self.theme().danger), m);
+            }
+            RunState::Stopped => {
+                let text = "Stopped before converging. The shape may still change.";
+                ui.colored_label(color(&self.theme().warning), text);
+            }
+            RunState::Converged if !analyze => {
+                ui.colored_label(color(&self.theme().success), "Converged");
+            }
+            _ => {}
+        }
+        ui.colored_label(
+            color(&self.theme().warning),
+            "PRELIMINARY: stress on cubes. Peaks at corners, loads and supports are not exact.",
+        );
+        if self.options.mode == Mode::LoadPaths {
+            let (n, ok) = self.scene.lines;
+            self.dim(ui, format!("{ok} of {n} load paths reach a support."));
+        }
+    }
+
+    pub fn model_bar(&mut self, ui: &mut Ui) {
+        let has = self
+            .run
+            .as_ref()
+            .is_some_and(|r| r.handle.latest().is_some());
+        let safe = self.doc.design.material.yield_strength.is_some();
+        ui.horizontal_wrapped(|ui| {
+            for m in Mode::ALL {
+                let ok = (has || !m.needs_result()) && (m != Mode::Safety || safe);
+                let on = self.options.mode == m;
+                let r = ui.add_enabled(ok, egui::Button::selectable(on, m.label()));
+                if r.clicked() {
+                    self.options.mode = m;
+                }
+                if m == Mode::Safety && !safe {
+                    r.on_disabled_hover_text("This material has no yield strength.");
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for a in [
+                Action::ViewIso,
+                Action::ViewFront,
+                Action::ViewSide,
+                Action::ViewTop,
+                Action::XRay,
+                Action::Section,
+                Action::Bend,
+                Action::Grid,
+            ] {
+                self.button(ui, a);
+            }
+            if self.section_on {
+                for (a, name) in ["x", "y", "z"].into_iter().enumerate() {
+                    ui.selectable_value(&mut self.section.0, a, name);
+                }
+                ui.add(egui::Slider::new(&mut self.section.1, 0.0..=1.0).show_value(false));
+            }
+            if has && !self.run.as_ref().is_some_and(|r| r.analyze) {
+                ui.label("Show above");
+                ui.add(egui::Slider::new(&mut self.options.threshold, 0.1..=0.9).fixed_decimals(2));
+            }
+        });
+    }
+
+    pub fn top(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            let t = self.theme();
+            ui.label(
+                RichText::new("toposimlite")
+                    .color(color(&t.heading))
+                    .heading()
+                    .strong(),
+            );
+            let name = &self.doc.design.name;
+            let star = if self.doc.dirty() { " *" } else { "" };
+            ui.label(RichText::new(format!("{name}{star}")).color(color(&t.text_dim)));
+            let (text, c) = self.status();
+            let lamp = ui
+                .allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover())
+                .0;
+            ui.painter().circle_filled(lamp.center(), 5.0, c);
+            ui.label(RichText::new(text).color(c));
+            ui.separator();
+            ui.menu_button("File", |ui| {
+                for a in [
+                    Action::New,
+                    Action::Open,
+                    Action::Save,
+                    Action::SaveAs,
+                    Action::ExportStl,
+                ] {
+                    self.button(ui, a);
+                }
+            });
+            ui.menu_button("Examples", |ui| {
+                for d in Design::examples() {
+                    if ui.button(&d.name).clicked() {
+                        self.load(d);
+                        ui.close();
+                    }
+                }
+            });
+            for a in [Action::Undo, Action::Redo] {
+                self.button(ui, a);
+            }
+            ui.separator();
+            for a in [Action::Sketch, Action::Model] {
+                self.button(ui, a);
+            }
+            ui.separator();
+            egui::ComboBox::from_id_salt("units")
+                .selected_text(self.doc.design.units.name())
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    for u in Units::ALL {
+                        ui.selectable_value(&mut self.doc.design.units, u, u.name());
+                    }
+                });
+            let names: Vec<String> = self.themes.iter().map(|t| t.name.clone()).collect();
+            let mut pick = self.theme_index;
+            egui::ComboBox::from_id_salt("theme")
+                .selected_text(&names[pick])
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        ui.selectable_value(&mut pick, i, n);
+                    }
+                });
+            if pick != self.theme_index {
+                self.set_theme(ui.ctx(), pick);
+            }
+            self.button(ui, Action::Effects);
+        });
+    }
+
+    pub fn bottom(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            let t = self.theme();
+            let (level, text) = match self.log.last() {
+                Some(l) => l.clone(),
+                None => (Level::Info, "Ready".into()),
+            };
+            let c = match level {
+                Level::Info => color(&t.text_dim),
+                Level::Good => color(&t.success),
+                Level::Warn => color(&t.warning),
+                Level::Bad => color(&t.danger),
+            };
+            ui.menu_button("Log", |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for (_, l) in self.log.iter().rev().take(60) {
+                            ui.label(l);
+                        }
+                    });
+            });
+            ui.label(RichText::new(text).color(c));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (m, w) = self.frame_times();
+                self.dim(ui, format!("frame {m:.1} / {w:.0} ms"));
+                self.dim(ui, self.solver_name.clone());
+            });
+        });
+    }
+}

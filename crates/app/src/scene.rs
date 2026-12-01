@@ -1,0 +1,499 @@
+//! Turns documents and results into drawable scenes on a background thread.
+use std::sync::{Arc, Condvar, Mutex};
+use topo_core::{Cell, Design, Grid, Problem};
+use topo_solver::oc::Simp;
+use topo_solver::optimize::Snapshot;
+use topo_solver::recover::{load_paths, recover, Fields};
+use topo_solver::surface::{surface, Surface};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Solid,
+    Density,
+    VonMises,
+    Principal,
+    Strain,
+    Displacement,
+    Safety,
+    LoadPaths,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 8] = [
+        Mode::Solid,
+        Mode::Density,
+        Mode::VonMises,
+        Mode::Principal,
+        Mode::Strain,
+        Mode::Displacement,
+        Mode::Safety,
+        Mode::LoadPaths,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Solid => "Solid",
+            Mode::Density => "Density",
+            Mode::VonMises => "Von Mises stress",
+            Mode::Principal => "Tension / compression",
+            Mode::Strain => "Strain",
+            Mode::Displacement => "Displacement",
+            Mode::Safety => "Safety factor",
+            Mode::LoadPaths => "Load paths",
+        }
+    }
+    pub fn needs_result(self) -> bool {
+        self != Mode::Solid
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Options {
+    pub mode: Mode,
+    pub case: usize,
+    pub threshold: f32,
+    /// Exaggerated bending as a fraction of the part's size; 0 is off.
+    pub bend: f32,
+    /// Pa; safety factor needs it.
+    pub yield_strength: Option<f64>,
+    pub paths: usize,
+}
+
+#[derive(Clone)]
+pub enum Source {
+    Preview(Arc<Design>),
+    Result {
+        problem: Arc<Problem>,
+        snapshot: Arc<Snapshot>,
+    },
+}
+
+#[derive(Clone)]
+pub struct Job {
+    /// Becomes the scene's version.
+    pub serial: u64,
+    /// Document revision this belongs to.
+    pub revision: u64,
+    pub source: Source,
+    pub depth_scale: f64,
+    pub options: Options,
+}
+
+/// Position, normal, value in 0..1.
+pub type Vertex = [f32; 7];
+
+/// One thick line piece: start, end, value in -1..1.
+pub type Segment = [f32; 7];
+
+#[derive(Clone, Debug, Default)]
+pub struct Legend {
+    pub low: f64,
+    pub high: f64,
+    /// Highest value anywhere shown, which may be off the colour scale.
+    pub peak: f64,
+    pub signed: bool,
+    pub present: bool,
+}
+
+pub struct Scene {
+    pub revision: u64,
+    pub version: u64,
+    pub mode: Mode,
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub segments: Vec<Segment>,
+    pub legend: Legend,
+    pub size: [f32; 3],
+    pub surface: Arc<Surface>,
+    pub bend_factor: f64,
+    /// Load-path lines found, and how many reach a support.
+    pub lines: (usize, usize),
+    pub totals: Option<Totals>,
+}
+
+/// Highest values over the shown part, for one load case.
+#[derive(Clone, Copy, Debug)]
+pub struct Totals {
+    pub von_mises: f64,
+    pub displacement: f64,
+    pub strain: f64,
+}
+
+impl Scene {
+    pub fn empty() -> Self {
+        Scene {
+            revision: 0,
+            version: 0,
+            mode: Mode::Solid,
+            vertices: vec![],
+            indices: vec![],
+            segments: vec![],
+            legend: Legend::default(),
+            size: [0.2, 0.1, 0.05],
+            surface: Arc::default(),
+            bend_factor: 0.0,
+            lines: (0, 0),
+            totals: None,
+        }
+    }
+}
+
+/// Latest job wins; older waiting jobs are dropped.
+pub struct Builder {
+    slot: Arc<(Mutex<Option<Job>>, Condvar)>,
+    pub latest: Arc<Mutex<Arc<Scene>>>,
+}
+
+impl Builder {
+    pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
+        let slot: Arc<(Mutex<Option<Job>>, Condvar)> = Arc::default();
+        let latest = Arc::new(Mutex::new(Arc::new(Scene::empty())));
+        let (s, out) = (slot.clone(), latest.clone());
+        std::thread::spawn(move || {
+            topo_solver::optimize::lower_priority();
+            loop {
+                let job = {
+                    let mut g = s.0.lock().unwrap();
+                    loop {
+                        match g.take() {
+                            Some(j) => break j,
+                            None => g = s.1.wait(g).unwrap(),
+                        }
+                    }
+                };
+                // One bad scene must not end the thread.
+                let made = std::panic::catch_unwind(|| build(&job));
+                if let Ok(scene) = made {
+                    *out.lock().unwrap() = Arc::new(scene);
+                    wake();
+                }
+            }
+        });
+        Self { slot, latest }
+    }
+
+    pub fn submit(&self, job: Job) {
+        *self.slot.0.lock().unwrap() = Some(job);
+        self.slot.1.notify_one();
+    }
+}
+
+/// Averages a cell value to points, over visible cells only.
+fn to_points(g: &Grid, shown: &dyn Fn(usize) -> bool, value: &dyn Fn(usize) -> f64) -> Vec<f32> {
+    let mut sum = vec![0.0f64; g.nodes()];
+    let mut n = vec![0u8; g.nodes()];
+    for e in (0..g.elements()).filter(|&e| shown(e)) {
+        let v = value(e);
+        for m in g.elem_nodes(e) {
+            sum[m] += v;
+            n[m] += 1;
+        }
+    }
+    sum.iter()
+        .zip(n)
+        .map(|(s, n)| {
+            if n > 0 {
+                (s / n as f64) as f32
+            } else {
+                f32::NAN
+            }
+        })
+        .collect()
+}
+
+/// Trilinear value at a position, skipping points without a value.
+fn sample(g: &Grid, v: &[f32], x: [f32; 3]) -> f32 {
+    let n = [g.nx, g.ny, g.nz];
+    let q: [f32; 3] = std::array::from_fn(|a| (x[a] / g.h as f32).clamp(0.0, n[a] as f32));
+    let i: [usize; 3] = std::array::from_fn(|a| (q[a] as usize).min(n[a] - 1));
+    let (mut s, mut total) = (0.0, 0.0);
+    for c in 0..8usize {
+        let mut w = 1.0f32;
+        let mut m = [0; 3];
+        for a in 0..3 {
+            let t = q[a] - i[a] as f32;
+            let up = c >> a & 1;
+            w *= if up == 1 { t } else { 1.0 - t };
+            m[a] = i[a] + up;
+        }
+        let p = v[g.node(m[0], m[1], m[2])];
+        if p.is_finite() && w > 0.0 {
+            s += w * p;
+            total += w;
+        }
+    }
+    if total > 0.0 {
+        s / total
+    } else {
+        0.0
+    }
+}
+
+pub fn build(job: &Job) -> Scene {
+    let version = job.serial;
+    let o = &job.options;
+    let (grid, density): (Grid, Vec<f32>) = match &job.source {
+        Source::Preview(d) => {
+            let Ok(grid) = d.grid() else {
+                return Scene {
+                    revision: job.revision,
+                    version,
+                    ..Scene::empty()
+                };
+            };
+            let solid = |c: &Cell| (*c != Cell::Void) as u8 as f32;
+            (grid, d.voxels(&grid).iter().map(solid).collect())
+        }
+        Source::Result { problem, snapshot } => (problem.grid, snapshot.density.clone()),
+    };
+    let mesh = surface(grid, &density, o.threshold, 1.0);
+    let mut scene = Scene {
+        revision: job.revision,
+        version,
+        mode: o.mode,
+        size: [
+            (grid.nx as f64 * grid.h) as f32,
+            (grid.ny as f64 * grid.h) as f32,
+            (grid.nz as f64 * grid.h * job.depth_scale) as f32,
+        ],
+        ..Scene::empty()
+    };
+    let mut values: Option<Vec<f32>> = None;
+    let mut moved: Option<[Vec<f32>; 3]> = None;
+    if let Source::Result { problem, snapshot } = &job.source {
+        let case = o.case.min(problem.cases.len() - 1);
+        let u = &snapshot.displacement[case];
+        let shown = |e: usize| problem.active(e) && density[e] >= o.threshold;
+        let f = recover(problem, u);
+        let most = |v: &[f32]| {
+            (0..v.len())
+                .filter(|&e| shown(e))
+                .fold(0.0f32, |m, e| m.max(v[e])) as f64
+        };
+        scene.totals = Some(Totals {
+            von_mises: most(&f.von_mises),
+            displacement: most(&f.displacement),
+            strain: most(&f.equivalent_strain),
+        });
+        let (d, r) = (&density, &f);
+        let field: Option<Box<dyn Fn(usize) -> f64>> = match o.mode {
+            Mode::Solid => None,
+            Mode::Density => Some(Box::new(move |e| d[e] as f64)),
+            Mode::VonMises => Some(Box::new(move |e| r.von_mises[e] as f64)),
+            Mode::Principal | Mode::LoadPaths => Some(Box::new(move |e| r.principal[e] as f64)),
+            Mode::Strain => Some(Box::new(move |e| r.equivalent_strain[e] as f64)),
+            Mode::Displacement => Some(Box::new(move |e| r.displacement[e] as f64)),
+            Mode::Safety => o.yield_strength.map(|y| {
+                Box::new(move |e: usize| y / (r.von_mises[e] as f64).max(1.0))
+                    as Box<dyn Fn(usize) -> f64>
+            }),
+        };
+        if let Some(field) = field {
+            scene.legend = legend(o.mode, &grid, &shown, &*field);
+            values = Some(to_points(&grid, &shown, &*field));
+        }
+        if o.mode == Mode::LoadPaths {
+            paths(&mut scene, problem, case, &density, &f, o, job.depth_scale);
+        }
+        if o.bend > 0.0 {
+            let top = (0..grid.nodes())
+                .map(|n| u[3 * n].hypot(u[3 * n + 1]).hypot(u[3 * n + 2]))
+                .fold(0.0f32, f32::max);
+            let size = scene.size.iter().fold(0.0f32, |m, v| m.max(*v));
+            if top > 0.0 {
+                scene.bend_factor = (o.bend * size / top) as f64;
+                moved = Some([0, 1, 2].map(|a| (0..grid.nodes()).map(|n| u[3 * n + a]).collect()));
+            }
+        }
+    }
+    let normals = mesh.normals();
+    let l = &scene.legend;
+    let span = (l.high - l.low).max(1e-300);
+    scene.vertices = mesh
+        .points
+        .iter()
+        .zip(&normals)
+        .map(|(p, n)| {
+            let v = match &values {
+                Some(v) => ((sample(&grid, v, *p) as f64 - l.low) / span).clamp(0.0, 1.0) as f32,
+                None => 1.0,
+            };
+            let mut q = *p;
+            if let Some(m) = &moved {
+                for a in 0..3 {
+                    q[a] += sample(&grid, &m[a], *p) * scene.bend_factor as f32;
+                }
+            }
+            q[2] *= job.depth_scale as f32;
+            [q[0], q[1], q[2], n[0], n[1], n[2], v]
+        })
+        .collect();
+    scene.indices = mesh.triangles.iter().flatten().copied().collect();
+    let mut out = mesh;
+    out.points
+        .iter_mut()
+        .for_each(|p| p[2] *= job.depth_scale as f32);
+    scene.surface = Arc::new(out);
+    scene
+}
+
+fn legend(
+    mode: Mode,
+    g: &Grid,
+    shown: &dyn Fn(usize) -> bool,
+    field: &dyn Fn(usize) -> f64,
+) -> Legend {
+    let mut v: Vec<f64> = (0..g.elements()).filter(|&e| shown(e)).map(field).collect();
+    if v.is_empty() {
+        return Legend::default();
+    }
+    v.sort_by(f64::total_cmp);
+    // Peaks sit on single cells at loads and corners; the 99th percentile shows the part.
+    let at = |q: f64| v[((v.len() - 1) as f64 * q) as usize];
+    let (lowest, highest) = (v[0], v[v.len() - 1]);
+    let mut l = Legend {
+        low: 0.0,
+        high: at(0.99),
+        peak: highest,
+        signed: false,
+        present: true,
+    };
+    match mode {
+        Mode::Density => l.high = 1.0,
+        Mode::Principal | Mode::LoadPaths => {
+            let m = at(0.99).abs().max(at(0.01).abs());
+            l = Legend {
+                low: -m,
+                high: m,
+                peak: if highest.abs() > lowest.abs() {
+                    highest
+                } else {
+                    lowest
+                },
+                signed: true,
+                present: true,
+            };
+        }
+        Mode::Safety => {
+            l.high = 5.0;
+            l.peak = lowest; // the lowest safety factor is the one that matters
+        }
+        _ => {}
+    }
+    if l.high <= l.low {
+        l.high = l.low + 1.0;
+    }
+    l
+}
+
+fn paths(
+    scene: &mut Scene,
+    problem: &Problem,
+    case: usize,
+    density: &[f32],
+    f: &Fields,
+    o: &Options,
+    depth_scale: f64,
+) {
+    let lines = load_paths(
+        problem,
+        case,
+        density,
+        Simp::default(),
+        f,
+        o.threshold,
+        o.paths,
+    );
+    let top = scene.legend.high.max(1e-300) as f32;
+    scene.lines = (lines.len(), lines.iter().filter(|l| l.arrived).count());
+    let z = depth_scale as f32;
+    for l in &lines {
+        for i in 0..l.points.len() - 1 {
+            let (a, b) = (l.points[i], l.points[i + 1]);
+            let v = (l.stress[i] / top).clamp(-1.0, 1.0);
+            scene
+                .segments
+                .push([a[0], a[1], a[2] * z, b[0], b[1], b[2] * z, v]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use topo_core::Design;
+
+    fn options(mode: Mode) -> Options {
+        Options {
+            mode,
+            case: 0,
+            threshold: 0.5,
+            bend: 0.0,
+            yield_strength: None,
+            paths: 20,
+        }
+    }
+    fn result(mode: Mode) -> Job {
+        use topo_solver::cpu::CpuSolver;
+        use topo_solver::optimize::{Optimizer, Settings};
+        let mut d = Design::examples().remove(0);
+        d.cells = 16;
+        let p = d.build(100_000).unwrap().problem;
+        let s = Settings {
+            analyze_only: true,
+            ..Default::default()
+        };
+        let h = Optimizer::spawn(p.clone(), s, Box::new(CpuSolver));
+        while h.latest().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Job {
+            serial: 1,
+            revision: 7,
+            source: Source::Result {
+                problem: Arc::new(p),
+                snapshot: h.latest().unwrap(),
+            },
+            depth_scale: 1.0,
+            options: options(mode),
+        }
+    }
+
+    #[test]
+    fn every_mode_builds_finite_scenes() {
+        for mode in Mode::ALL {
+            let mut j = result(mode);
+            j.options.yield_strength = Some(250e6);
+            j.options.bend = 0.05;
+            let s = build(&j);
+            assert!(!s.vertices.is_empty(), "{mode:?}");
+            assert!(
+                s.vertices.iter().flatten().all(|v| v.is_finite()),
+                "{mode:?}"
+            );
+            assert_eq!(s.legend.present, mode != Mode::Solid, "{mode:?}");
+            assert_eq!(s.segments.is_empty(), mode != Mode::LoadPaths);
+            assert_eq!(s.revision, 7);
+        }
+    }
+
+    #[test]
+    fn safety_factor_is_off_without_a_yield_strength() {
+        assert!(!build(&result(Mode::Safety)).legend.present);
+    }
+
+    #[test]
+    fn latest_job_wins() {
+        let b = Builder::spawn(|| {});
+        let mut j = result(Mode::Solid);
+        for r in 1..=20 {
+            j.revision = r;
+            b.submit(j.clone());
+        }
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while b.latest.lock().unwrap().revision != 20 {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}

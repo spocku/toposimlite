@@ -696,10 +696,10 @@ mod tests {
         use topo_core::Cell;
         let g = Grid::new(24, 12, 8, 0.01);
         let mut p = Problem::cantilever(g);
-        for e in 0..g.elements() {
+        for (e, cell) in p.cells.iter_mut().enumerate() {
             let [i, j, _] = g.elem_ijk(e);
             if (8..14).contains(&i) && (4..9).contains(&j) {
-                p.cells[e] = Cell::Void;
+                *cell = Cell::Void;
             }
         }
         // Points with no material around them are held, as `Design::build` does.

@@ -48,7 +48,7 @@ impl DensityFilter {
         let n = [g.nx as isize, g.ny as isize, g.nz as isize];
         (0..g.elements())
             .into_par_iter()
-            .map(|e| {
+            .map(|e: usize| {
                 if self.cells[e] == Cell::Void {
                     return 0.0;
                 }
@@ -113,10 +113,16 @@ mod tests {
     fn transpose_matches_with_holes() {
         let g = Grid::new(6, 4, 3, 1.0);
         let cells: Vec<Cell> = (0..72)
-            .map(|e| if e % 5 == 0 { Cell::Void } else { Cell::Design })
+            .map(|e: usize| {
+                if e.is_multiple_of(5) {
+                    Cell::Void
+                } else {
+                    Cell::Design
+                }
+            })
             .collect();
         let f = DensityFilter::new(g, 2.3, &cells);
-        let on = |e: usize| (e % 5 != 0) as u8 as f64;
+        let on = |e: usize| !e.is_multiple_of(5) as u8 as f64;
         let x: Vec<f64> = (0..72).map(|i| on(i) * (i as f64 * 1.7).sin()).collect();
         let y: Vec<f64> = (0..72).map(|i| (i as f64 * 0.9).cos()).collect();
         let a: f64 = f.apply(&x).iter().zip(&y).map(|(a, b)| a * b).sum();

@@ -46,7 +46,8 @@ pub fn recover(p: &Problem, u: &[f32]) -> Fields {
     let g = &p.grid;
     let d = elasticity(p.e0, p.nu);
     let b = strain_matrix([0.0; 3], g.h);
-    let rows: Vec<([f32; 6], [f32; 6], f32, f32, f32, f32)> = (0..g.elements())
+    type Row = ([f32; 6], [f32; 6], f32, f32, f32, f32);
+    let rows: Vec<Row> = (0..g.elements())
         .into_par_iter()
         .map(|e| {
             if !p.active(e) {
@@ -277,12 +278,23 @@ pub fn load_paths(
                         v
                     }
                 });
-                // Slide along the outside instead of leaving through rounding.
-                let next: [f64; 3] = std::array::from_fn(|i| next[i].clamp(0.0, size[i]));
-                if !cell_of(next).is_some_and(solid) {
-                    line.arrived = held(next);
-                    break;
+                // Slide along a surface instead of leaving through rounding or a stair step.
+                let clamp =
+                    |q: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| q[i].clamp(0.0, size[i])) };
+                let ok = |q: &[f64; 3]| cell_of(*q).is_some_and(solid);
+                let mut tries = vec![clamp(next)];
+                let mut order = [0, 1, 2];
+                order.sort_by(|&i, &j| b[i].abs().total_cmp(&b[j].abs()));
+                for drop in order {
+                    let mut q = next;
+                    q[drop] = x[drop];
+                    tries.push(clamp(q));
                 }
+                let far = |q: &[f64; 3]| norm(std::array::from_fn(|i| q[i] - x[i])) > 0.1 * g.h;
+                let Some(next) = tries.into_iter().find(|q| ok(q) && far(q)) else {
+                    line.arrived = held(clamp(next));
+                    break;
+                };
                 moved += norm(std::array::from_fn(|i| next[i] - x[i]));
                 x = next;
             }
