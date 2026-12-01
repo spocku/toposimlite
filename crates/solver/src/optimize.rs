@@ -251,4 +251,25 @@ mod tests {
         assert_eq!(h.wait(), RunState::Stopped);
         assert!(t.elapsed() < Duration::from_millis(250));
     }
+
+    #[test]
+    fn gpu_and_cpu_reach_the_same_design() {
+        use crate::gpu::{GpuContext, GpuSolver};
+        let run = |solver: Box<dyn LinearSolver + Send>| {
+            let s = Settings {
+                max_iterations: 25,
+                ..Default::default()
+            };
+            let h = Optimizer::spawn(problem(), s, solver);
+            let shared = h.shared.clone();
+            let end = h.wait();
+            assert!(!matches!(end, RunState::Failed(_)), "{end:?}");
+            let snap = shared.latest.lock().unwrap().clone().unwrap();
+            snap
+        };
+        let gpu = GpuSolver::new(Arc::new(GpuContext::new().unwrap()));
+        let (a, b) = (run(Box::new(CpuSolver)), run(Box::new(gpu)));
+        assert_eq!(a.iteration, b.iteration);
+        assert!((a.compliance / b.compliance - 1.0).abs() < 1e-3);
+    }
 }

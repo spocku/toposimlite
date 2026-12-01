@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 topo-core = { path = "../core" }
 rayon = "1"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+pollster = "1.0.3"
+wgpu = "30.0.2"

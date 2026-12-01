@@ -2,5 +2,6 @@
 pub mod cpu;
 pub mod element;
 pub mod filter;
+pub mod gpu;
 pub mod oc;
 pub mod optimize;

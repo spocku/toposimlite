@@ -74,11 +74,22 @@ fn block(e: u32, c: u32, m: u32, v: vec3<f32>) -> vec3<f32> {
     }
     let body = APPLY
         .replace("//EXTRA", &extra)
-        .replace("BLOCK", if fine { "ke[c * 8u + m] * v" } else { "block(e, c, m, v)" })
+        .replace(
+            "BLOCK",
+            if fine {
+                "ke[c * 8u + m] * v"
+            } else {
+                "block(e, c, m, v)"
+            },
+        )
         .replace("SCALE", if fine { "stiff[e]" } else { "1.0" })
         .replace(
             "RESULT",
-            if residual { "b[id.x].xyz * free(mask[id.x]) - s" } else { "s" },
+            if residual {
+                "b[id.x].xyz * free(mask[id.x]) - s"
+            } else {
+                "s"
+            },
         );
     format!("{COMMON}{body}")
 }
