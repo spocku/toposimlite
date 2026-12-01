@@ -22,6 +22,9 @@ pub struct Shots {
     solving: Vec<f32>,
     idle: Vec<f32>,
     notes: Vec<String>,
+    /// This step only: frame gaps and processor time.
+    step_gaps: Vec<f32>,
+    step_work: Vec<f32>,
 }
 
 const STEPS: [&str; 14] = [
@@ -54,6 +57,8 @@ impl Shots {
             solving: vec![],
             idle: vec![],
             notes: vec![],
+            step_gaps: vec![],
+            step_work: vec![],
         }
     }
 
@@ -84,7 +89,7 @@ fn summary(name: &str, v: &[f32]) -> String {
 
 impl App {
     /// Returns true when finished.
-    pub fn run_shots(&mut self, ctx: &egui::Context, gap: f32) -> bool {
+    pub fn run_shots(&mut self, ctx: &egui::Context, gap: f32, work: f32) -> bool {
         let Some(mut s) = self.shots.take() else {
             return false;
         };
@@ -92,6 +97,8 @@ impl App {
         let busy = self.busy();
         // The first half second of each step includes set-up work.
         if s.entered && s.began.elapsed().as_secs_f32() > 0.5 && !s.asked {
+            s.step_gaps.push(gap);
+            s.step_work.push(work);
             if busy {
                 s.solving.push(gap);
             } else {
@@ -176,6 +183,10 @@ impl App {
         let ready = (solved && t > 2.5 && self.scene_is_current()) || t > 90.0;
         if ready && !s.asked {
             s.asked = true;
+            let (a, b) = (summary("gap", &s.step_gaps), summary("cpu", &s.step_work));
+            s.notes.push(format!("{name}: {a} | {b}"));
+            s.step_gaps.clear();
+            s.step_work.clear();
             s.saved = Arc::default();
             if let Some(r) = &self.run {
                 let last = r.handle.latest().map(|l| {

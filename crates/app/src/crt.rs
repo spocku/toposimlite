@@ -3,7 +3,6 @@
 use crate::theme::{rgb, Theme};
 use eframe::egui::{Pos2, Rect};
 use eframe::egui_wgpu::{self, wgpu, CallbackResources, CallbackTrait, ScreenDescriptor};
-use std::sync::Arc;
 
 const SHADER: &str = "
 struct U {
@@ -19,45 +18,22 @@ struct U {
   floor_c: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var<storage, read> trail: array<f32>;
+@group(0) @binding(1) var smooth_s: sampler;
+@group(0) @binding(2) var map: texture_2d<f32>;       // light under scanlines, light on dots, floor
+@group(0) @binding(3) var tile: texture_2d<f32>;      // scanline, dot; 12 points across
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
   return vec4(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
 }
-fn cell(x: i32, y: i32) -> f32 {
-  let w = i32(u.grid.x); let h = i32(u.grid.y);
-  return trail[clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1)];
-}
-fn lit(uv: vec2<f32>) -> f32 {
-  let p = uv * u.grid.xy - 0.5; let f = fract(p); let i = vec2<i32>(floor(p));
-  return mix(mix(cell(i.x, i.y), cell(i.x + 1, i.y), f.x),
-             mix(cell(i.x, i.y + 1), cell(i.x + 1, i.y + 1), f.x), f.y);
-}
 @fragment fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   let point = (frag.xy - u.grid.zw) / u.size.z;
-  let uv = point / u.size.xy;
-  let tau = 6.2831853;
-  var glow = lit(uv);
-  if (u.pointer.z > 0.5) {
-    let d = length(point - u.pointer.xy);
-    glow = max(glow, exp(-d * d / 4200.0));
-  }
-  glow *= u.fx.z;
-  let gap = (length(point - u.ring.xy) - u.ring.z * 700.0) / 34.0;
-  let wave = exp(-gap * gap) * clamp(1.0 - u.ring.z / 0.8, 0.0, 1.0) * u.fx.z;
-  let scan = mix(1.0, mix(0.45, 1.0, 0.5 + 0.5 * cos(point.y * tau / 4.0)), u.fx.x);
-  let c = 0.5 - 0.5 * cos(point * tau / 12.0);
-  let dots = smoothstep(0.55, 0.95, c.x * c.y) * u.fx.y;
-  let mid = uv - 0.5;
-  let tube = clamp(1.0 - dot(mid, mid) * 1.9, 0.0, 1.0) * u.more.x;
-  let band = 0.5 + 0.5 * cos(uv.y * tau + u.size.w * 0.4);
-  let energy = 0.15 * tube * tube + 0.025 * band * tube * u.fx.w + glow * 0.24 + wave * 0.26;
-  let light = energy * scan + dots * (0.035 * tube + glow * 0.4 + wave * 0.38);
-  let f = (uv - vec2(0.5, 1.15)) / vec2(1.2, 0.7);
-  let floor = clamp(1.0 - length(f) / 0.7, 0.0, 1.0) * u.more.y;
+  let m = textureSampleLevel(map, smooth_s, point / u.size.xy, 0.0).rgb;
+  let t = textureSampleLevel(tile, smooth_s, point / 12.0, 0.0).rg;
+  let scan = mix(1.0, mix(0.45, 1.0, t.x), u.fx.x);
+  let light = m.r * scan + m.g * t.y;
   // A dot every 48 points, as on the console's dot-grid backdrop.
   let q = (fract(point / 48.0) - 0.5) * 48.0;
   let grid = (1.0 - smoothstep(1.0, 1.6, length(q))) * 0.10 * u.more.y;
-  return vec4(u.back.rgb + u.phosphor.rgb * (light + grid) + u.floor_c.rgb * floor * 0.22, 1.0);
+  return vec4(u.back.rgb + u.phosphor.rgb * (light + grid) + u.floor_c.rgb * m.b, 1.0);
 }
 fn hash(p: vec2<f32>) -> f32 {
   let k = fract(vec3(p.x * 0.1031, p.y * 0.1030, (p.x + p.y) * 0.0973));
@@ -145,41 +121,73 @@ impl Tube {
         self.ring.1 < 0.9 || self.trail.iter().any(|v| *v > 0.02)
     }
 
-    pub fn draw(
-        &self,
-        rect: Rect,
-        ppp: f32,
-        time: f32,
-        pointer: Option<Pos2>,
-        theme: &Theme,
-    ) -> Background {
+    pub fn draw(&self, rect: Rect, ppp: f32, time: f32, theme: &Theme) -> Background {
         let (f, e) = (rgb(&theme.phosphor), &theme.effects);
         let b = rgb(&theme.background);
         let g = theme.floor_glow.as_deref().map_or([0.0; 3], rgb);
-        let p = pointer.map(|p| p - rect.min);
         #[rustfmt::skip]
         let uniform = [
             rect.width(), rect.height(), ppp, time,
-            self.ring.0[0], self.ring.0[1], self.ring.1, 0.0,
-            p.map_or(0.0, |p| p.x), p.map_or(0.0, |p| p.y), p.is_some() as u8 as f32, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
             f[0], f[1], f[2], 0.0,
             b[0], b[1], b[2], 0.0,
             e.scanlines, e.mesh, e.glow, e.band,
-            self.dims[0] as f32, self.dims[1] as f32, rect.left() * ppp, rect.top() * ppp,
+            0.0, 0.0, rect.left() * ppp, rect.top() * ppp,
             e.tube, e.floor, e.grain, e.sweep,
             e.vignette, e.fine_scan, e.flicker, 0.0,
             g[0], g[1], g[2], 0.0,
         ];
+        let [w, h] = self.dims;
+        let mut map = Vec::with_capacity(4 * w * h);
+        let ring_on = (1.0 - self.ring.1 / 0.8).clamp(0.0, 1.0) * e.glow;
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / h as f32;
+            let band = 0.5 + 0.5 * (v * std::f32::consts::TAU + time * 0.4).cos();
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let mid = (u - 0.5).powi(2) + (v - 0.5).powi(2);
+                let tube = (1.0 - mid * 1.9).clamp(0.0, 1.0) * e.tube;
+                let glow = self.trail[y * w + x] * e.glow;
+                let wave = if ring_on > 0.0 {
+                    let (dx, dy) = (
+                        u * rect.width() - self.ring.0[0],
+                        v * rect.height() - self.ring.0[1],
+                    );
+                    let gap = (dx.hypot(dy) - self.ring.1 * 700.0) / 34.0;
+                    (-gap * gap).exp() * ring_on
+                } else {
+                    0.0
+                };
+                let under =
+                    0.15 * tube * tube + 0.025 * band * tube * e.band + glow * 0.24 + wave * 0.26;
+                let dots = (0.035 * tube + glow * 0.4 + wave * 0.38) * e.mesh;
+                let r = ((u - 0.5) / 1.2).hypot((v - 1.15) / 0.7);
+                let floor = (1.0 - r / 0.7).clamp(0.0, 1.0) * e.floor * 0.22;
+                map.extend([under, dots, floor, 0.0].map(half));
+            }
+        }
         Background {
             uniform,
-            trail: Arc::new(self.trail.clone()),
+            map,
+            dims: [w as u32, h as u32],
         }
     }
 }
 
+/// A small non-negative number as a 16-bit float.
+fn half(v: f32) -> u16 {
+    if v < 6.2e-5 {
+        return 0;
+    }
+    let b = v.min(60000.0).to_bits();
+    ((((b >> 23) as i32 - 127 + 15) as u32) << 10 | (b >> 13 & 0x3ff)) as u16
+}
+
 pub struct Background {
     uniform: [f32; 40],
-    trail: Arc<Vec<f32>>,
+    map: Vec<u16>,
+    dims: [u32; 2],
 }
 
 /// The same frame's film grain, sweep, vignette and scanlines, over everything else.
@@ -190,7 +198,9 @@ struct Gpu {
     over: wgpu::RenderPipeline,
     over_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
-    trail: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    tile: wgpu::TextureView,
+    map: wgpu::Texture,
     group: wgpu::BindGroup,
 }
 
@@ -244,8 +254,16 @@ pub fn install(rs: &egui_wgpu::RenderState) {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let trail = trail_buffer(d, 4096);
-    let group = bind(d, &pipeline, &uniform, &trail);
+    let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let tile = tile(d, &rs.queue);
+    let map = map_texture(d, [1, 1]);
+    let group = bind(d, &pipeline, &uniform, &sampler, &map, &tile);
     let over_group = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &over.get_bind_group_layout(0),
@@ -259,38 +277,84 @@ pub fn install(rs: &egui_wgpu::RenderState) {
         over,
         over_group,
         uniform,
-        trail,
+        sampler,
+        tile,
+        map,
         group,
     });
 }
 
-fn trail_buffer(d: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
-    d.create_buffer(&wgpu::BufferDescriptor {
+fn texture(d: &wgpu::Device, size: [u32; 2], format: wgpu::TextureFormat) -> wgpu::Texture {
+    d.create_texture(&wgpu::TextureDescriptor {
         label: None,
-        size: bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
     })
+}
+
+fn map_texture(d: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
+    texture(d, size, wgpu::TextureFormat::Rgba16Float)
+}
+
+fn upload(q: &wgpu::Queue, t: &wgpu::Texture, bytes: &[u8], row: u32) {
+    q.write_texture(
+        t.as_image_copy(),
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row),
+            rows_per_image: None,
+        },
+        t.size(),
+    );
+}
+
+/// Scanline brightness and phosphor dot for one 12 x 12 point cell.
+fn tile(d: &wgpu::Device, q: &wgpu::Queue) -> wgpu::TextureView {
+    const N: u32 = 96;
+    let wave = |p: f32, period: f32| 0.5 + 0.5 * (p * std::f32::consts::TAU / period).cos();
+    let mut data = Vec::with_capacity((2 * N * N) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let [px, py] = [x, y].map(|v| (v as f32 + 0.5) * 12.0 / N as f32);
+            let c = (1.0 - wave(px, 12.0)) * (1.0 - wave(py, 12.0));
+            let t = ((c - 0.55) / 0.4).clamp(0.0, 1.0);
+            let dot = t * t * (3.0 - 2.0 * t);
+            data.extend([wave(py, 4.0), dot].map(|v| (v * 255.0).round() as u8));
+        }
+    }
+    let t = texture(d, [N, N], wgpu::TextureFormat::Rg8Unorm);
+    upload(q, &t, &data, 2 * N);
+    t.create_view(&Default::default())
 }
 
 fn bind(
     d: &wgpu::Device,
     p: &wgpu::RenderPipeline,
     uniform: &wgpu::Buffer,
-    trail: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    map: &wgpu::Texture,
+    tile: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
+    let map = map.create_view(&Default::default());
+    let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
     d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &p.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: trail.as_entire_binding(),
-            },
+            entry(0, uniform.as_entire_binding()),
+            entry(1, wgpu::BindingResource::Sampler(sampler)),
+            entry(2, wgpu::BindingResource::TextureView(&map)),
+            entry(3, wgpu::BindingResource::TextureView(tile)),
         ],
     })
 }
@@ -308,12 +372,17 @@ impl CallbackTrait for Background {
             return vec![];
         };
         queue.write_buffer(&g.uniform, 0, bytemuck::cast_slice(&self.uniform));
-        let bytes: &[u8] = bytemuck::cast_slice(&self.trail);
-        if bytes.len() as u64 > g.trail.size() {
-            g.trail = trail_buffer(device, (bytes.len() as u64).next_power_of_two());
-            g.group = bind(device, &g.pipeline, &g.uniform, &g.trail);
+        let size = g.map.size();
+        if [size.width, size.height] != self.dims {
+            g.map = map_texture(device, self.dims);
+            g.group = bind(device, &g.pipeline, &g.uniform, &g.sampler, &g.map, &g.tile);
         }
-        queue.write_buffer(&g.trail, 0, bytes);
+        upload(
+            queue,
+            &g.map,
+            bytemuck::cast_slice(&self.map),
+            8 * self.dims[0],
+        );
         vec![]
     }
 
@@ -360,6 +429,19 @@ mod tests {
         assert!((later / peak - (-1.4f32).exp()).abs() < 1e-3);
         t.step(r, None, false, 10.0);
         assert!(!t.lively());
+    }
+
+    #[test]
+    fn half_floats_are_right() {
+        for (v, want) in [
+            (0.0, 0u16),
+            (1.0, 0x3c00),
+            (0.5, 0x3800),
+            (2.0, 0x4000),
+            (0.15, 0x30cc),
+        ] {
+            assert_eq!(half(v), want, "{v}");
+        }
     }
 
     #[test]

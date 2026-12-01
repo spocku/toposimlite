@@ -943,7 +943,7 @@ impl App {
         self.tube.step(rect, pointer, pressed, dt.min(0.1));
         let draw = self
             .tube
-            .draw(rect, ctx.pixels_per_point(), time, pointer, self.theme());
+            .draw(rect, ctx.pixels_per_point(), time, self.theme());
         ui.painter()
             .add(egui_wgpu::Callback::new_paint_callback(rect, draw));
         if self.tube.lively() {
@@ -1065,7 +1065,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -1168,7 +1168,7 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.queue) {
             self.do_action(&ctx, a);
         }
-        let finished = self.run_shots(&ctx, dt * 1e3);
+        let finished = self.run_shots(&ctx, dt * 1e3, frame.info().cpu_usage.unwrap_or(0.0) * 1e3);
         self.follow();
         self.autosave();
         if self.busy() && !self.paused {
