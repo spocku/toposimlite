@@ -1,6 +1,6 @@
 # toposimlite: design
 
-Status: **draft, awaiting approval.** Items marked *(my call)* were chosen by Claude, not requested by the user.
+Status: **approved 2026-12-01.** Items marked *(my call)* were chosen by Claude, not requested by the user.
 
 ## Intent
 
@@ -144,13 +144,12 @@ Requested by the user: the interface must be easy to change later, and new featu
 
 ## GitHub and sharing
 
-- Repository: `spocku/toposimlite`, private at first *(my call)*; going public is the user's decision.
+- Repository: `spocku/toposimlite`, public under the MIT licence.
 - Claude keeps it organised and updated. Work happens on short branches; `main` always works. Finished stages are tagged with a changelog entry.
 - Friends download one portable `.exe` from Releases and open it. No Rust, Python, Node or build tools needed.
 - Automatic builds run the tests and package the release. GPU tests that the build server cannot run are run on the user's PC before release.
 - Documents: short README, getting started, troubleshooting, build guide, roadmap and changelog. Every release states its known limits and tested hardware.
 - The app is unsigned at first, so Windows SmartScreen may warn. The setup guide says so plainly and never tells people to turn protection off. Code signing costs money and is a later decision.
-- A licence must be chosen by the user before the repository goes public.
 - Commits use GitHub's private no-reply address.
 
 ## Planned features (not now)

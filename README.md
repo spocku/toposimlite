@@ -31,4 +31,4 @@ The first version targets an NVIDIA RTX 5050 laptop. Support for older systems i
 
 ## License
 
-No license has been chosen yet.
+[MIT](LICENSE): free to use, change and share.
