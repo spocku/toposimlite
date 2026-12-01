@@ -5,7 +5,13 @@ use topo_core::{Grid, Problem};
 use topo_solver::gpu::{GpuContext, GpuSolver};
 use topo_solver::optimize::{Optimizer, RunState, Settings, Snapshot};
 
+mod converge;
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "converge") {
+        return converge::run(args.get(2).map(|s| s.as_str()));
+    }
     let gpu = Arc::new(GpuContext::new().unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1)

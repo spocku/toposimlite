@@ -5,6 +5,8 @@ use topo_solver::oc::Simp;
 use topo_solver::optimize::Snapshot;
 use topo_solver::recover::{load_paths, recover, Fields};
 use topo_solver::surface::{surface, Surface};
+use topo_solver::tet::shape::{extremes, Verified};
+use topo_solver::thickness::thin_end;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -65,6 +67,8 @@ pub enum Source {
         problem: Arc<Problem>,
         snapshot: Arc<Snapshot>,
     },
+    /// The final shape on its own mesh.
+    Final(Arc<Verified>),
 }
 
 #[derive(Clone)]
@@ -110,6 +114,8 @@ pub struct Scene {
     /// Load-path lines found, and how many reach a support.
     pub lines: (usize, usize),
     pub totals: Option<Totals>,
+    /// Thickness in cells that nine tenths of the struts reach.
+    pub thin: Option<f32>,
 }
 
 /// Highest values over the shown part, for one load case.
@@ -136,6 +142,7 @@ impl Scene {
             bend_factor: 0.0,
             lines: (0, 0),
             totals: None,
+            thin: None,
         }
     }
 }
@@ -235,6 +242,7 @@ pub fn build(job: &Job) -> Scene {
     let version = job.serial;
     let o = &job.options;
     let (grid, density): (Grid, Vec<f32>) = match &job.source {
+        Source::Final(v) => return build_final(job, v),
         Source::Preview(d) => {
             let Ok(grid) = d.grid() else {
                 return Scene {
@@ -248,11 +256,18 @@ pub fn build(job: &Job) -> Scene {
         }
         Source::Result { problem, snapshot } => (problem.grid, snapshot.density.clone()),
     };
+    let thin = match &job.source {
+        Source::Result { snapshot, .. } if snapshot.beta_last > 0.0 || snapshot.volume < 1.0 => {
+            thin_end(&grid, &density, o.threshold)
+        }
+        _ => None,
+    };
     let mesh = surface(grid, &density, o.threshold, 1.0);
     let mut scene = Scene {
         revision: job.revision,
         version,
         mode: o.mode,
+        thin,
         size: [
             (grid.nx as f64 * grid.h) as f32,
             (grid.ny as f64 * grid.h) as f32,
@@ -342,6 +357,79 @@ pub fn build(job: &Job) -> Scene {
     scene
 }
 
+/// The final shape: its own closed surface, with values straight from its mesh.
+fn build_final(job: &Job, v: &Verified) -> Scene {
+    let o = &job.options;
+    let case = o.case.min(v.cases.len() - 1);
+    let r = &v.cases[case];
+    let size = v.part.model.points.iter().fold([0.0f32; 3], |m, p| {
+        std::array::from_fn(|a| m[a].max(p[a] as f32))
+    });
+    let mut scene = Scene {
+        revision: job.revision,
+        version: job.serial,
+        mode: o.mode,
+        size,
+        ..Scene::empty()
+    };
+    let moved = |n: usize| -> [f64; 3] { std::array::from_fn(|a| r.displacement[3 * n + a]) };
+    let length = |u: [f64; 3]| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+    let top = (0..v.part.model.points.len())
+        .map(|n| length(moved(n)))
+        .fold(0.0, f64::max);
+    scene.totals = Some(Totals {
+        von_mises: r.peak,
+        displacement: top,
+        strain: f64::NAN,
+    });
+    let main = |n: usize| {
+        let (hi, lo) = extremes(&r.stress[n]);
+        if hi.abs() >= lo.abs() {
+            hi
+        } else {
+            lo
+        }
+    };
+    let value: Option<Box<dyn Fn(usize) -> f64>> = match o.mode {
+        Mode::VonMises => Some(Box::new(|n| r.von_mises[n])),
+        Mode::Principal | Mode::LoadPaths => Some(Box::new(main)),
+        Mode::Displacement => Some(Box::new(|n| length(moved(n)))),
+        Mode::Safety => o.yield_strength.map(|y| {
+            Box::new(move |n: usize| y / r.von_mises[n].max(1.0)) as Box<dyn Fn(usize) -> f64>
+        }),
+        Mode::Solid | Mode::Density | Mode::Strain => None,
+    };
+    if let Some(f) = &value {
+        scene.legend = spread(o.mode, (0..v.part.model.corners).map(f).collect());
+    }
+    if o.bend > 0.0 && top > 0.0 {
+        let big = size.iter().fold(0.0f32, |m, v| m.max(*v));
+        scene.bend_factor = (o.bend * big) as f64 / top;
+    }
+    let span = (scene.legend.high - scene.legend.low).max(1e-300);
+    let normals = v.surface.normals();
+    scene.vertices = v
+        .surface
+        .points
+        .iter()
+        .zip(&normals)
+        .zip(&v.surface_from)
+        .map(|((p, n), m)| {
+            let m = *m as usize;
+            let t = match &value {
+                Some(f) => ((f(m) - scene.legend.low) / span).clamp(0.0, 1.0) as f32,
+                None => 1.0,
+            };
+            let u = moved(m);
+            let q: [f32; 3] = std::array::from_fn(|a| p[a] + (u[a] * scene.bend_factor) as f32);
+            [q[0], q[1], q[2], n[0], n[1], n[2], t]
+        })
+        .collect();
+    scene.indices = v.surface.triangles.iter().flatten().copied().collect();
+    scene.surface = Arc::new(v.surface.clone());
+    scene
+}
+
 /// Edges whose two faces meet at more than 30 degrees.
 fn sharp_edges(s: &Surface, depth: f32) -> Vec<[f32; 6]> {
     let normal = |t: &[u32; 3]| {
@@ -386,7 +474,13 @@ fn legend(
     shown: &dyn Fn(usize) -> bool,
     field: &dyn Fn(usize) -> f64,
 ) -> Legend {
-    let mut v: Vec<f64> = (0..g.elements()).filter(|&e| shown(e)).map(field).collect();
+    spread(
+        mode,
+        (0..g.elements()).filter(|&e| shown(e)).map(field).collect(),
+    )
+}
+
+fn spread(mode: Mode, mut v: Vec<f64>) -> Legend {
     if v.is_empty() {
         return Legend::default();
     }

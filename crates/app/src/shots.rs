@@ -13,6 +13,7 @@ use topo_solver::optimize::RunState;
 
 pub struct Shots {
     folder: PathBuf,
+    walk: usize,
     step: usize,
     began: Instant,
     entered: bool,
@@ -27,28 +28,46 @@ pub struct Shots {
     step_work: Vec<f32>,
 }
 
-const STEPS: [&str; 14] = [
-    "1-sketch",
-    "2-preview",
-    "3-von-mises",
-    "4-load-paths",
-    "5-bend",
-    "6-section",
-    "7-solving",
-    "8-optimized",
-    "9-tension",
-    "10-blueprint",
-    "11-paper",
-    "12-2d",
-    "13-console-preview",
-    "14-console-stress",
+/// Walks by name; `--walk` picks one.
+const WALKS: [(&str, &[&str]); 2] = [
+    (
+        "design",
+        &[
+            "1-sketch",
+            "2-preview",
+            "3-von-mises",
+            "4-load-paths",
+            "5-bend",
+            "6-section",
+            "7-solving",
+            "8-optimized",
+            "9-tension",
+            "10-blueprint",
+            "11-paper",
+            "12-2d",
+            "13-console-preview",
+            "14-console-stress",
+        ],
+    ),
+    (
+        "bone",
+        &[
+            "1-verify",
+            "2-corner",
+            "3-bone",
+            "4-bone-final",
+            "5-stress",
+            "6-print",
+        ],
+    ),
 ];
 
 impl Shots {
-    pub fn new(folder: PathBuf) -> Self {
+    pub fn new(folder: PathBuf, walk: &str) -> Self {
         let _ = std::fs::create_dir_all(&folder);
         Self {
             folder,
+            walk: WALKS.iter().position(|w| w.0 == walk).unwrap_or(0),
             step: 0,
             began: Instant::now(),
             entered: false,
@@ -105,7 +124,8 @@ impl App {
                 s.idle.push(gap);
             }
         }
-        if s.step >= STEPS.len() {
+        let steps = WALKS[s.walk].1;
+        if s.step >= steps.len() {
             let mut text = vec![summary("idle", &s.idle), summary("solving", &s.solving)];
             text.push(format!("display {}", self.ui_gpu));
             text.push(format!("font {}", self.font));
@@ -114,29 +134,29 @@ impl App {
             self.shots = Some(s);
             return true;
         }
-        let name = STEPS[s.step];
+        let name = steps[s.step];
         if !s.entered {
             s.entered = true;
             s.began = Instant::now();
-            match s.step {
-                0 => self.load(Design::examples().remove(1)),
-                1 => self.tab = Tab::Model,
-                2 => {
+            match name {
+                "1-sketch" => self.load(Design::examples().remove(1)),
+                "2-preview" => self.tab = Tab::Model,
+                "3-von-mises" => {
                     self.do_action(ctx, Action::Analyze);
                     self.options.mode = Mode::VonMises;
                 }
-                3 => self.options.mode = Mode::LoadPaths,
-                4 => {
+                "4-load-paths" => self.options.mode = Mode::LoadPaths,
+                "5-bend" => {
                     self.options.mode = Mode::Displacement;
                     self.options.bend = 0.08;
                 }
-                5 => {
+                "6-section" => {
                     self.options.bend = 0.0;
                     self.options.mode = Mode::VonMises;
                     self.section_on = true;
                     self.section = (2, 0.5);
                 }
-                6 => {
+                "7-solving" => {
                     self.section_on = false;
                     let mut d = Design::examples().remove(0);
                     d.cells = 128;
@@ -149,19 +169,19 @@ impl App {
                     self.do_action(ctx, Action::Optimize);
                     self.options.mode = Mode::Density;
                 }
-                8 => self.options.mode = Mode::Principal,
-                9 => self.set_theme(ctx, 2),
-                10 => self.set_theme(ctx, 3),
-                12 => {
+                "9-tension" => self.options.mode = Mode::Principal,
+                "10-blueprint" => self.set_theme(ctx, 2),
+                "11-paper" => self.set_theme(ctx, 3),
+                "13-console-preview" => {
                     self.set_theme(ctx, 1);
                     self.load(Design::examples().remove(1));
                     self.tab = Tab::Model;
                 }
-                13 => {
+                "14-console-stress" => {
                     self.do_action(ctx, Action::Analyze);
                     self.options.mode = Mode::LoadPaths;
                 }
-                11 => {
+                "12-2d" => {
                     self.set_theme(ctx, 0);
                     let mut d = Design::examples().remove(4);
                     d.optimize.max_iterations = 40;
@@ -171,16 +191,86 @@ impl App {
                     self.options.mode = Mode::Density;
                     self.do_action(ctx, Action::ViewFront);
                 }
+                "1-verify" => {
+                    self.load(Design::examples().remove(1));
+                    self.tab = Tab::Model;
+                    self.do_action(ctx, Action::Analyze);
+                }
+                "2-corner" => {
+                    self.options.mode = Mode::Principal;
+                    self.section_on = true;
+                    self.section = (2, 0.5);
+                }
+                "3-bone" => {
+                    self.section_on = false;
+                    let mut d = Design::examples().remove(0);
+                    d.size = [0.12, 0.06, 0.04];
+                    d.cells = 96;
+                    d.supports[0].region.max = [0.0, 0.06, 0.04];
+                    d.loads[0].region = topo_core::design::Region {
+                        min: [0.12, 0.0, 0.0],
+                        max: [0.12, 0.0, 0.04],
+                    };
+                    d.shapes[0].geometry = topo_core::design::Geometry::Rect {
+                        min: [0.0; 2],
+                        max: [0.12, 0.06],
+                    };
+                    d.optimize.radius = 2.5;
+                    d.optimize.volume_fraction = 0.45;
+                    d.optimize.bone = Some(topo_core::design::Bone {
+                        fraction: 0.55,
+                        pore: 0.016,
+                    });
+                    self.load(d);
+                    self.tab = Tab::Model;
+                    self.do_action(ctx, Action::Optimize);
+                }
+                "4-bone-final" => self.do_action(ctx, Action::Verify),
+                "5-stress" => {
+                    let mut d = Design::examples().remove(1);
+                    d.cells = 48;
+                    d.optimize.goal = topo_core::design::Goal::Light;
+                    d.optimize.stress = Some(topo_core::design::StressLimit {
+                        limit: 120e6,
+                        skip: 2.5,
+                    });
+                    self.load(d);
+                    self.tab = Tab::Model;
+                    self.do_action(ctx, Action::Optimize);
+                    self.options.mode = Mode::VonMises;
+                }
+                "6-print" => {
+                    let mut d = Design::examples().remove(4);
+                    d.cells = 120;
+                    d.optimize.overhang = Some(topo_core::design::BuildDir {
+                        axis: 1,
+                        positive: true,
+                    });
+                    self.load(d);
+                    self.tab = Tab::Model;
+                    self.do_action(ctx, Action::Optimize);
+                    self.do_action(ctx, Action::ViewFront);
+                }
                 _ => {}
             }
         }
         let t = s.began.elapsed().as_secs_f32();
-        let solved = match s.step {
-            2 | 7 | 11 | 13 => !busy && self.run.is_some(),
-            6 => t > 8.0,
+        let solved = match name {
+            "3-von-mises" | "8-optimized" | "12-2d" | "14-console-stress" => {
+                !busy && self.run.is_some()
+            }
+            "7-solving" => t > 8.0,
+            "1-verify" => {
+                if !busy && self.run.is_some() && self.final_run.is_none() {
+                    self.do_action(ctx, Action::Verify);
+                }
+                !busy && self.final_run.is_some() && !self.verifying()
+            }
+            "4-bone-final" => !self.verifying(),
+            "3-bone" | "5-stress" | "6-print" => !busy,
             _ => true,
         };
-        let ready = (solved && t > 2.5 && self.scene_is_current()) || t > 90.0;
+        let ready = (solved && t > 2.5 && self.scene_is_current()) || t > 400.0;
         if ready && !s.asked {
             s.asked = true;
             let (a, b) = (summary("gap", &s.step_gaps), summary("cpu", &s.step_work));
@@ -199,12 +289,12 @@ impl App {
                     )
                 });
                 let state = r.handle.state();
-                if !matches!(state, RunState::Running) || s.step == 6 {
+                if !matches!(state, RunState::Running) || name == "7-solving" {
                     s.notes
                         .push(format!("{name}: {state:?} {}", last.unwrap_or_default()));
                 }
             }
-            if t > 90.0 {
+            if t > 400.0 {
                 s.notes.push(format!("{name}: TIMED OUT"));
             }
             let (file, done) = (s.folder.join(format!("{name}.png")), s.saved.clone());

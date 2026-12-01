@@ -18,6 +18,27 @@ pub struct LoadCase {
     pub force: Vec<f64>,
     /// Acceleration, m/s^2. Weight follows the amount of material.
     pub gravity: [f64; 3],
+    pub spin: Option<Spin>,
+}
+
+/// Steady rotation: every bit of material is pulled away from the axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spin {
+    /// Unit vector.
+    pub axis: [f64; 3],
+    /// A point on the axis, m.
+    pub point: [f64; 3],
+    /// rad/s
+    pub omega: f64,
+}
+
+impl Spin {
+    /// Outward acceleration at a position, m/s^2.
+    pub fn at(&self, x: [f64; 3]) -> [f64; 3] {
+        let r: [f64; 3] = std::array::from_fn(|a| x[a] - self.point[a]);
+        let along: f64 = (0..3).map(|a| r[a] * self.axis[a]).sum();
+        std::array::from_fn(|a| self.omega * self.omega * (r[a] - along * self.axis[a]))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +108,7 @@ impl Problem {
                 weight: 1.0,
                 force,
                 gravity: [0.0; 3],
+                spin: None,
             }],
         }
     }
@@ -95,16 +117,34 @@ impl Problem {
         self.cells[e] != Cell::Void
     }
 
+    pub fn has_body_load(&self, case: usize) -> bool {
+        let c = &self.cases[case];
+        c.gravity != [0.0; 3] || c.spin.is_some()
+    }
+
+    /// Acceleration felt by the material of a cell, m/s^2.
+    pub fn body(&self, case: usize, e: usize) -> [f64; 3] {
+        let c = &self.cases[case];
+        let Some(s) = c.spin else { return c.gravity };
+        let x = self
+            .grid
+            .elem_ijk(e)
+            .map(|v| (v as f64 + 0.5) * self.grid.h);
+        let a = s.at(x);
+        std::array::from_fn(|i| a[i] + c.gravity[i])
+    }
+
     /// Total force of a case, including weight, for a density field.
     pub fn case_force(&self, case: usize, rho: &[f64]) -> Vec<f64> {
         let c = &self.cases[case];
         let mut f = c.force.clone();
-        if c.gravity != [0.0; 3] {
+        if self.has_body_load(case) {
             let w = self.density * self.grid.h.powi(3) / 8.0;
             for (e, r) in rho.iter().enumerate().filter(|(e, _)| self.active(*e)) {
+                let body = self.body(case, e);
                 for n in self.grid.elem_nodes(e) {
                     for a in 0..3 {
-                        f[3 * n + a] += w * r * c.gravity[a];
+                        f[3 * n + a] += w * r * body[a];
                     }
                 }
             }
@@ -320,6 +360,25 @@ mod tests {
         let want = -0.5 * 7850.0 * 24.0 * 1e-6 * 9.81;
         let got: f64 = f.iter().skip(1).step_by(3).sum();
         assert!((got / want - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn spin_pulls_outwards_with_mass_times_radius() {
+        let mut p = cant();
+        p.cases[0].force.fill(0.0);
+        p.cases[0].spin = Some(Spin {
+            axis: [0.0, 0.0, 1.0],
+            point: [0.0, 0.015, 0.0],
+            omega: 100.0,
+        });
+        let f = p.case_force(0, &[1.0; 24]);
+        // Centre of mass 0.02 m from the axis along x, on it along y.
+        let mass = 7850.0 * 24e-6;
+        let total: Vec<f64> = (0..3)
+            .map(|a| f.iter().skip(a).step_by(3).sum::<f64>())
+            .collect();
+        assert!((total[0] / (mass * 1e4 * 0.02) - 1.0).abs() < 1e-12);
+        assert!(total[1].abs() < 1e-9 && total[2] == 0.0);
     }
 
     #[test]

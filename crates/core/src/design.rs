@@ -1,11 +1,11 @@
 //! The editable project, and how it becomes a solver problem.
 use crate::material::{library, Material};
-use crate::problem::{Cell, LoadCase, Problem, ProblemError};
+use crate::problem::{Cell, LoadCase, Problem, ProblemError, Spin};
 use crate::{Grid, Units};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const FILE_VERSION: u32 = 1;
+pub const FILE_VERSION: u32 = 2;
 /// About 1 kB of graphics memory per cell was measured in stage 1.
 pub const BYTES_PER_CELL: u64 = 1100;
 
@@ -56,6 +56,49 @@ impl Geometry {
                     1 => near(points[0], points[0]),
                     _ => points.windows(2).any(|w| near(w[0], w[1])),
                 }
+            }
+        }
+    }
+
+    /// Distance to the outline, positive inside.
+    pub fn depth_at(&self, p: [f64; 2]) -> f64 {
+        let to_segment = |a: [f64; 2], b: [f64; 2]| {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let l = d[0] * d[0] + d[1] * d[1];
+            let t = if l > 0.0 {
+                (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p[0] - a[0] - t * d[0]).hypot(p[1] - a[1] - t * d[1])
+        };
+        match self {
+            Geometry::Rect { min, max } => (0..2)
+                .map(|a| (p[a] - min[a].min(max[a])).min(min[a].max(max[a]) - p[a]))
+                .fold(f64::INFINITY, f64::min),
+            Geometry::Circle { center, radius } => {
+                radius - (p[0] - center[0]).hypot(p[1] - center[1])
+            }
+            Geometry::Polygon { points } => {
+                let d = (0..points.len())
+                    .map(|i| to_segment(points[i], points[(i + 1) % points.len()]))
+                    .fold(f64::INFINITY, f64::min);
+                if self.contains(p) {
+                    d
+                } else {
+                    -d
+                }
+            }
+            Geometry::Stroke { points, width } => {
+                let d = match points.len() {
+                    0 => f64::INFINITY,
+                    1 => to_segment(points[0], points[0]),
+                    _ => points
+                        .windows(2)
+                        .map(|w| to_segment(w[0], w[1]))
+                        .fold(f64::INFINITY, f64::min),
+                };
+                width / 2.0 - d
             }
         }
     }
@@ -118,6 +161,12 @@ pub enum LoadKind {
     Torque([f64; 3]),
     /// m/s^2 on the whole part; the region is not used.
     Gravity([f64; 3]),
+    /// Steady rotation of the whole part; the region is not used.
+    Spin {
+        axis: [f64; 3],
+        point: [f64; 3],
+        rpm: f64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -134,6 +183,42 @@ pub struct Case {
     pub weight: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Goal {
+    /// As stiff as possible with a given amount of material.
+    #[default]
+    Stiff,
+    /// As light as possible without passing the stress limit.
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StressLimit {
+    /// Von Mises, Pa.
+    pub limit: f64,
+    /// Cells around supports and loads that are not checked.
+    pub skip: f64,
+}
+
+/// Bone-like: no neighbourhood may hold more than a given share of material.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bone {
+    pub fraction: f64,
+    /// Diameter of the neighbourhood, m. Sets the pore size.
+    pub pore: f64,
+}
+
+/// Printing direction: up along `axis`, or down when not `positive`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildDir {
+    pub axis: usize,
+    pub positive: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptSettings {
     pub volume_fraction: f64,
@@ -141,6 +226,17 @@ pub struct OptSettings {
     pub radius: f64,
     pub penalty: f64,
     pub max_iterations: usize,
+    #[serde(default)]
+    pub goal: Goal,
+    /// Sharpens the shape step by step so a run settles.
+    #[serde(default = "yes")]
+    pub sharpen: bool,
+    #[serde(default)]
+    pub stress: Option<StressLimit>,
+    #[serde(default)]
+    pub bone: Option<Bone>,
+    #[serde(default)]
+    pub overhang: Option<BuildDir>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -251,7 +347,12 @@ impl Design {
                 volume_fraction: 0.3,
                 radius: 1.5,
                 penalty: 3.0,
-                max_iterations: 100,
+                max_iterations: 250,
+                goal: Goal::Stiff,
+                sharpen: true,
+                stress: None,
+                bone: None,
+                overhang: None,
             },
         }
     }
@@ -270,7 +371,9 @@ impl Design {
         if head.version > FILE_VERSION {
             return Err(OpenError::Newer(head.version));
         }
-        let d: Design = serde_json::from_str(text).map_err(damaged)?;
+        // Format 1 lacks only settings that have defaults.
+        let mut d: Design = serde_json::from_str(text).map_err(damaged)?;
+        d.version = FILE_VERSION;
         if d.cases.is_empty() || d.loads.iter().any(|l| l.case >= d.cases.len()) {
             return Err(OpenError::Damaged("a load has no load case".into()));
         }
@@ -311,6 +414,26 @@ impl Design {
                 c
             })
             .collect()
+    }
+
+    /// Depth below the surface of the drawn part, m: positive inside, negative outside.
+    /// Exact near flat and round faces; the true geometry rather than its cells.
+    pub fn depth_at(&self, x: [f64; 3]) -> f64 {
+        let mut d = f64::NEG_INFINITY;
+        for s in &self.shapes {
+            let mut v = s.geometry.depth_at([x[0], x[1]]);
+            if let (Some([a, b]), false) = (s.z, self.two_d) {
+                v = v.min(x[2] - a.min(b)).min(a.max(b) - x[2]);
+            }
+            d = match s.role {
+                Role::Hole => d.min(-v),
+                _ => d.max(v),
+            };
+        }
+        for (x, s) in x.iter().zip(self.size) {
+            d = d.min(*x).min(s - x);
+        }
+        d
     }
 
     pub fn build(&self, max_cells: u64) -> Result<Built, BuildError> {
@@ -376,6 +499,7 @@ impl Design {
                     weight: c.weight,
                     force: vec![0.0; g.dofs()],
                     gravity: [0.0; 3],
+                    spin: None,
                 })
                 .collect(),
         };
@@ -412,6 +536,12 @@ impl Design {
             let numbers: Vec<f64> = match &l.kind {
                 LoadKind::Force(v) | LoadKind::Torque(v) | LoadKind::Gravity(v) => v.to_vec(),
                 LoadKind::Pressure(v) => vec![*v],
+                LoadKind::Spin { axis, point, rpm } => {
+                    let length: f64 = axis.iter().map(|v| v * v).sum();
+                    let mut v = vec![*rpm, if length > 0.0 { 0.0 } else { f64::NAN }];
+                    v.extend(axis.iter().chain(point));
+                    v
+                }
             };
             if !numbers.iter().all(|v| v.is_finite()) || l.case >= p.cases.len() {
                 return Err(BuildError::BadNumber(l.name.clone()));
@@ -423,6 +553,20 @@ impl Design {
                 }
                 continue;
             }
+            if let LoadKind::Spin { axis, point, rpm } = l.kind {
+                // A plate can only spin in its own plane, and a case has one axis.
+                let tilted = self.two_d && (axis[0] != 0.0 || axis[1] != 0.0);
+                if tilted || p.cases[l.case].spin.is_some() {
+                    return Err(BuildError::BadNumber(l.name.clone()));
+                }
+                let length = axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+                p.cases[l.case].spin = Some(Spin {
+                    axis: axis.map(|v| v / length),
+                    point,
+                    omega: rpm * std::f64::consts::TAU / 60.0,
+                });
+                continue;
+            }
             let nodes = self.pick(&p, &l.region);
             if nodes.is_empty() {
                 return Err(BuildError::LoadMisses(l.name.clone()));
@@ -431,7 +575,7 @@ impl Design {
                 LoadKind::Force(v) => share_force(&nodes, v.map(|x| x / depth_scale)),
                 LoadKind::Torque(v) => share_torque(&g, &nodes, v.map(|x| x / depth_scale)),
                 LoadKind::Pressure(v) => pressure(&p, &nodes, *v),
-                LoadKind::Gravity(_) => unreachable!(),
+                LoadKind::Gravity(_) | LoadKind::Spin { .. } => unreachable!(),
             };
             if f.is_empty() {
                 return Err(BuildError::LoadMisses(l.name.clone()));

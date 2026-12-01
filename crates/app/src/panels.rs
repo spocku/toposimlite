@@ -7,7 +7,7 @@ use crate::{App, Level, Tab};
 use eframe::egui::{self, RichText, Ui};
 use topo_core::design::*;
 use topo_core::{library, Cell, Design, Quantity, Units};
-use topo_solver::optimize::RunState;
+use topo_solver::optimize::{LimitKind, RunState};
 
 /// A number box in display units for a value stored in SI.
 fn number(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64, min: f64) -> egui::Response {
@@ -29,6 +29,14 @@ fn number(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64, min: f64) -> egui::Re
 
 fn any(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64) {
     number(ui, u, q, v, f64::MIN);
+}
+
+/// Two thirds of the yield strength when that is known.
+fn default_stress(yield_: Option<f64>) -> StressLimit {
+    StressLimit {
+        limit: yield_.map_or(10e6, |y| y / 1.5),
+        skip: 2.5,
+    }
 }
 
 impl App {
@@ -172,24 +180,41 @@ impl App {
             for a in [
                 Action::Analyze,
                 Action::Optimize,
+                Action::Verify,
                 Action::Pause,
                 Action::Stop,
             ] {
                 self.button(ui, a);
             }
         });
+        let mat_yield = self
+            .doc
+            .design
+            .material
+            .yield_strength
+            .as_ref()
+            .map(|y| y.value);
+        let cell = self.doc.design.grid().map_or(1e-3, |g| g.h);
+        let two_d = self.doc.design.two_d;
         let o = &mut self.doc.design.optimize;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut o.goal, Goal::Stiff, "Stiffest")
+                .on_hover_text("As stiff as possible with this much material");
+            ui.selectable_value(&mut o.goal, Goal::Light, "Lightest")
+                .on_hover_text("As light as possible without passing the stress limit");
+            if o.goal == Goal::Light && o.stress.is_none() {
+                o.stress = Some(default_stress(mat_yield));
+            }
+        });
         let mut percent = o.volume_fraction * 100.0;
-        ui.label("Material to keep");
-        if ui
-            .add(
-                egui::Slider::new(&mut percent, 5.0..=95.0)
-                    .suffix(" %")
-                    .fixed_decimals(0),
-            )
-            .changed()
-        {
-            o.volume_fraction = percent / 100.0;
+        if o.goal == Goal::Stiff {
+            ui.label("Material to keep");
+            let s = egui::Slider::new(&mut percent, 5.0..=95.0)
+                .suffix(" %")
+                .fixed_decimals(0);
+            if ui.add(s).changed() {
+                o.volume_fraction = percent / 100.0;
+            }
         }
         ui.label("Smallest member (cells)");
         ui.add(egui::Slider::new(&mut o.radius, 1.1..=5.0).fixed_decimals(1));
@@ -203,6 +228,93 @@ impl App {
                     .speed(0.05),
             );
         });
+        ui.checkbox(&mut o.sharpen, "Sharpen")
+            .on_hover_text("Turns half-full cells into solid or empty ones, step by step");
+        let mut stress = o.stress.is_some();
+        if ui.checkbox(&mut stress, "Stress limit").changed() {
+            o.stress = stress.then(|| default_stress(mat_yield));
+            if !stress {
+                o.goal = Goal::Stiff;
+            }
+        }
+        if let Some(s) = &mut o.stress {
+            ui.horizontal_wrapped(|ui| {
+                number(ui, u, Quantity::Stress, &mut s.limit, 1.0);
+                ui.label("skip");
+                ui.add(
+                    egui::DragValue::new(&mut s.skip)
+                        .range(0.0..=10.0)
+                        .speed(0.05)
+                        .suffix(" cells"),
+                )
+                .on_hover_text("Cells this close to supports and loads are not checked");
+            });
+        }
+        let mut bone = o.bone.is_some();
+        if ui
+            .checkbox(&mut bone, "Bone-like")
+            .on_hover_text("Limits the material in every neighbourhood, which makes a porous part")
+            .changed()
+        {
+            o.bone = bone.then_some(Bone {
+                fraction: 0.5,
+                pore: 12.0 * cell,
+            });
+            if bone {
+                o.radius = o.radius.max(2.5);
+            }
+        }
+        if let Some(b) = &mut o.bone {
+            let mut share = b.fraction * 100.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Fill");
+                let s = egui::Slider::new(&mut share, 20.0..=90.0)
+                    .suffix(" %")
+                    .fixed_decimals(0);
+                if ui.add(s).changed() {
+                    b.fraction = share / 100.0;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Pore size");
+                number(ui, u, Quantity::Length, &mut b.pore, 2.0 * cell);
+            });
+            if o.radius < 2.2 {
+                let text = "Struts may be under four cells. Raise the smallest member.";
+                ui.label(RichText::new(text).small());
+            }
+        }
+        let mut print = o.overhang.is_some();
+        if ui
+            .checkbox(&mut print, "Prints without supports")
+            .on_hover_text("Nothing may hang out by more than 45 degrees")
+            .changed()
+        {
+            o.overhang = print.then_some(BuildDir {
+                axis: 1,
+                positive: true,
+            });
+        }
+        if let Some(d) = &mut o.overhang {
+            if two_d && d.axis == 2 {
+                d.axis = 1;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Up is");
+                for (axis, name) in ["x", "y", "z"].into_iter().enumerate() {
+                    if two_d && axis == 2 {
+                        continue;
+                    }
+                    for (positive, sign) in [(true, "+"), (false, "-")] {
+                        ui.selectable_value(
+                            d,
+                            BuildDir { axis, positive },
+                            format!("{sign}{name}"),
+                        );
+                    }
+                }
+            });
+        }
 
         self.title(ui, "5 Export");
         ui.horizontal_wrapped(|ui| self.button(ui, Action::ExportStl));
@@ -501,6 +613,14 @@ impl App {
                         ("Pressure", LoadKind::Pressure(1e6)),
                         ("Torque", LoadKind::Torque([0.0, 0.0, 10.0])),
                         ("Gravity", LoadKind::Gravity([0.0, -9.81, 0.0])),
+                        (
+                            "Spin",
+                            LoadKind::Spin {
+                                axis: [0.0, 0.0, 1.0],
+                                point: [d.size[0] / 2.0, d.size[1] / 2.0, 0.0],
+                                rpm: 3000.0,
+                            },
+                        ),
                     ];
                     for (name, new) in kinds {
                         let on = std::mem::discriminant(&l.kind) == std::mem::discriminant(&new);
@@ -511,6 +631,7 @@ impl App {
                 });
                 let flat: &[usize] = if two_d { &[0, 1] } else { &[0, 1, 2] };
                 match &mut l.kind {
+                    LoadKind::Spin { .. } => {}
                     LoadKind::Force(v) => Self::vector(ui, u, Quantity::Force, v, flat),
                     LoadKind::Pressure(v) => {
                         any(ui, u, Quantity::Stress, v);
@@ -528,6 +649,21 @@ impl App {
                         }
                     }
                 }
+                if let LoadKind::Spin { axis, point, rpm } = &mut l.kind {
+                    ui.add(egui::DragValue::new(rpm).range(0.0..=1e6).suffix(" rpm"));
+                    ui.horizontal(|ui| {
+                        ui.label("Axis");
+                        for (a, name) in ["x", "y", "z"].into_iter().enumerate() {
+                            let mut v = [0.0; 3];
+                            v[a] = 1.0;
+                            if !two_d || a == 2 {
+                                ui.selectable_value(axis, v, name);
+                            }
+                        }
+                    });
+                    ui.label("Through");
+                    Self::vector(ui, u, Quantity::Length, point, &[0, 1, 2]);
+                }
                 if cases.len() > 1 {
                     egui::ComboBox::from_label("Case")
                         .selected_text(&cases[l.case])
@@ -537,7 +673,7 @@ impl App {
                             }
                         });
                 }
-                if !matches!(l.kind, LoadKind::Gravity(_)) {
+                if !matches!(l.kind, LoadKind::Gravity(_) | LoadKind::Spin { .. }) {
                     Self::region(ui, u, &mut l.region, two_d);
                 }
             }
@@ -583,6 +719,10 @@ impl App {
             .as_ref()
             .map(|y| y.value);
         let (analyze, state) = (run.analyze, run.handle.state());
+        let thin = self.scene.thin;
+        let printing = self.doc.design.optimize.overhang.is_some();
+        let checked_away = s.limits.iter().any(|l| l.kind == LimitKind::Stress);
+        let hanging = s.unsupported;
 
         if cases.len() > 1 {
             ui.horizontal_wrapped(|ui| {
@@ -616,11 +756,32 @@ impl App {
                 row("Change", format!("{:.3}", s.change));
             }
             row("Compliance", u.text(Quantity::Energy, s.compliance * scale));
+            if !analyze {
+                for l in &s.limits {
+                    let text = match l.kind {
+                        LimitKind::Stress => format!(
+                            "{} of {}",
+                            u.text(Quantity::Stress, l.value),
+                            u.text(Quantity::Stress, l.limit)
+                        ),
+                        _ => format!("{:.1} of {:.1} %", l.value * 100.0, l.limit * 100.0),
+                    };
+                    let mark = if l.met { "ok" } else { "MISSED" };
+                    row(
+                        &format!("Limit: {}", l.kind.name()),
+                        format!("{text}  {mark}"),
+                    );
+                }
+                row("Half-full", format!("{:.1} %", s.grey * 100.0));
+                if let Some(t) = thin {
+                    row("Thin struts", format!("{t:.1} cells"));
+                }
+            }
             row("True error", format!("{:.0e}", s.rel_residual));
             row("Step time", format!("{:.2} s", s.step_time.as_secs_f64()));
         });
         match state {
-            RunState::Failed(m) => {
+            RunState::Failed(m) | RunState::Infeasible(m) => {
                 ui.colored_label(color(&self.theme().danger), m);
             }
             RunState::Stopped => {
@@ -632,6 +793,27 @@ impl App {
             }
             _ => {}
         }
+        if !analyze {
+            let warn = color(&self.theme().warning);
+            if thin.is_some_and(|t| t < 4.0) {
+                let text = "Some struts are under four cells thick. Their stress is not reliable: use more detail or a larger smallest member.";
+                ui.colored_label(warn, text);
+            }
+            if printing && hanging > 0 {
+                let text = format!("{hanging} cells still hang free when printed.");
+                ui.colored_label(warn, text);
+            }
+            if checked_away {
+                self.dim(
+                    ui,
+                    "The stress limit is checked on cubes, away from supports and loads.",
+                );
+            }
+        }
+        self.final_result(ui);
+        if self.verified().is_some() && self.show_final {
+            return;
+        }
         ui.colored_label(
             color(&self.theme().warning),
             "PRELIMINARY: stress on cubes. Peaks at corners, loads and supports are not exact.",
@@ -642,15 +824,100 @@ impl App {
         }
     }
 
+    /// The final-shape analysis: what it found, and how far to trust it.
+    fn final_result(&mut self, ui: &mut Ui) {
+        if let Some(f) = self.final_run.as_ref().filter(|f| f.task.running()) {
+            let (text, share) = f.task.progress();
+            ui.separator();
+            ui.add(egui::ProgressBar::new(share).text(text));
+            return;
+        }
+        let Some(v) = self.verified() else {
+            self.dim(ui, "Press Verify to check the smooth final shape.");
+            return;
+        };
+        let u = self.doc.design.units;
+        ui.separator();
+        self.title(ui, "Final shape");
+        ui.checkbox(&mut self.show_final, "Show it");
+        let case = self.options.case.min(v.cases.len() - 1);
+        let r = &v.cases[case];
+        let (stiff, peak) = v.error(case);
+        let yielding = self.doc.design.material.yield_strength.as_ref();
+        let dim = color(&self.theme().text_dim);
+        let data = color(self.theme().data.as_ref().unwrap_or(&self.theme().text));
+        egui::Grid::new("final").num_columns(2).show(ui, |ui| {
+            let mut row = |a: &str, b: String| {
+                ui.label(RichText::new(a).color(dim));
+                ui.label(RichText::new(b).color(data));
+                ui.end_row();
+            };
+            row("Peak stress", u.text(Quantity::Stress, r.peak));
+            if let Some(y) = yielding {
+                row("Safety", format!("{:.2}", y.value / r.peak.max(1.0)));
+            }
+            let mass = v.volume * self.doc.design.material.density.value;
+            row("Mass", u.text(Quantity::Mass, mass));
+            row("Mesh change: stiffness", format!("{:.1} %", stiff * 100.0));
+            row("Mesh change: peak", format!("{:.1} %", peak * 100.0));
+            row(
+                "Elements",
+                format!(
+                    "{}k / {}k",
+                    v.coarse_elements / 1000,
+                    v.part.model.tets.len() / 1000
+                ),
+            );
+            row("True error", format!("{:.0e}", r.rel_residual));
+        });
+        let warn = color(&self.theme().warning);
+        if let Some(p) = v.peak_place(case) {
+            let text = format!("The peak is {p}; it depends on the mesh.");
+            ui.colored_label(warn, text);
+        }
+        if peak > 0.1 {
+            let text = "The two meshes disagree on the peak by more than 10 %. Do not rely on it.";
+            ui.colored_label(warn, text);
+        }
+        let growing = v.corners.iter().filter(|c| c.growing()).count();
+        if !v.corners.is_empty() {
+            let text = format!(
+                "{} sharp inward corner(s); {growing} where stress keeps growing with a finer mesh. Round them.",
+                v.corners.len()
+            );
+            ui.colored_label(warn, text);
+            for c in v.corners.iter().take(4) {
+                let p = c.at.map(|x| u.text(Quantity::Length, x));
+                let text = format!(
+                    "{}, {}, {}: {}",
+                    p[0],
+                    p[1],
+                    p[2],
+                    u.text(Quantity::Stress, c.fine)
+                );
+                self.dim(ui, text);
+            }
+        }
+        let check = v.surface.check();
+        match check.problem() {
+            Some(p) => {
+                ui.colored_label(color(&self.theme().danger), p);
+            }
+            None => self.dim(ui, "Closed surface, ready to export."),
+        }
+    }
+
     pub fn model_bar(&mut self, ui: &mut Ui) {
         let has = self
             .run
             .as_ref()
             .is_some_and(|r| r.handle.latest().is_some());
         let safe = self.doc.design.material.yield_strength.is_some();
+        let on_final = self.show_final && self.verified().is_some();
         ui.horizontal_wrapped(|ui| {
             for m in Mode::ALL {
-                let ok = (has || !m.needs_result()) && (m != Mode::Safety || safe);
+                let shown = !(on_final && matches!(m, Mode::Density | Mode::Strain));
+                let ok = (has || !m.needs_result()) && (m != Mode::Safety || safe) && shown;
                 let on = self.options.mode == m;
                 let r = ui.add_enabled(ok, egui::Button::selectable(on, m.label()));
                 if r.clicked() {

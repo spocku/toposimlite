@@ -442,7 +442,7 @@ impl Sketch {
             let c = color(&t.warning);
             let width = if on { 3.0 } else { 2.0 };
             let r = region_rect(f, &l.region);
-            if !matches!(l.kind, LoadKind::Gravity(_)) {
+            if !matches!(l.kind, LoadKind::Gravity(_) | LoadKind::Spin { .. }) {
                 p.rect_stroke(r, 0.0, Stroke::new(width, c), egui::StrokeKind::Outside);
             }
             let m = r.center();
@@ -462,6 +462,13 @@ impl Sketch {
                 LoadKind::Torque(_) => {
                     p.circle_stroke(m, 14.0, Stroke::new(width, c));
                     p.text(m, Align2::CENTER_CENTER, "T", font.clone(), c);
+                }
+                LoadKind::Spin { point, axis, .. } => {
+                    let m = f.to([point[0], point[1]]);
+                    let r = if axis[2] != 0.0 { 18.0 } else { 10.0 };
+                    p.circle_stroke(m, r, Stroke::new(width, c));
+                    p.circle_filled(m, 2.5, c);
+                    p.text(m, Align2::LEFT_BOTTOM, " rpm", font.clone(), c);
                 }
                 LoadKind::Gravity(_) => {
                     let top = f.rect.left_top() + Vec2::new(30.0, 24.0);

@@ -7,6 +7,7 @@ mod scene;
 mod shots;
 mod sketch;
 mod state;
+mod task;
 mod theme;
 mod view;
 
@@ -26,6 +27,7 @@ use topo_core::{Design, Problem, Quantity};
 use topo_solver::gpu::{GpuContext, GpuSolver};
 use topo_solver::oc::Simp;
 use topo_solver::optimize::{lower_priority, Optimizer, RunHandle, RunState, Settings};
+use topo_solver::tet::shape::{verify, Verified, BUDGET};
 
 /// About 4 GB of graphics memory.
 const MAX_CELLS: u64 = 4_000_000;
@@ -55,6 +57,13 @@ pub struct Run {
     reported: bool,
 }
 
+/// The final-shape analysis of a run's result.
+pub struct FinalRun {
+    pub task: task::Task<Verified>,
+    revision: u64,
+    number: u64,
+}
+
 type Note = (Level, String);
 type GpuSlot = Arc<Mutex<Option<Result<Arc<GpuContext>, String>>>>;
 
@@ -70,11 +79,14 @@ pub struct App {
     marks: bool,
     queue: Vec<Action>,
     run: Option<Run>,
+    final_run: Option<FinalRun>,
+    /// Show the final shape rather than the cubes, once there is one.
+    show_final: bool,
     runs: u64,
     paused: bool,
     builder: Builder,
     scene: Arc<Scene>,
-    submitted: Option<(u64, u64, usize, Options)>,
+    submitted: Option<(u64, u64, usize, bool, Options)>,
     serial: u64,
     gpu: GpuSlot,
     solver_name: String,
@@ -102,6 +114,10 @@ fn main() -> eframe::Result {
     let shots = after("--shots")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
+    let walk = after("--walk")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_default();
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(cores.saturating_sub(2).max(1))
@@ -154,7 +170,7 @@ fn main() -> eframe::Result {
             let ui_gpu = rs.adapter.get_info().name;
             let mut app = App::new(&cc.egui_ctx, ui_gpu);
             app.scripted = shots.is_some();
-            app.shots = shots.map(shots::Shots::new);
+            app.shots = shots.map(|f| shots::Shots::new(f, &walk));
             if let Some(p) = open {
                 if let Err(e) = app.doc.open(&p) {
                     app.say(Level::Bad, e);
@@ -211,6 +227,8 @@ impl App {
             marks: true,
             queue: vec![],
             run: None,
+            final_run: None,
+            show_final: true,
             runs: 0,
             paused: false,
             submitted: None,
@@ -282,6 +300,15 @@ impl App {
         self.run.as_ref().is_some_and(running)
     }
 
+    pub fn verifying(&self) -> bool {
+        self.final_run.as_ref().is_some_and(|f| f.task.running())
+    }
+
+    /// The finished final-shape analysis.
+    pub fn verified(&self) -> Option<Arc<Verified>> {
+        self.final_run.as_ref()?.task.result()
+    }
+
     pub fn scene_is_current(&self) -> bool {
         self.scene.version == self.serial
     }
@@ -298,6 +325,9 @@ impl App {
     pub fn status(&self) -> (String, Color32) {
         let t = self.theme();
         let plain = color(&t.text_dim);
+        if let Some(f) = self.final_run.as_ref().filter(|f| f.task.running()) {
+            return (f.task.progress().0, color(&t.warning));
+        }
         match self
             .run
             .as_ref()
@@ -311,6 +341,7 @@ impl App {
             }
             Some((RunState::Converged, _)) => ("Done".into(), color(&t.success)),
             Some((RunState::Stopped, _)) => ("Stopped".into(), color(&t.warning)),
+            Some((RunState::Infeasible(_), _)) => ("Limits not met".into(), color(&t.danger)),
             Some((RunState::Failed(_), _)) => ("Failed".into(), color(&t.danger)),
         }
     }
@@ -342,7 +373,9 @@ impl App {
             Action::Analyze | Action::Optimize => {
                 !self.busy() && matches!(*self.gpu.lock().unwrap(), Some(Ok(_)))
             }
-            Action::Pause | Action::Stop => self.busy(),
+            Action::Verify => has() && !self.busy() && !self.verifying(),
+            Action::Pause => self.busy(),
+            Action::Stop => self.busy() || self.verifying(),
             Action::Bend => has(),
             Action::ExportStl => !self.scene.indices.is_empty() && !self.stale(),
             Action::Effects => self.theme().effects.any(),
@@ -402,6 +435,7 @@ impl App {
             Action::Model => self.tab = Tab::Model,
             Action::Analyze => self.start(true),
             Action::Optimize => self.start(false),
+            Action::Verify => self.start_verify(ctx),
             Action::Pause => {
                 self.paused = !self.paused;
                 if let Some(r) = &self.run {
@@ -411,6 +445,9 @@ impl App {
             Action::Stop => {
                 if let Some(r) = &self.run {
                     r.handle.cancel();
+                }
+                if let Some(f) = &self.final_run {
+                    f.task.cancel();
                 }
             }
             Action::ExportStl => self.export_stl(ctx),
@@ -456,8 +493,16 @@ impl App {
                 ..Default::default()
             },
             max_iterations: o.max_iterations,
+            goal: o.goal,
+            sharpen: o.sharpen,
+            stress: o.stress,
+            local: o
+                .bone
+                .map(|b| (b.fraction, 0.5 * b.pore / built.problem.grid.h)),
+            overhang: o.overhang,
             ..Default::default()
         };
+        self.final_run = None;
         let problem = Arc::new(built.problem);
         let solver = Box::new(GpuSolver::new(gpu));
         let handle = Optimizer::spawn((*problem).clone(), settings, solver);
@@ -483,6 +528,32 @@ impl App {
         }
         let what = if analyze { "Analyzing" } else { "Optimizing" };
         self.say(Level::Info, format!("{what}..."));
+    }
+
+    fn start_verify(&mut self, ctx: &egui::Context) {
+        let Some(run) = &self.run else { return };
+        let Some(snapshot) = run.handle.latest() else {
+            return;
+        };
+        let (design, problem) = (self.doc.design.clone(), run.problem.clone());
+        let whole = run.analyze;
+        let wake = ctx.clone();
+        let task = task::Task::spawn(
+            move || wake.request_repaint(),
+            move |c| {
+                let density = (!whole).then_some(&snapshot.density[..]);
+                verify(&design, &problem, density, BUDGET, c.cancel, c.progress)
+                    .map_err(|e| e.to_string())
+            },
+        );
+        self.final_run = Some(FinalRun {
+            task,
+            revision: self.doc.revision,
+            number: run.number,
+        });
+        self.show_final = true;
+        self.tab = Tab::Model;
+        self.say(Level::Info, "Checking the final shape...");
     }
 
     fn export_stl(&mut self, ctx: &egui::Context) {
@@ -530,6 +601,7 @@ impl App {
             .is_some_and(|r| r.revision != self.doc.revision)
         {
             self.run = None;
+            self.final_run = None;
             self.paused = false;
             self.options.mode = Mode::Solid;
             self.options.bend = 0.0;
@@ -547,7 +619,7 @@ impl App {
             }
         }
         match done {
-            Some((RunState::Failed(m), _)) => self.say(Level::Bad, m),
+            Some((RunState::Failed(m) | RunState::Infeasible(m), _)) => self.say(Level::Bad, m),
             Some((RunState::Converged, n)) => {
                 self.say(Level::Good, format!("Finished after {n} step(s)."))
             }
@@ -557,6 +629,33 @@ impl App {
             ),
             None => {}
         }
+        if let Some(f) = &mut self.final_run {
+            match f.task.news() {
+                Some(Ok(v)) => {
+                    for w in &v.warnings {
+                        self.say(Level::Warn, w.clone());
+                    }
+                    self.say(
+                        Level::Good,
+                        format!("Final shape checked in {:.1} s.", v.seconds),
+                    );
+                    let m = self.options.mode;
+                    if matches!(m, Mode::Density | Mode::Strain | Mode::Solid) {
+                        self.options.mode = Mode::VonMises;
+                    }
+                }
+                Some(Err(e)) => self.say(Level::Bad, e),
+                None => {}
+            }
+        }
+        let run_number = self.run.as_ref().map_or(0, |r| r.number);
+        let final_now = self
+            .final_run
+            .as_ref()
+            .filter(|f| {
+                self.show_final && f.number == run_number && f.revision == self.doc.revision
+            })
+            .and_then(|f| f.task.result());
         let latest = self.run.as_ref().and_then(|r| {
             Some((
                 r.number,
@@ -577,7 +676,7 @@ impl App {
             o.mode = Mode::Solid;
         }
         let key = match &latest {
-            Some((n, s, _, _)) => (self.doc.revision, *n, s.iteration, *o),
+            Some((n, s, _, _)) => (self.doc.revision, *n, s.iteration, final_now.is_some(), *o),
             None => {
                 let shown = Options {
                     mode: Mode::Solid,
@@ -585,13 +684,14 @@ impl App {
                     threshold: 0.5,
                     ..*o
                 };
-                (self.doc.revision, 0, 0, shown)
+                (self.doc.revision, 0, 0, false, shown)
             }
         };
         if self.submitted != Some(key) {
             self.submitted = Some(key);
             self.serial += 1;
             let (source, depth_scale) = match latest {
+                Some(_) if final_now.is_some() => (Source::Final(final_now.unwrap()), 1.0),
                 Some((_, snapshot, problem, k)) => (Source::Result { problem, snapshot }, k),
                 None => {
                     let d = &self.doc.design;
@@ -607,7 +707,7 @@ impl App {
                 revision: self.doc.revision,
                 source,
                 depth_scale,
-                options: key.3,
+                options: key.4,
             });
         }
         self.scene = self.builder.latest.lock().unwrap().clone();
@@ -657,7 +757,7 @@ impl App {
             cage(lo, hi, theme::rgb(&t.info));
         }
         for l in &d.loads {
-            if !matches!(l.kind, LoadKind::Gravity(_)) {
+            if !matches!(l.kind, LoadKind::Gravity(_) | LoadKind::Spin { .. }) {
                 let (lo, hi) = ends(&l.region);
                 cage(lo, hi, theme::rgb(&t.warning).map(|v| v * 0.6));
             }
@@ -671,7 +771,7 @@ impl App {
                     (v, m)
                 }
                 LoadKind::Gravity(v) => (v, [size[0] * 0.5, size[1] * 1.15, size[2] * 0.5]),
-                LoadKind::Pressure(_) => continue,
+                LoadKind::Pressure(_) | LoadKind::Spin { .. } => continue,
             };
             let len = v.iter().map(|x| x * x).sum::<f64>().sqrt();
             if len == 0.0 {
@@ -1171,7 +1271,7 @@ impl eframe::App for App {
         let finished = self.run_shots(&ctx, dt * 1e3, frame.info().cpu_usage.unwrap_or(0.0) * 1e3);
         self.follow();
         self.autosave();
-        if self.busy() && !self.paused {
+        if (self.busy() && !self.paused) || self.verifying() {
             ctx.request_repaint();
         }
         if finished {

@@ -194,16 +194,13 @@ pub fn load_paths(
         })
         .collect();
     if seeds.is_empty() {
-        let grav = p.cases[case].gravity;
-        let l = norm(grav);
-        if l == 0.0 {
-            return vec![];
-        }
         seeds = (0..g.elements())
             .filter(|&e| solid(e))
-            .map(|e| {
+            .filter_map(|e| {
                 let x = g.elem_ijk(e).map(|v| (v as f64 + 0.5) * g.h);
-                (x, grav.map(|v| v / l))
+                let pull = p.body(case, e);
+                let l = norm(pull);
+                (l > 0.0).then(|| (x, pull.map(|v| v / l)))
             })
             .collect();
     }

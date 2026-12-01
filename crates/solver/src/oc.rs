@@ -14,7 +14,7 @@ impl Default for Simp {
     fn default() -> Self {
         Self {
             penalty: 3.0,
-            void_ratio: 1e-9,
+            void_ratio: 1e-6,
         }
     }
 }
@@ -36,6 +36,40 @@ impl Simp {
     }
 }
 
+/// Change of `l . u` with density when K(rho) u = f(rho), for a fixed adjoint `l`:
+/// `l . (df/drho - dK/drho u)`.
+pub fn stiffness_change(
+    p: &Problem,
+    case: usize,
+    ke: &Ke,
+    simp: Simp,
+    rho: &[f64],
+    u: &[f64],
+    l: &[f64],
+) -> Vec<f64> {
+    let g = &p.grid;
+    let weight = p.density * g.h.powi(3) / 8.0;
+    (0..g.elements())
+        .into_par_iter()
+        .map(|e| {
+            if !p.active(e) {
+                return 0.0;
+            }
+            let nodes = g.elem_nodes(e);
+            let at =
+                |v: &[f64]| -> [f64; 24] { std::array::from_fn(|i| v[3 * nodes[i / 3] + i % 3]) };
+            let (v, w) = (at(u), at(l));
+            let energy: f64 = (0..24)
+                .map(|i| w[i] * (0..24).map(|j| ke[i][j] * v[j]).sum::<f64>())
+                .sum();
+            let pull = p.body(case, e);
+            let body: f64 = (0..24).map(|i| weight * pull[i % 3] * w[i]).sum();
+            let stiff = simp.penalty * rho[e].powf(simp.penalty - 1.0);
+            body - stiff * p.e0 * (1.0 - simp.void_ratio) * energy
+        })
+        .collect()
+}
+
 /// Compliance of one case, and its gradient by physical density.
 pub fn compliance_and_gradient(
     p: &Problem,
@@ -46,7 +80,6 @@ pub fn compliance_and_gradient(
     u: &[f64],
 ) -> (f64, Vec<f64>) {
     let g = &p.grid;
-    let gravity = p.cases[case].gravity;
     let weight = p.density * g.h.powi(3) / 8.0;
     let d: Vec<f64> = (0..g.elements())
         .into_par_iter()
@@ -59,8 +92,9 @@ pub fn compliance_and_gradient(
             let energy: f64 = (0..24)
                 .map(|i| v[i] * (0..24).map(|j| ke[i][j] * v[j]).sum::<f64>())
                 .sum();
+            let pull = p.body(case, e);
             // Self-weight grows with density, so the load changes too.
-            let body: f64 = (0..24).map(|i| weight * gravity[i % 3] * v[i]).sum();
+            let body: f64 = (0..24).map(|i| weight * pull[i % 3] * v[i]).sum();
             let stiff = simp.penalty * rho[e].powf(simp.penalty - 1.0);
             2.0 * body - stiff * p.e0 * (1.0 - simp.void_ratio) * energy
         })
@@ -69,13 +103,15 @@ pub fn compliance_and_gradient(
     (crate::cpu::dot(&f, u), d)
 }
 
-/// `dv` is the gradient of total filtered volume; `target` is that volume (cell count units).
-/// Returns None when the bounds cannot reach the target volume.
-pub fn oc_update(x: &[f64], dc: &[f64], dv: &[f64], target: f64) -> Option<Vec<f64>> {
-    const MOVE: f64 = 0.2;
+/// `dv` is the gradient of total volume; `target` is the wanted `dv . x`. Goes as far towards it
+/// as one step may. None when nothing pulls the design anywhere.
+pub fn oc_update(x: &[f64], dc: &[f64], dv: &[f64], target: f64, step: f64) -> Option<Vec<f64>> {
     let next = |x: f64, dc: f64, dv: f64, lambda: f64| -> f64 {
+        if dv <= 0.0 {
+            return x; // fully sharpened: this variable has no say any more
+        }
         let want = x * ((-dc).max(0.0) / (dv * lambda)).sqrt();
-        want.clamp((x - MOVE).max(0.0), (x + MOVE).min(1.0))
+        want.clamp((x - step).max(0.0), (x + step).min(1.0))
     };
     let volume = |lambda: f64| -> f64 {
         x.par_iter()
@@ -85,7 +121,12 @@ pub fn oc_update(x: &[f64], dc: &[f64], dv: &[f64], target: f64) -> Option<Vec<f
             .sum()
     };
     // Bracket in log space so the units of compliance do not matter.
-    let scale = dc.iter().zip(dv).map(|(c, v)| -c / v).fold(0.0, f64::max);
+    let scale = dc
+        .iter()
+        .zip(dv)
+        .filter(|(_, v)| **v > 0.0)
+        .map(|(c, v)| -c / v)
+        .fold(0.0, f64::max);
     if !(scale.is_finite() && scale > 0.0) {
         return None;
     }
@@ -99,12 +140,12 @@ pub fn oc_update(x: &[f64], dc: &[f64], dv: &[f64], target: f64) -> Option<Vec<f
         }
     }
     let lambda = (0.5 * (lo + hi)).exp();
-    let y = x
-        .par_iter()
-        .zip(dc.par_iter().zip(dv))
-        .map(|(&x, (&dc, &dv))| next(x, dc, dv, lambda))
-        .collect();
-    ((volume(lambda) - target).abs() <= 1e-4 * target).then_some(y)
+    Some(
+        x.par_iter()
+            .zip(dc.par_iter().zip(dv))
+            .map(|(&x, (&dc, &dv))| next(x, dc, dv, lambda))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -180,6 +221,11 @@ mod tests {
         second.weight = 0.65;
         second.force.iter_mut().for_each(|f| *f *= -0.3);
         second.gravity = [1.0, -9.81, 3.0];
+        second.spin = Some(topo_core::Spin {
+            axis: [0.0, 0.6, 0.8],
+            point: [0.1, 0.05, 0.2],
+            omega: 20.0,
+        });
         p.cases.push(second);
         check_gradient(&p);
     }
@@ -191,15 +237,16 @@ mod tests {
         let x = vec![0.4; 72];
         let (_, dc) = eval(&p, &f, &x);
         let dv = f.transpose(&vec![1.0; 72]);
-        let y = oc_update(&x, &dc, &dv, 0.4 * 72.0).unwrap();
+        let y = oc_update(&x, &dc, &dv, 0.4 * 72.0, 0.2).unwrap();
         let mean = f.apply(&y).iter().sum::<f64>() / 72.0;
         assert!((mean - 0.4).abs() < 1e-4);
         assert!(y.iter().all(|v| (0.0..=1.0).contains(v)));
     }
 
     #[test]
-    fn unreachable_volume_is_reported() {
-        let y = oc_update(&[0.1; 8], &[-1.0; 8], &[1.0; 8], 7.9);
-        assert!(y.is_none());
+    fn a_far_target_is_approached_by_one_step() {
+        let y = oc_update(&[0.1; 8], &[-1.0; 8], &[1.0; 8], 7.9, 0.2).unwrap();
+        assert!(y.iter().all(|v| (v - 0.3).abs() < 1e-9));
+        assert!(oc_update(&[0.1; 8], &[0.0; 8], &[1.0; 8], 7.9, 0.2).is_none());
     }
 }

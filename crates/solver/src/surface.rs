@@ -12,8 +12,10 @@ pub struct Surface {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshReport {
-    /// Edges not shared by exactly two triangles running opposite ways.
+    /// Edges whose triangles do not pair up running opposite ways.
     pub open_edges: usize,
+    /// Edges where the solid only touches itself: closed, but with four triangles or more.
+    pub touching: usize,
     pub degenerate: usize,
     /// Separate pieces.
     pub bodies: usize,
@@ -219,10 +221,15 @@ impl Surface {
                 / 6.0;
         }
         edges.sort_unstable();
-        let open_edges = edges
-            .chunk_by(|a, b| a.0 == b.0)
-            .filter(|c| c.len() != 2 || c[0].1 == c[1].1)
-            .count();
+        let (mut open_edges, mut touching) = (0, 0);
+        for c in edges.chunk_by(|a, b| a.0 == b.0) {
+            let up = c.iter().filter(|e| e.1).count();
+            if 2 * up != c.len() {
+                open_edges += 1;
+            } else if c.len() > 2 {
+                touching += 1;
+            }
+        }
         let mut roots: Vec<u32> = self
             .triangles
             .iter()
@@ -232,6 +239,7 @@ impl Surface {
         roots.dedup();
         MeshReport {
             open_edges,
+            touching,
             degenerate,
             bodies: roots.len(),
             volume,

@@ -7,5 +7,5 @@ mod units;
 pub use design::Design;
 pub use grid::Grid;
 pub use material::{library, Material, Prop};
-pub use problem::{Cell, LoadCase, Problem, ProblemError};
+pub use problem::{Cell, LoadCase, Problem, ProblemError, Spin};
 pub use units::{Quantity, Units};
