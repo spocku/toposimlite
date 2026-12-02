@@ -72,7 +72,7 @@ impl App {
                 density: Some(s.density.clone()),
             });
         }
-        let built = d.build(crate::MAX_CELLS).map_err(|e| e.to_string())?;
+        let built = d.build(self.power.max_cells).map_err(|e| e.to_string())?;
         Ok(Input {
             design: d.clone(),
             problem: Arc::new(built.problem),

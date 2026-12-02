@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 6] = [
+const WALKS: [(&str, &[&str]); 7] = [
     (
         "design",
         &[
@@ -75,6 +75,19 @@ const WALKS: [(&str, &[&str]); 6] = [
             "test-charpy",
             "test-izod",
             "test-failure",
+        ],
+    ),
+    (
+        "sizes",
+        &[
+            "s-sketch-640",
+            "s-model-800",
+            "s-drawer-800",
+            "s-model-1024",
+            "s-model-1366",
+            "s-float-1366",
+            "s-dock-left-1366",
+            "s-tests-1024",
         ],
     ),
     (
@@ -183,6 +196,7 @@ impl App {
         if s.step >= steps.len() {
             let mut text = vec![summary("idle", &s.idle), summary("solving", &s.solving)];
             text.push(format!("display {}", self.ui_gpu));
+            text.push(format!("solver {}", self.solver_name));
             text.push(format!("font {}", self.font));
             text.extend(s.notes.iter().cloned());
             let _ = std::fs::write(s.folder.join("report.txt"), text.join("\n"));
@@ -337,11 +351,45 @@ impl App {
                     }
                     self.options.mode = Mode::Principal;
                 }
-                "3-no-left-panel" => self.layout.left = false,
+                "3-no-left-panel" => self.layout.steps.shown = false,
                 "4-report" => {
-                    self.layout.left = true;
+                    self.layout.steps.shown = true;
                     let path = s.folder.join("report.html");
                     self.report_to(ctx, path);
+                }
+                n if n.starts_with("s-") => {
+                    let size = n.rsplit('-').next().unwrap_or("1366");
+                    let (w, h) = match size {
+                        "640" => (640.0, 480.0),
+                        "800" => (800.0, 600.0),
+                        "1024" => (1024.0, 700.0),
+                        _ => (1366.0, 768.0),
+                    };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+                    match n {
+                        "s-sketch-640" => {
+                            self.load(Design::examples().remove(1));
+                            self.tab = Tab::Sketch;
+                        }
+                        "s-model-800" => {
+                            self.tab = Tab::Model;
+                            self.do_action(ctx, Action::Analyze);
+                            self.options.mode = Mode::VonMises;
+                        }
+                        "s-drawer-800" => self.drawer = Some(crate::layout::Pane::Results),
+                        "s-float-1366" => {
+                            self.layout.results.place = crate::layout::Place::Float;
+                            self.layout.results.float = [700.0, 140.0, 360.0, 480.0];
+                        }
+                        "s-dock-left-1366" => {
+                            self.layout.results.place = crate::layout::Place::Left
+                        }
+                        "s-tests-1024" => {
+                            self.layout = Default::default();
+                            self.tab = Tab::Tests;
+                        }
+                        _ => {}
+                    }
                 }
                 "0-part" => {
                     self.load(Design::examples().remove(0));
@@ -386,7 +434,7 @@ impl App {
             }
             "4-bone-final" => !self.verifying() && self.final_requested(),
             "3-bone" | "5-stress" | "6-print" => !busy,
-            "8-optimize" => !busy && self.run.is_some(),
+            "8-optimize" | "s-model-800" => !busy && self.run.is_some(),
             "1-tour" => !busy && self.run.is_some(),
             "4-report" => s.folder.join("report.html").exists(),
             n if n.starts_with("test-") || n == "9-fatigue-optimized" => self.test_shown(),

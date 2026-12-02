@@ -37,6 +37,7 @@ pub enum Action {
     LeftPanel,
     RightPanel,
     Effects,
+    LowPower,
 }
 
 pub struct Info {
@@ -110,6 +111,7 @@ pub const ACTIONS: &[Info] = &[
     info(Action::LeftPanel, "left-panel", "Left panel", "Show or hide the steps on the left", CTRL, Key::L),
     info(Action::RightPanel, "right-panel", "Right panel", "Show or hide the results on the right", CTRL, Key::K),
     info(Action::Effects, "effects", "Effects", "Turn screen effects on or off", NONE, Key::F10),
+    info(Action::LowPower, "low-power", "Low power", "For older or integrated-graphics computers: smaller models, slower redraws, no effects", CTRL_SHIFT, Key::P),
 ];
 
 pub fn get(action: Action) -> &'static Info {
@@ -136,7 +138,7 @@ mod tests {
 
     #[test]
     fn every_action_is_listed() {
-        // Effects is the last variant.
-        assert_eq!(ACTIONS.len(), Action::Effects as usize + 1);
+        // LowPower is the last variant.
+        assert_eq!(ACTIONS.len(), Action::LowPower as usize + 1);
     }
 }

@@ -1,0 +1,55 @@
+# Stage 7: reach (version 1.1)
+
+The user asked (2 December 2026) for the remaining roadmap items, done without waiting for approval:
+
+1. Older and lower-power computers. Target: a 7th-generation Core i5 laptop (4 threads, Intel HD 620
+   integrated graphics, 8 GB shared memory). It must open, draw, analyse and optimize; heavy work may
+   be slower but must not crash or hang the window.
+2. A window that works at any size: from a small laptop window to a 4K full screen.
+3. Docking and floating panels.
+4. Importing STL and OBJ parts.
+5. PDF through an embedded typesetter, ISO 128 drawings and DXF contours.
+6. A graphics-card version of the impact engine.
+
+## Tasks
+
+- [ ] 1 Low-power support
+  - Ask the adapter for its own limits and fit buffers and workgroups to them, never assume a
+    dedicated card's limits.
+  - Pick a default fineness from the adapter (integrated, discrete, software) and the memory it has.
+  - Fall back to a software adapter (WARP) when no graphics card works, with a clear banner.
+  - A "Low power" switch: fewer threads, lower frame rate when idle, no effects, coarser previews.
+  - Tests: limits fitting, fineness choice, running the solver with the downlevel limits wgpu
+    guarantees on any adapter.
+- [ ] 2 Window at any size
+  - Side panels collapse automatically below a width, become overlays on very narrow windows, the
+    toolbar wraps, scale follows the screen's pixel density, and the minimum window size is set.
+  - Every panel scrolls instead of cutting off.
+  - Test: layout rules for a range of window sizes; walk-through screenshots at 800x600, 1280x720,
+    1920x1080.
+- [ ] 3 Docking and floating panels
+  - Each side panel can be popped out to a floating window inside the app, moved, resized and docked
+    back on the left or right edge. The arrangement is saved.
+- [ ] 4 STL and OBJ import
+  - Binary and text STL, OBJ (triangles and polygons, negative indices). Checks: closed, consistent,
+    size. Fills the design space by an inside test (ray parity with three directions voted) at the
+    current fineness; scales to fit; units chosen on import.
+  - Tests: cube and sphere fill fractions, a hole stays empty, broken files give a clear error.
+- [ ] 5 DXF, ISO 128 drawings, PDF
+  - DXF R12 contours of the final shape cut at a height (and the outline of a 2D plate).
+  - An ISO 128 drawing sheet: first-angle projection (ISO 5456-2) front, top and side views, visible
+    lines continuous wide, hidden lines dashed narrow, title block (ISO 7200 fields), A4 or A3 frame,
+    overall dimensions (ISO 129-1). Output as SVG and inside the PDF.
+  - PDF report through an embedded typesetter (Typst), with the picture, tables and the drawing.
+  - Tests: DXF opens with a strict reader written for the test, view projection of a known block,
+    PDF starts with %PDF and contains the pages.
+- [ ] 6 Graphics-card impact engine
+  - The explicit engine's element step, nodal gather, contact and erosion as compute shaders, with
+    the CPU engine kept as the reference and the fallback.
+  - Tests: same answers as the CPU engine within a tolerance on the bar-on-wall and neck tests;
+    energy balance; speed measured.
+- [ ] 7 Bug checks, docs, release 1.1
+
+## Rulings
+
+(Decisions made without the user, written down as they come.)

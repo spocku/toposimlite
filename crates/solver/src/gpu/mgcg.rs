@@ -61,9 +61,6 @@ struct Level {
 fn node_count(n: [u32; 3]) -> u32 {
     (n[0] + 1) * (n[1] + 1) * (n[2] + 1)
 }
-fn groups(nodes: u32) -> [u32; 3] {
-    [nodes.div_ceil(64), 1, 1]
-}
 fn half(n: [u32; 3]) -> [u32; 3] {
     n.map(|v| v.div_ceil(2))
 }
@@ -245,14 +242,16 @@ impl GpuSolver {
                 (&coarsen[1], &weights)
             };
             let b = [(0, &f.dims), (1, &f.stiff), (2, table), (3, &c.stiff)];
-            setup.push(step(pl, c.n, &b));
+            let elems = c.n[0] * c.n[1] * c.n[2];
+            let per = if i == 0 { 576 } else { 64 };
+            setup.push(step(pl, gpu.groups(elems * per), &b));
         }
         for (i, l) in levels.iter().enumerate() {
             let mut b = vec![(0, &l.dims), (1, &l.stiff), (2, &l.mask), (3, &l.dinv)];
             if i == 0 {
                 b.extend([(4, &ke_buf), (5, &bound)]);
             }
-            setup.push(step(&diag[(i > 0) as usize], groups(l.nodes), &b));
+            setup.push(step(&diag[(i > 0) as usize], gpu.groups(l.nodes), &b));
         }
 
         let residual_step = |i: usize, l: &Level, x: &Buffer, rhs: &Buffer, y: &Buffer| {
@@ -264,7 +263,7 @@ impl GpuSolver {
                 (4, y),
                 (6, rhs),
             ];
-            step(&resid[(i > 0) as usize], groups(l.nodes), &b)
+            step(&resid[(i > 0) as usize], gpu.groups(l.nodes), &b)
         };
         // Chebyshev on [low, 1]; `zero` starts from x = 0.
         let smooth =
@@ -295,7 +294,7 @@ impl GpuSolver {
                     let coef = gpu.uniform(&flags);
                     let r = if start_zero { &l.b } else { &l.r };
                     let b = [(0, &coef), (1, &l.dinv), (2, r), (3, &l.d), (4, &l.x)];
-                    out.push(step(&cheb, groups(l.nodes), &b));
+                    out.push(step(&cheb, gpu.groups(l.nodes), &b));
                 }
             };
         // One V-cycle: level 0's `b` in, its `x` out.
@@ -306,13 +305,13 @@ impl GpuSolver {
             smooth(&mut cycle, i, l, SMOOTH_STEPS, 0.1, true);
             cycle.push(residual_step(i, l, &l.x, &l.b, &l.r));
             let b = [(0, &l.dims), (1, &l.r), (2, &c.mask), (3, &c.b)];
-            cycle.push(step(&restrict, groups(c.nodes), &b));
+            cycle.push(step(&restrict, gpu.groups(c.nodes), &b));
         }
         smooth(&mut cycle, last, &levels[last], COARSEST_STEPS, 0.005, true);
         for i in (0..last).rev() {
             let (l, c) = (&levels[i], &levels[i + 1]);
             let b = [(0, &l.dims), (1, &c.x), (2, &l.mask), (3, &l.x)];
-            cycle.push(step(&prolong, groups(l.nodes), &b));
+            cycle.push(step(&prolong, gpu.groups(l.nodes), &b));
             smooth(&mut cycle, i, l, SMOOTH_STEPS, 0.1, false);
         }
 
@@ -327,7 +326,11 @@ impl GpuSolver {
         let dot_b = gpu.pipeline(&shaders::dot_total());
         let dot = |out: &mut Vec<Step>, a: &Buffer, b: &Buffer, slot: u32| {
             let s = gpu.uniform(&[slot, chunks, 0, 0]);
-            out.push(step(&dot_a, [chunks, 1, 1], &[(0, a), (1, b), (2, &part)]));
+            out.push(step(
+                &dot_a,
+                gpu.groups(f.nodes),
+                &[(0, a), (1, b), (2, &part)],
+            ));
             out.push(step(
                 &dot_b,
                 [1, 1, 1],
@@ -338,7 +341,7 @@ impl GpuSolver {
         let update_p = gpu.pipeline(&shaders::update_p());
         let product = step(
             &apply,
-            groups(f.nodes),
+            gpu.groups(f.nodes),
             &[
                 (0, &f.dims),
                 (1, &f.stiff),
@@ -350,7 +353,7 @@ impl GpuSolver {
         let finish = |out: &mut Vec<Step>| {
             dot(out, &f.b, &f.x, 5);
             let b = [(0, &scalars), (1, &f.x), (2, &p_buf)];
-            out.push(step(&update_p, groups(f.nodes), &b));
+            out.push(step(&update_p, gpu.groups(f.nodes), &b));
         };
         let copy = |s: &Step| Step {
             pipeline: s.pipeline.clone(),
@@ -365,7 +368,7 @@ impl GpuSolver {
         dot(&mut iterate, &p_buf, &q, 1);
         iterate.push(step(
             &update_xr,
-            groups(f.nodes),
+            gpu.groups(f.nodes),
             &[(0, &scalars), (1, &p_buf), (2, &q), (3, &x), (4, &f.b)],
         ));
         dot(&mut iterate, &f.b, &f.b, 4);
@@ -537,6 +540,9 @@ mod tests {
             .collect()
     }
     fn compare(p: &Problem, modulus: &[f64]) -> SolveReport {
+        compare_with(solver(), p, modulus)
+    }
+    fn compare_with(mut gpu: GpuSolver, p: &Problem, modulus: &[f64]) -> SolveReport {
         let opts = SolveOpts {
             tolerance: 1e-8,
             ..Default::default()
@@ -555,7 +561,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let rep = solver()
+        let rep = gpu
             .solve(p, &p.cases[0].force, modulus, &mut b, &opts)
             .unwrap();
         let top = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
@@ -576,7 +582,51 @@ mod tests {
 
     #[test]
     fn picks_the_dedicated_card() {
-        assert!(GpuContext::new().unwrap().is_discrete());
+        assert!(GpuContext::with(&crate::gpu::Choice::Best)
+            .unwrap()
+            .is_discrete());
+    }
+
+    /// Long dispatches wrap onto more rows on adapters that allow only 65,535 groups a side.
+    /// A row of 7 groups forces every program through that path.
+    #[test]
+    fn many_row_dispatch_matches_cpu() {
+        let mut gpu = GpuContext::new().unwrap();
+        gpu.cap_row(7);
+        let p = Problem::cantilever(Grid::new(20, 10, 6, 0.01));
+        let m: Vec<f64> = noise(p.grid.elements(), 5.0)
+            .iter()
+            .map(|v| p.e0 * (v.abs() + 0.05))
+            .collect();
+        compare_with(GpuSolver::new(Arc::new(gpu)), &p, &m);
+    }
+
+    /// The integrated chip and Windows' software renderer give the same answers.
+    #[test]
+    fn other_adapters_match_cpu() {
+        use crate::gpu::{AdapterKind, Choice};
+        let p = Problem::cantilever(Grid::new(16, 8, 6, 0.01));
+        let m = vec![p.e0; p.grid.elements()];
+        let mut ran = 0;
+        for kind in [AdapterKind::Integrated, AdapterKind::Software] {
+            let Ok(gpu) = GpuContext::with(&Choice::Kind(kind)) else {
+                continue;
+            };
+            if gpu.kind() != kind {
+                eprintln!("no {} adapter here", kind.name());
+                continue;
+            }
+            eprintln!(
+                "{}: {} ({})",
+                kind.name(),
+                gpu.adapter_name(),
+                gpu.backend()
+            );
+            compare_with(GpuSolver::new(Arc::new(gpu)), &p, &m);
+            ran += 1;
+        }
+        // Windows always has the software renderer.
+        assert!(ran >= 1);
     }
 
     #[test]
@@ -721,5 +771,57 @@ mod tests {
     fn thin_slab_matches_cpu() {
         let p = Problem::cantilever(Grid::new(48, 24, 1, 0.01));
         compare(&p, &vec![p.e0; p.grid.elements()]);
+    }
+}
+
+#[cfg(test)]
+mod profile {
+    use super::*;
+    use std::time::Instant;
+
+    fn wait(g: &GpuContext) {
+        g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+
+    /// Time of each solver phase on the chosen adapter (TOPO_GPU). Run by hand.
+    #[test]
+    #[ignore]
+    fn profile_phases() {
+        let gpu = Arc::new(GpuContext::new().unwrap());
+        eprintln!("{}", gpu.adapter_name());
+        let p = Problem::cantilever(Grid::new(64, 32, 32, 0.01));
+        let mut s = GpuSolver::new(gpu.clone());
+        s.prepare(&p).unwrap();
+        let sys = s.system.as_ref().unwrap();
+        let m = vec![1.0f32; p.grid.elements()];
+        s.write(&sys.modulus, &m);
+        let time = |name: &str, steps: &[Step], n: usize| {
+            s.run(steps, 1);
+            wait(&gpu);
+            let t = Instant::now();
+            s.run(steps, n);
+            wait(&gpu);
+            eprintln!(
+                "{name}: {:.2} ms",
+                t.elapsed().as_secs_f64() * 1e3 / n as f64
+            );
+        };
+        for (i, st) in sys.setup.iter().enumerate() {
+            time(
+                &format!("setup {i} size {:?}", st.size),
+                std::slice::from_ref(st),
+                3,
+            );
+        }
+        time("setup all", &sys.setup, 3);
+        time("product", std::slice::from_ref(&sys.product), 20);
+        time("iterate", &sys.iterate, 10);
+        for (i, st) in sys.iterate.iter().enumerate() {
+            time(
+                &format!("iter step {i} size {:?}", st.size),
+                std::slice::from_ref(st),
+                10,
+            );
+        }
     }
 }

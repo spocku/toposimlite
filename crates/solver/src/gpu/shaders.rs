@@ -28,26 +28,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let n = dims.n.xyz;
   if (id.x >= nodes(n)) { return; }
   let p = node_at(id.x, n);
-  var near: array<vec3<f32>, 27>;
-  for (var k = 0u; k < 27u; k++) {
-    let q = p + vec3(k % 3u, (k / 3u) % 3u, k / 9u);      // offset by +1
-    if (all(q >= vec3(1u)) && all(q <= n + vec3(1u))) {
-      let m = node_id(q - vec3(1u), n);
-      near[k] = x[m].xyz * free(mask[m]);
-    }
-  }
+  // Neighbours are read where they are used: a private array of them is slow on integrated
+  // graphics, which keep it in memory rather than registers.
   var s = vec3<f32>(0.0);
   for (var c = 0u; c < 8u; c++) {
     let o = corner(c);
     if (any(p < o) || any(p - o >= n)) { continue; }
-    let e = elem_id(p - o, n);
-    var t = vec3<f32>(0.0);
+    let base = p - o;
+    let e = elem_id(base, n);
     for (var m = 0u; m < 8u; m++) {
-      let w = vec3(1u) - o + corner(m);
-      let v = near[w.x + 3u * w.y + 9u * w.z];
-      t += block(e, c, m, v);
+      let k = node_id(base + corner(m), n);
+      s += block(e, c, m, x[k].xyz * free(mask[k]));
     }
-    s += t;
   }
   s *= free(mask[id.x]);
   y[id.x] = vec4(b[id.x].xyz * free(mask[id.x]) - s, 0.0);
@@ -185,6 +177,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 }
 
 /// First coarse level: each matrix is a weighted sum of eight fixed child matrices.
+/// One thread per stored number (576 per coarse element).
 pub fn coarsen_fine() -> String {
     format!(
         "{COMMON}
@@ -192,26 +185,24 @@ pub fn coarsen_fine() -> String {
 @group(0) @binding(1) var<storage, read> fine: array<f32>;
 @group(0) @binding(2) var<storage, read> child: array<f32>;
 @group(0) @binding(3) var<storage, read_write> coarse: array<f32>;
-@compute @workgroup_size(1)
+@compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
   let n = dims.n.xyz; let c = dims.c.xyz;
-  if (any(id >= c)) {{ return; }}
-  let e = elem_id(id, c);
-  var w: array<f32, 8>;
+  let e = id.x / 576u; let i = id.x % 576u;
+  if (e >= c.x * c.y * c.z) {{ return; }}
+  let cp = vec3(e % c.x, (e / c.x) % c.y, e / (c.x * c.y));
+  var s = 0.0;
   for (var k = 0u; k < 8u; k++) {{
-    let q = 2u * id + corner(k);
-    if (all(q < n)) {{ w[k] = fine[elem_id(q, n)]; }}
+    let q = 2u * cp + corner(k);
+    if (all(q < n)) {{ s += fine[elem_id(q, n)] * child[k * 576u + i]; }}
   }}
-  for (var i = 0u; i < 576u; i++) {{
-    var s = 0.0;
-    for (var k = 0u; k < 8u; k++) {{ s += w[k] * child[k * 576u + i]; }}
-    coarse[e * 576u + i] = s;
-  }}
+  coarse[id.x] = s;
 }}"
     )
 }
 
-/// Deeper levels: Galerkin product of the eight child matrices.
+/// Deeper levels: Galerkin product of the eight child matrices. One thread per 3 x 3 block
+/// (64 per coarse element), so a workgroup shares one element's children in its cache.
 pub fn coarsen_coarse() -> String {
     format!(
         "{COMMON}
@@ -219,31 +210,35 @@ pub fn coarsen_coarse() -> String {
 @group(0) @binding(1) var<storage, read> fine: array<f32>;
 @group(0) @binding(2) var<storage, read> weight: array<f32>;   // child, child node, coarse node
 @group(0) @binding(3) var<storage, read_write> coarse: array<f32>;
-@compute @workgroup_size(1)
+@compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
   let n = dims.n.xyz; let c = dims.c.xyz;
-  if (any(id >= c)) {{ return; }}
-  var out: array<f32, 576>;
+  let e = id.x / 64u; let ij = id.x % 64u;
+  if (e >= c.x * c.y * c.z) {{ return; }}
+  let i = ij / 8u; let j = ij % 8u;
+  let cp = vec3(e % c.x, (e / c.x) % c.y, e / (c.x * c.y));
+  var out: mat3x3<f32>;
   for (var k = 0u; k < 8u; k++) {{
-    let q = 2u * id + corner(k);
+    let q = 2u * cp + corner(k);
     if (any(q >= n)) {{ continue; }}
     let f = elem_id(q, n) * 576u;
-    for (var a = 0u; a < 8u; a++) {{ for (var b = 0u; b < 8u; b++) {{
-      var m: array<f32, 9>;
-      for (var t = 0u; t < 9u; t++) {{ m[t] = fine[f + (a * 8u + b) * 9u + t]; }}
-      for (var i = 0u; i < 8u; i++) {{
-        let wi = weight[k * 64u + a * 8u + i];
-        if (wi == 0.0) {{ continue; }}
-        for (var j = 0u; j < 8u; j++) {{
-          let w = wi * weight[k * 64u + b * 8u + j];
-          if (w == 0.0) {{ continue; }}
-          for (var t = 0u; t < 9u; t++) {{ out[(i * 8u + j) * 9u + t] += w * m[t]; }}
-        }}
+    for (var a = 0u; a < 8u; a++) {{
+      let wi = weight[k * 64u + a * 8u + i];
+      if (wi == 0.0) {{ continue; }}
+      for (var b = 0u; b < 8u; b++) {{
+        let w = wi * weight[k * 64u + b * 8u + j];
+        if (w == 0.0) {{ continue; }}
+        let o = f + (a * 8u + b) * 9u;
+        out[0] += w * vec3(fine[o], fine[o + 1u], fine[o + 2u]);
+        out[1] += w * vec3(fine[o + 3u], fine[o + 4u], fine[o + 5u]);
+        out[2] += w * vec3(fine[o + 6u], fine[o + 7u], fine[o + 8u]);
       }}
-    }} }}
+    }}
   }}
-  let e = elem_id(id, c) * 576u;
-  for (var t = 0u; t < 576u; t++) {{ coarse[e + t] = out[t]; }}
+  let o = e * 576u + ij * 9u;
+  for (var r = 0u; r < 3u; r++) {{
+    coarse[o + 3u * r] = out[r].x; coarse[o + 3u * r + 1u] = out[r].y; coarse[o + 3u * r + 2u] = out[r].z;
+  }}
 }}"
     )
 }
@@ -329,7 +324,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
   w[l] = 0.0;
   if (id.x < arrayLength(&a)) { w[l] = dot(a[id.x].xyz, b[id.x].xyz); }
   workgroupBarrier();
-  if (l == 0u) {
+  if (l == 0u && g.x < arrayLength(&part)) {
     var s = 0.0;
     for (var i = 0u; i < 64u; i++) { s += w[i]; }
     part[g.x] = s;

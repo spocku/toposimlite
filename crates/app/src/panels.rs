@@ -1,5 +1,6 @@
 //! The cards around the drawing: workflow on the left, properties and results on the right.
 use crate::actions::{self, Action};
+use crate::layout::{Fit, Layout, Pane};
 use crate::scene::Mode;
 use crate::sketch::{role_color, Pick, Tool};
 use crate::theme::color;
@@ -126,6 +127,24 @@ impl App {
                 g.nx, g.ny, g.nz
             );
             self.dim(ui, text);
+            if let Some(rate) = self.step_rate {
+                let step = rate * g.elements() as f64;
+                let text = format!(
+                    "About {} a step here; an optimization takes 50 to 150 steps",
+                    seconds(step)
+                );
+                self.dim(ui, text);
+            }
+            if g.elements() as u64 > self.power.max_cells {
+                let t = self.theme().warning.clone();
+                ui.colored_label(
+                    color(&t),
+                    format!(
+                        "Too fine for this computer (limit {}k cells). Lower Detail.",
+                        self.power.max_cells / 1000
+                    ),
+                );
+            }
         }
         if self.tab == Tab::Sketch {
             ui.horizontal_wrapped(|ui| {
@@ -970,19 +989,35 @@ impl App {
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            for a in [
-                Action::ViewIso,
-                Action::ViewFront,
-                Action::ViewSide,
-                Action::ViewTop,
-                Action::XRay,
-                Action::Section,
-                Action::Bend,
-                Action::Grid,
-            ] {
-                self.button(ui, a);
+        let views = [
+            Action::ViewIso,
+            Action::ViewFront,
+            Action::ViewSide,
+            Action::ViewTop,
+            Action::XRay,
+            Action::Section,
+            Action::Bend,
+            Action::Grid,
+        ];
+        let mut rows: Vec<Vec<Action>> = vec![vec![]];
+        let mut used = 0.0;
+        for a in views {
+            let w = width(ui, actions::get(a).label);
+            if used + w > room - 12.0 && used > 0.0 {
+                rows.push(vec![]);
+                used = 0.0;
             }
+            used += w;
+            rows.last_mut().expect("there is a row").push(a);
+        }
+        for row in rows {
+            ui.horizontal(|ui| {
+                for a in row {
+                    self.button(ui, a);
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
             if self.section_on {
                 for (a, name) in ["x", "y", "z"].into_iter().enumerate() {
                     ui.selectable_value(&mut self.section.0, a, name);
@@ -998,55 +1033,46 @@ impl App {
     }
 
     pub fn top(&mut self, ui: &mut Ui) {
+        let compact = self.arrangement.compact_top;
+        let tiny = self.arrangement.tiny_top;
         ui.horizontal_centered(|ui| {
             let t = self.theme();
             ui.label(
-                RichText::new("toposimlite")
+                RichText::new(if tiny { "topo" } else { "toposimlite" })
                     .color(color(&t.heading))
                     .heading()
                     .strong(),
             );
-            let name = &self.doc.design.name;
-            let star = if self.doc.dirty() { " *" } else { "" };
-            ui.label(RichText::new(format!("{name}{star}")).color(color(&t.text_dim)));
+            if !tiny {
+                let name = &self.doc.design.name;
+                let star = if self.doc.dirty() { " *" } else { "" };
+                ui.label(RichText::new(format!("{name}{star}")).color(color(&t.text_dim)));
+            }
             let (text, c) = self.status();
             let lamp = ui
                 .allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover())
-                .0;
-            ui.painter().circle_filled(lamp.center(), 5.0, c);
-            ui.label(RichText::new(text).color(c));
+                .1
+                .on_hover_text(text.clone());
+            ui.painter().circle_filled(lamp.rect.center(), 5.0, c);
+            if !compact {
+                ui.label(RichText::new(text).color(c));
+            }
             ui.separator();
-            ui.menu_button("File", |ui| {
-                for a in [
-                    Action::New,
-                    Action::Open,
-                    Action::Save,
-                    Action::SaveAs,
-                    Action::ExportStl,
-                    Action::ExportObj,
-                    Action::ExportCsv,
-                    Action::ExportReport,
-                ] {
-                    self.button(ui, a);
-                }
-            });
-            ui.menu_button("View", |ui| {
-                for a in [Action::LeftPanel, Action::RightPanel, Action::Effects] {
-                    self.button(ui, a);
-                }
-            });
-            ui.menu_button("Help", |ui| {
-                self.button(ui, Action::Tour);
-                ui.hyperlink_to("Guide and source", "https://github.com/spocku/toposimlite");
-            });
-            ui.menu_button("Examples", |ui| {
-                for d in Design::examples() {
-                    if ui.button(&d.name).clicked() {
-                        self.load(d);
-                        ui.close();
-                    }
-                }
-            });
+            if compact {
+                ui.menu_button("Menu", |ui| {
+                    ui.menu_button("File", |ui| self.file_menu(ui));
+                    ui.menu_button("View", |ui| self.view_menu(ui));
+                    ui.menu_button("Examples", |ui| self.examples_menu(ui));
+                    ui.menu_button("Help", |ui| self.help_menu(ui));
+                    ui.separator();
+                    self.units_and_theme(ui);
+                });
+            } else {
+                ui.menu_button("File", |ui| self.file_menu(ui));
+                ui.menu_button("View", |ui| self.view_menu(ui));
+                ui.menu_button("Help", |ui| self.help_menu(ui));
+                ui.menu_button("Examples", |ui| self.examples_menu(ui));
+            }
             for a in [Action::Undo, Action::Redo] {
                 self.button(ui, a);
             }
@@ -1054,29 +1080,114 @@ impl App {
             for a in [Action::Sketch, Action::Model, Action::Tests] {
                 self.button(ui, a);
             }
-            ui.separator();
-            egui::ComboBox::from_id_salt("units")
-                .selected_text(self.doc.design.units.name())
-                .width(190.0)
-                .show_ui(ui, |ui| {
-                    for u in Units::ALL {
-                        ui.selectable_value(&mut self.doc.design.units, u, u.name());
+            // Panels that became drawers on this narrow window slide in from these.
+            for pane in Pane::BOTH {
+                if self.arrangement.fit(pane) == Some(Fit::Drawer) {
+                    let open = self.drawer == Some(pane);
+                    if ui.selectable_label(open, pane.title()).clicked() {
+                        self.toggle_pane(pane);
                     }
-                });
-            let names: Vec<String> = self.themes.iter().map(|t| t.name.clone()).collect();
-            let mut pick = self.theme_index;
-            egui::ComboBox::from_id_salt("theme")
-                .selected_text(&names[pick])
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for (i, n) in names.iter().enumerate() {
-                        ui.selectable_value(&mut pick, i, n);
-                    }
-                });
-            if pick != self.theme_index {
-                self.set_theme(ui.ctx(), pick);
+                }
+            }
+            if !compact {
+                ui.separator();
+                self.units_and_theme(ui);
             }
         });
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui) {
+        for a in [
+            Action::New,
+            Action::Open,
+            Action::Save,
+            Action::SaveAs,
+            Action::ExportStl,
+            Action::ExportObj,
+            Action::ExportCsv,
+            Action::ExportReport,
+        ] {
+            self.button(ui, a);
+        }
+    }
+
+    fn view_menu(&mut self, ui: &mut Ui) {
+        for a in [
+            Action::LeftPanel,
+            Action::RightPanel,
+            Action::Effects,
+            Action::LowPower,
+        ] {
+            self.button(ui, a);
+        }
+        ui.menu_button("Interface size", |ui| {
+            for (z, name) in [
+                (0.0, "Fit the window"),
+                (0.8, "80 %"),
+                (0.9, "90 %"),
+                (1.0, "100 %"),
+                (1.1, "110 %"),
+                (1.25, "125 %"),
+                (1.5, "150 %"),
+            ] {
+                let on = (self.layout.zoom - z).abs() < 0.01;
+                if ui.selectable_label(on, name).clicked() {
+                    self.layout.zoom = z;
+                    self.save_settings();
+                }
+            }
+            self.dim(ui, "Ctrl + and Ctrl - also work");
+        });
+        if ui
+            .button("Reset panels")
+            .on_hover_text("Steps on the left, results on the right, default widths")
+            .clicked()
+        {
+            let zoom = self.layout.zoom;
+            self.layout = Layout {
+                zoom,
+                ..Layout::default()
+            };
+            self.save_settings();
+        }
+    }
+
+    fn help_menu(&mut self, ui: &mut Ui) {
+        self.button(ui, Action::Tour);
+        ui.hyperlink_to("Guide and source", "https://github.com/spocku/toposimlite");
+    }
+
+    fn examples_menu(&mut self, ui: &mut Ui) {
+        for d in Design::examples() {
+            if ui.button(&d.name).clicked() {
+                self.load(d);
+                ui.close();
+            }
+        }
+    }
+
+    fn units_and_theme(&mut self, ui: &mut Ui) {
+        egui::ComboBox::from_id_salt("units")
+            .selected_text(self.doc.design.units.name())
+            .width(190.0)
+            .show_ui(ui, |ui| {
+                for u in Units::ALL {
+                    ui.selectable_value(&mut self.doc.design.units, u, u.name());
+                }
+            });
+        let names: Vec<String> = self.themes.iter().map(|t| t.name.clone()).collect();
+        let mut pick = self.theme_index;
+        egui::ComboBox::from_id_salt("theme")
+            .selected_text(&names[pick])
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                for (i, n) in names.iter().enumerate() {
+                    ui.selectable_value(&mut pick, i, n);
+                }
+            });
+        if pick != self.theme_index {
+            self.set_theme(ui.ctx(), pick);
+        }
     }
 
     pub fn bottom(&mut self, ui: &mut Ui) {
@@ -1101,13 +1212,40 @@ impl App {
                         }
                     });
             });
-            ui.label(RichText::new(text).color(c));
+            // Long messages are cut to the room left by the numbers on the right.
+            let reserve = if self.arrangement.tiny_top {
+                60.0
+            } else if self.arrangement.compact_top {
+                380.0
+            } else {
+                560.0
+            };
+            let room = (ui.available_width() - reserve).max(40.0);
+            ui.allocate_ui(egui::vec2(room, ui.available_height()), |ui| {
+                ui.add(egui::Label::new(RichText::new(text.clone()).color(c)).truncate())
+                    .on_hover_text(text);
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.dim(ui, format!("v{}", env!("CARGO_PKG_VERSION")));
-                let (m, w) = self.frame_times();
-                self.dim(ui, format!("frame {m:.1} / {w:.0} ms"));
-                self.dim(ui, self.solver_name.clone());
+                if !self.arrangement.compact_top {
+                    let (m, w) = self.frame_times();
+                    self.dim(ui, format!("frame {m:.1} / {w:.0} ms"));
+                }
+                if !self.arrangement.tiny_top {
+                    self.dim(ui, self.solver_name.clone());
+                }
             });
         });
+    }
+}
+
+/// A short duration in words: "0.4 s", "12 s", "3 min".
+pub fn seconds(s: f64) -> String {
+    if s < 10.0 {
+        format!("{s:.1} s")
+    } else if s < 120.0 {
+        format!("{s:.0} s")
+    } else {
+        format!("{:.0} min", s / 60.0)
     }
 }

@@ -2,9 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod actions;
 mod crt;
+mod dock;
 mod export;
+mod layout;
 mod panels;
 mod plot;
+mod power;
 mod scene;
 mod shots;
 mod sketch;
@@ -18,6 +21,7 @@ mod view;
 use actions::{Action, ACTIONS};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Ui, Vec2};
 use eframe::{egui_wgpu, wgpu};
+use layout::{Fit, Layout, Pane, Place};
 use scene::{Builder, Job, Mode, Options, Scene, Source};
 use state::Doc;
 use std::collections::VecDeque;
@@ -33,7 +37,7 @@ use topo_solver::oc::Simp;
 use topo_solver::optimize::{lower_priority, Optimizer, RunHandle, RunState, Settings};
 use topo_solver::tet::shape::{verify, Verified, BUDGET};
 
-/// About 4 GB of graphics memory.
+/// About 4 GB of graphics memory: the most any computer is given.
 pub const MAX_CELLS: u64 = 4_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,6 +100,13 @@ pub struct App {
     serial: u64,
     gpu: GpuSlot,
     solver_name: String,
+    /// Fitted to this computer once the solver's adapter is known.
+    power: power::Power,
+    /// The user's Low power switch; `None` until they touch it (then the adapter decides).
+    low_power: Option<bool>,
+    threads: usize,
+    /// Seconds per cell for one optimization step, measured on this computer.
+    step_rate: Option<f64>,
     ui_gpu: String,
     themes: Vec<Theme>,
     theme_index: usize,
@@ -113,6 +124,14 @@ pub struct App {
     /// The app is driving itself; keep the user's settings and autosave alone.
     scripted: bool,
     layout: Layout,
+    /// How the panels fit the window this frame.
+    arrangement: layout::Arrangement,
+    /// A panel shown as a drawer over the view (narrow windows).
+    drawer: Option<Pane>,
+    /// The interface zoom this app last set; a different one came from Ctrl + / Ctrl -.
+    applied_zoom: f32,
+    /// The area between the top and bottom bars, for floating panels and drawers.
+    work: Rect,
     /// Step of the guided tour on screen, if any.
     tour: Option<usize>,
     /// The tour has been seen once, so it does not open by itself again.
@@ -121,47 +140,6 @@ pub struct App {
     tour_shown_in_walk: bool,
     /// When theme files were last looked at, and their newest change then.
     theme_check: (Instant, u64),
-}
-
-/// Side panels: shown or hidden, and their widths. Remembered between runs.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Layout {
-    pub left: bool,
-    pub right: bool,
-    pub left_width: f32,
-    pub right_width: f32,
-}
-
-impl Default for Layout {
-    fn default() -> Self {
-        Self {
-            left: true,
-            right: true,
-            left_width: 370.0,
-            right_width: 330.0,
-        }
-    }
-}
-
-impl Layout {
-    fn from_json(v: &serde_json::Value) -> Self {
-        let d = Self::default();
-        let w = |k: &str, d: f32| v[k].as_f64().map_or(d, |x| (x as f32).clamp(220.0, 700.0));
-        Self {
-            left: v["left"].as_bool().unwrap_or(d.left),
-            right: v["right"].as_bool().unwrap_or(d.right),
-            left_width: w("left_width", d.left_width),
-            right_width: w("right_width", d.right_width),
-        }
-    }
-    fn to_json(self) -> serde_json::Value {
-        serde_json::json!({
-            "left": self.left,
-            "right": self.right,
-            "left_width": self.left_width,
-            "right_width": self.right_width,
-        })
-    }
 }
 
 fn main() -> eframe::Result {
@@ -188,7 +166,7 @@ fn main() -> eframe::Result {
         .build_global();
     let mut window = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
-        .with_min_inner_size([900.0, 600.0]);
+        .with_min_inner_size([640.0, 480.0]);
     // `--at x y` opens the window at a fixed place, for example on a second screen.
     if let Some(i) = after("--at") {
         let n = |k: usize| args.get(i + k).and_then(|v| v.parse::<f32>().ok());
@@ -215,6 +193,21 @@ fn main() -> eframe::Result {
         } else {
             wgpu::PowerPreference::HighPerformance
         };
+        // Any adapter that can show the window, best first; Windows' software renderer last,
+        // so a computer without a working graphics driver still opens.
+        s.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
+            use topo_solver::gpu::AdapterKind;
+            adapters
+                .iter()
+                .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                .min_by_key(|a| match AdapterKind::of(a.get_info().device_type) {
+                    AdapterKind::Dedicated => integrated as u8,
+                    AdapterKind::Integrated => !integrated as u8,
+                    AdapterKind::Software => 2,
+                })
+                .cloned()
+                .ok_or_else(|| "No graphics adapter can draw this window.".to_string())
+        }));
     }
     let open = args
         .get(1)
@@ -300,12 +293,25 @@ impl App {
             serial: 0,
             gpu,
             solver_name: "Starting the graphics card...".into(),
+            power: power::fit(
+                topo_solver::gpu::AdapterKind::Dedicated,
+                u64::MAX,
+                None,
+                settings["low_power"].as_bool().unwrap_or(false),
+            ),
+            low_power: settings["low_power"].as_bool(),
+            threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            step_rate: None,
             ui_gpu,
             themes,
             theme_index,
             font,
             effects: settings["effects"].as_bool().unwrap_or(true),
             layout: Layout::from_json(&settings["layout"]),
+            arrangement: layout::arrange(&Layout::default(), 1920.0),
+            drawer: None,
+            applied_zoom: 1.0,
+            work: Rect::NOTHING,
             tour: (!toured).then_some(0),
             toured,
             tour_shown_in_walk: false,
@@ -320,6 +326,44 @@ impl App {
             shots: None,
             scripted: false,
         }
+    }
+
+    /// Sizes limits and pacing for the solver's adapter and this computer.
+    fn fit_power(&mut self, g: &GpuContext) {
+        let first = self.low_power.is_none();
+        let low = self
+            .low_power
+            .unwrap_or_else(|| power::starts_low(g.kind(), self.threads));
+        self.power = power::fit(g.kind(), g.largest_block(), power::system_memory(), low);
+        self.solver_name = format!(
+            "{} ({}{})",
+            g.adapter_name(),
+            g.kind().name(),
+            if low { ", low power" } else { "" }
+        );
+        if first && low && !self.scripted {
+            self.effects = false;
+            self.say(
+                Level::Info,
+                format!(
+                    "This computer uses {} graphics, so Low power is on: models up to {}k cells, no screen effects. View > Low power changes it.",
+                    g.kind().name(),
+                    self.power.max_cells / 1000
+                ),
+            );
+        }
+    }
+
+    fn toggle_low_power(&mut self) {
+        let low = !self.power.low;
+        self.low_power = Some(low);
+        self.effects = !low;
+        let g = self.gpu.lock().unwrap().clone();
+        match g {
+            Some(Ok(g)) => self.fit_power(&g),
+            _ => self.power.low = low,
+        }
+        self.save_settings();
     }
 
     pub fn theme(&self) -> &Theme {
@@ -349,6 +393,7 @@ impl App {
                 "effects": self.effects,
                 "layout": self.layout.to_json(),
                 "toured": self.toured,
+                "low_power": self.low_power,
             });
             let _ = state::write_safely(&d.join("settings.json"), v.to_string().as_bytes());
         }
@@ -431,9 +476,10 @@ impl App {
             Action::Bend => self.options.bend > 0.0,
             Action::Grid => self.marks,
             Action::Effects => self.effects,
+            Action::LowPower => self.power.low,
             Action::Pause => self.paused,
-            Action::LeftPanel => self.layout.left,
-            Action::RightPanel => self.layout.right,
+            Action::LeftPanel => self.pane_visible(Pane::Steps),
+            Action::RightPanel => self.pane_visible(Pane::Results),
             Action::Tour => self.tour.is_some(),
             _ => false,
         }
@@ -551,14 +597,8 @@ impl App {
             Action::Tour => {
                 self.tour = if self.tour.is_some() { None } else { Some(0) };
             }
-            Action::LeftPanel => {
-                self.layout.left = !self.layout.left;
-                self.save_settings();
-            }
-            Action::RightPanel => {
-                self.layout.right = !self.layout.right;
-                self.save_settings();
-            }
+            Action::LeftPanel => self.toggle_pane(Pane::Steps),
+            Action::RightPanel => self.toggle_pane(Pane::Results),
             Action::ViewIso => self.camera = Default::default(),
             Action::ViewFront => self.camera.look(0.0, 0.0),
             Action::ViewSide => self.camera.look(std::f32::consts::FRAC_PI_2, 0.0),
@@ -574,6 +614,7 @@ impl App {
                 self.effects = !self.effects;
                 self.save_settings();
             }
+            Action::LowPower => self.toggle_low_power(),
         }
     }
 
@@ -581,7 +622,7 @@ impl App {
         let Some(Ok(gpu)) = self.gpu.lock().unwrap().clone() else {
             return;
         };
-        let built = match self.doc.design.build(MAX_CELLS) {
+        let built = match self.doc.design.build(self.power.max_cells) {
             Ok(b) => b,
             Err(e) => {
                 self.say(Level::Bad, e.to_string());
@@ -723,7 +764,13 @@ impl App {
             let state = r.handle.state();
             if state != RunState::Running && !r.reported {
                 r.reported = true;
-                done = Some((state, r.handle.latest().map_or(0, |s| s.iteration)));
+                let latest = r.handle.latest();
+                done = Some((state, latest.as_ref().map_or(0, |s| s.iteration)));
+                // Seconds per cell per step on this computer, for the time estimate.
+                if let Some(s) = latest.filter(|s| s.iteration > 1) {
+                    let cells = r.problem.grid.elements() as f64;
+                    self.step_rate = Some(s.step_time.as_secs_f64() / cells);
+                }
             }
         }
         match done {
@@ -970,11 +1017,15 @@ impl App {
     }
 
     fn viewport(&mut self, ui: &mut Ui) {
-        if self.tab == Tab::Tests {
-            self.test_bar(ui);
-        } else {
-            self.model_bar(ui);
-        }
+        ui.scope(|ui| {
+            // Buttons move to the next row whole instead of squeezing their words.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if self.tab == Tab::Tests {
+                self.test_bar(ui);
+            } else {
+                self.model_bar(ui);
+            }
+        });
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
         let d = resp.drag_delta();
         if resp.dragged_by(egui::PointerButton::Primary) {
@@ -1337,9 +1388,15 @@ impl eframe::App for App {
         while let Ok((l, t)) = self.mail.1.try_recv() {
             self.say(l, t);
         }
-        match &*self.gpu.lock().unwrap() {
-            Some(Ok(g)) => self.solver_name = g.adapter_name().into(),
-            Some(Err(e)) => self.solver_name = e.clone(),
+        let ready = self.gpu.lock().unwrap().clone();
+        match ready {
+            Some(Ok(g)) => {
+                let name = g.adapter_name().to_string();
+                if !self.solver_name.starts_with(&name) {
+                    self.fit_power(&g);
+                }
+            }
+            Some(Err(e)) => self.solver_name = e,
             None => {}
         }
         let ctx = ui.ctx().clone();
@@ -1352,6 +1409,7 @@ impl eframe::App for App {
         }
         self.background(ui, dt);
 
+        self.fit_window(&ctx);
         let before = self.doc.design.clone();
         let none = egui::Frame::NONE;
         let line = self.theme().heading_size.max(20.0) + 32.0;
@@ -1377,71 +1435,51 @@ impl eframe::App for App {
                 let inner = ui.max_rect().shrink2(Vec2::new(17.0, 10.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| self.bottom(ui));
             });
-        let layout = self.layout;
-        let left = layout.left.then(|| {
-            egui::Panel::left("left")
-                .frame(none)
-                .exact_size(layout.left_width)
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    self.theme()
-                        .paint_card(ui.painter(), ui.max_rect().shrink(5.0));
-                    let inner = ui.max_rect().shrink2(Vec2::new(17.0, 14.0));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("left")
-                            .auto_shrink(false)
-                            .show(ui, |ui| self.left(ui));
-                    });
-                })
-        });
-        let right = layout.right.then(|| {
-            egui::Panel::right("right")
-                .frame(none)
-                .exact_size(layout.right_width)
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    self.theme()
-                        .paint_card(ui.painter(), ui.max_rect().shrink(5.0));
-                    let inner = ui.max_rect().shrink2(Vec2::new(17.0, 14.0));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("right")
-                            .auto_shrink(false)
-                            .show(ui, |ui| self.right(ui));
-                    });
-                })
-        });
-        // Drag a side panel's inner edge to resize it; the width is kept once the drag ends.
+        self.work = ui.available_rect_before_wrap();
+        let mut docked = vec![];
+        for (place, list) in [
+            (Place::Left, self.arrangement.left.clone()),
+            (Place::Right, self.arrangement.right.clone()),
+        ] {
+            for (pane, fit) in list {
+                let Fit::Docked(w) = fit else { continue };
+                let panel = match place {
+                    Place::Left => egui::Panel::left(pane.title()),
+                    _ => egui::Panel::right(pane.title()),
+                };
+                let r = panel
+                    .frame(none)
+                    .exact_size(w)
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.pane_card(ui, pane, ui.max_rect()));
+                docked.push((pane, place, r.response.rect));
+            }
+        }
+        // Drag a docked panel's inner edge to resize it; the width is kept once the drag ends.
         // (egui's own resizable panels shrink to their content, which these paint around.)
         let mut ended = false;
-        for (panel, is_left) in [(left, true), (right, false)] {
-            let Some(r) = panel else { continue };
-            let rect = r.response.rect;
-            let x = if is_left { rect.right() } else { rect.left() };
+        for (pane, place, rect) in docked {
+            let x = if place == Place::Left {
+                rect.right()
+            } else {
+                rect.left()
+            };
             let edge = Rect::from_min_max(
                 Pos2::new(x - 5.0, rect.top()),
                 Pos2::new(x + 5.0, rect.bottom()),
             );
-            let id = ui
-                .scope_id()
-                .with(if is_left { "left edge" } else { "right edge" });
+            let id = ui.scope_id().with(("edge", pane.title()));
             let drag = ui.interact(edge, id, Sense::drag());
             if drag.hovered() || drag.dragged() {
                 ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             if let (true, Some(p)) = (drag.dragged(), drag.interact_pointer_pos()) {
-                let w = if is_left {
+                let w = if place == Place::Left {
                     p.x - rect.left()
                 } else {
                     rect.right() - p.x
                 };
-                let w = w.clamp(220.0, 700.0);
-                if is_left {
-                    self.layout.left_width = w;
-                } else {
-                    self.layout.right_width = w;
-                }
+                self.layout.get_mut(pane).width = w.clamp(layout::MIN_WIDTH, layout::MAX_WIDTH);
             }
             ended |= drag.drag_stopped();
         }
@@ -1460,6 +1498,8 @@ impl eframe::App for App {
                 Tab::Tests => self.tests_center(ui),
             });
         });
+        self.floating(&ctx);
+        self.show_drawer(&ctx);
         if self.effects && self.theme().effects.over() {
             let top = egui::LayerId::new(egui::Order::Debug, egui::Id::unique("screen"));
             let whole = ctx.content_rect();
@@ -1487,7 +1527,10 @@ impl eframe::App for App {
         self.follow();
         self.autosave();
         if (self.busy() && !self.paused) || self.verifying() || self.bench.running() {
-            ctx.request_repaint();
+            match self.power.busy_frame_ms {
+                0 => ctx.request_repaint(),
+                ms => ctx.request_repaint_after(Duration::from_millis(ms)),
+            }
         }
         if finished {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

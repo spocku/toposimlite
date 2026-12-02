@@ -2245,6 +2245,7 @@ dependencies = [
  "topo-core",
  "topo-solver",
  "topo-tests",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
