@@ -115,7 +115,7 @@ pub fn hatch(loops: &[Vec<[f64; 2]>], spacing: f64) -> Vec<[f64; 4]> {
             }
         }
         xs.sort_by(f64::total_cmp);
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             out.push([pair[0], s - pair[0], pair[1], s - pair[1]]);
         }
         s += spacing;
