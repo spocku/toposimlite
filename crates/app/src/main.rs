@@ -117,6 +117,8 @@ pub struct App {
     tour: Option<usize>,
     /// The tour has been seen once, so it does not open by itself again.
     toured: bool,
+    /// A walk-through wants the tour on screen.
+    tour_shown_in_walk: bool,
     /// When theme files were last looked at, and their newest change then.
     theme_check: (Instant, u64),
 }
@@ -135,8 +137,8 @@ impl Default for Layout {
         Self {
             left: true,
             right: true,
-            left_width: 350.0,
-            right_width: 310.0,
+            left_width: 370.0,
+            right_width: 330.0,
         }
     }
 }
@@ -306,6 +308,7 @@ impl App {
             layout: Layout::from_json(&settings["layout"]),
             tour: (!toured).then_some(0),
             toured,
+            tour_shown_in_walk: false,
             theme_check: (Instant::now(), theme::stamp()),
             tube: Default::default(),
             log: problems.into_iter().map(|p| (Level::Warn, p)).collect(),
@@ -1378,9 +1381,7 @@ impl eframe::App for App {
         let left = layout.left.then(|| {
             egui::Panel::left("left")
                 .frame(none)
-                .resizable(true)
-                .default_size(layout.left_width)
-                .size_range(220.0..=700.0)
+                .exact_size(layout.left_width)
                 .show_separator_line(false)
                 .show(ui, |ui| {
                     self.theme()
@@ -1397,9 +1398,7 @@ impl eframe::App for App {
         let right = layout.right.then(|| {
             egui::Panel::right("right")
                 .frame(none)
-                .resizable(true)
-                .default_size(layout.right_width)
-                .size_range(220.0..=700.0)
+                .exact_size(layout.right_width)
                 .show_separator_line(false)
                 .show(ui, |ui| {
                     self.theme()
@@ -1413,21 +1412,41 @@ impl eframe::App for App {
                     });
                 })
         });
-        // Widths are kept once a drag ends, so they come back next time.
-        if !ctx.input(|i| i.pointer.any_down()) {
-            let mut now = self.layout;
-            if let Some(r) = left {
-                now.left_width = r.response.rect.width();
+        // Drag a side panel's inner edge to resize it; the width is kept once the drag ends.
+        // (egui's own resizable panels shrink to their content, which these paint around.)
+        let mut ended = false;
+        for (panel, is_left) in [(left, true), (right, false)] {
+            let Some(r) = panel else { continue };
+            let rect = r.response.rect;
+            let x = if is_left { rect.right() } else { rect.left() };
+            let edge = Rect::from_min_max(
+                Pos2::new(x - 5.0, rect.top()),
+                Pos2::new(x + 5.0, rect.bottom()),
+            );
+            let id = ui
+                .scope_id()
+                .with(if is_left { "left edge" } else { "right edge" });
+            let drag = ui.interact(edge, id, Sense::drag());
+            if drag.hovered() || drag.dragged() {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            if let Some(r) = right {
-                now.right_width = r.response.rect.width();
+            if let (true, Some(p)) = (drag.dragged(), drag.interact_pointer_pos()) {
+                let w = if is_left {
+                    p.x - rect.left()
+                } else {
+                    rect.right() - p.x
+                };
+                let w = w.clamp(220.0, 700.0);
+                if is_left {
+                    self.layout.left_width = w;
+                } else {
+                    self.layout.right_width = w;
+                }
             }
-            if (now.left_width - self.layout.left_width).abs() > 1.0
-                || (now.right_width - self.layout.right_width).abs() > 1.0
-            {
-                self.layout = now;
-                self.save_settings();
-            }
+            ended |= drag.drag_stopped();
+        }
+        if ended {
+            self.save_settings();
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let rect = ui.max_rect().shrink(8.0);
@@ -1452,7 +1471,7 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.queue) {
             self.do_action(&ctx, a);
         }
-        if self.shots.is_none() {
+        if self.shots.is_none() || self.tour_shown_in_walk {
             self.tour_window(&ctx);
         }
         // Theme files in the settings folder show their changes within a second or so.

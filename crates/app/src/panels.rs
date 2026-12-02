@@ -1031,7 +1031,7 @@ impl App {
                 }
             });
             ui.menu_button("View", |ui| {
-                for a in [Action::LeftPanel, Action::RightPanel] {
+                for a in [Action::LeftPanel, Action::RightPanel, Action::Effects] {
                     self.button(ui, a);
                 }
             });
@@ -1076,7 +1076,6 @@ impl App {
             if pick != self.theme_index {
                 self.set_theme(ui.ctx(), pick);
             }
-            self.button(ui, Action::Effects);
         });
     }
 

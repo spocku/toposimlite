@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 5] = [
+const WALKS: [(&str, &[&str]); 6] = [
     (
         "design",
         &[
@@ -62,6 +62,10 @@ const WALKS: [(&str, &[&str]); 5] = [
         ],
     ),
     ("verify", &["1-verify", "2-corner"]),
+    (
+        "finish",
+        &["1-tour", "2-azure", "3-no-left-panel", "4-report"],
+    ),
     (
         "impact",
         &[
@@ -317,6 +321,28 @@ impl App {
                     self.do_action(ctx, Action::Optimize);
                     self.do_action(ctx, Action::ViewFront);
                 }
+                "1-tour" => {
+                    self.load(Design::examples().remove(1));
+                    self.tour_shown_in_walk = true;
+                    self.tour = Some(3);
+                    self.tab = Tab::Model;
+                    self.do_action(ctx, Action::Analyze);
+                    self.options.mode = Mode::VonMises;
+                }
+                "2-azure" => {
+                    self.tour_shown_in_walk = false;
+                    self.tour = None;
+                    if let Some(i) = self.themes.iter().position(|t| t.name == "Azure") {
+                        self.set_theme(ctx, i);
+                    }
+                    self.options.mode = Mode::Principal;
+                }
+                "3-no-left-panel" => self.layout.left = false,
+                "4-report" => {
+                    self.layout.left = true;
+                    let path = s.folder.join("report.html");
+                    self.report_to(ctx, path);
+                }
                 "0-part" => {
                     self.load(Design::examples().remove(0));
                     self.bench.optimized = false;
@@ -361,6 +387,8 @@ impl App {
             "4-bone-final" => !self.verifying() && self.final_requested(),
             "3-bone" | "5-stress" | "6-print" => !busy,
             "8-optimize" => !busy && self.run.is_some(),
+            "1-tour" => !busy && self.run.is_some(),
+            "4-report" => s.folder.join("report.html").exists(),
             n if n.starts_with("test-") || n == "9-fatigue-optimized" => self.test_shown(),
             _ => true,
         };

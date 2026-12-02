@@ -289,6 +289,11 @@ impl App {
         let Some(path) = self.pick("Report (HTML)", "html") else {
             return;
         };
+        self.report_to(ctx, path);
+    }
+
+    /// Writes the report to `path` once the window's picture arrives.
+    pub fn report_to(&mut self, ctx: &egui::Context, path: PathBuf) {
         let (sections, notes) = self.report_sections();
         let title = format!("toposimlite report: {}", self.doc.design.name);
         let (mail, wake) = (self.mail.0.clone(), ctx.clone());
