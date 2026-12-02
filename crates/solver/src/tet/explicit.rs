@@ -994,8 +994,18 @@ mod tests {
             "stopped at {}",
             x.time
         );
+        // Without rotation tracking every element is crushed and removed, keeping its tiny
+        // early stress, so nothing may be removed here.
+        assert_eq!(x.broken(), 0);
         let top = x.stress.iter().map(von_mises).fold(0.0, f64::max);
         assert!(top < 3e6, "{top}");
+        // Each point starts moving in a straight line; only stress from the turned elements
+        // pulls it round. Without that the part drifts apart, every radius 12 % longer by now.
+        for i in 0..x.x0.len() {
+            let (a, b) = (sub(x.x0[i], c), sub(x.position(i), c));
+            let (ra, rb) = (a[0].hypot(a[1]), b[0].hypot(b[1]));
+            assert!((rb - ra).abs() < 1e-3 * 0.06, "radius {ra} became {rb}");
+        }
         assert!(x.energy.unexplained(&begin) < 0.01, "{:?}", x.energy);
     }
 
@@ -1029,6 +1039,7 @@ mod tests {
             false
         });
         assert!(!x.blew_up, "unstable");
+        assert_eq!(x.broken(), 0);
         let duration = last - first.unwrap();
         assert!((duration / (2.0 * l / c) - 1.0).abs() < 0.1, "{duration}");
         let p: f64 = (0..x.x0.len()).map(|i| x.mass[i] * x.v[i][0]).sum::<f64>() / x.total_mass();
@@ -1054,6 +1065,7 @@ mod tests {
         // 2 % stretch over 2 ms: about a hundred trips of the wave along the bar.
         x.run(0.002, &AtomicBool::new(false), |_| false);
         assert!(!x.blew_up, "unstable");
+        assert_eq!(x.broken(), 0);
         let stress = x.reaction(&right, 0) / (w * w);
         let p = x.points.iter().map(|p| p.p).sum::<f64>() / x.points.len() as f64;
         let want = flow.flow(p);
