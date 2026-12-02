@@ -74,7 +74,13 @@ and 25,580 N on the card; the same movement, kinetic share and time to break.
 
 ## Checks
 
-See the end of the stage: tests and the deliberate-bug check are recorded in CHANGELOG and below.
+- 245 automatic tests pass on this laptop (39 core, 15 report, 111 solver, 27 tests, 53 app);
+  GitHub's check runs the 134 that need no graphics card.
+- Deliberate bugs: 15 were put in one at a time (grip ramp on both engines, grip force, logged
+  energy, anvil span, Izod clamp, strike direction, face picking, section, hatching, hole
+  finding, panel windows). All 15 are caught. On the first pass 2 were not: a round part's own
+  outline taken as a hole (the test's outline was not round), and a panel in its own window still
+  taking room in the main one (only the shrinking of the other panel showed it). Both got tests.
 
 ## Not done, plainly
 
