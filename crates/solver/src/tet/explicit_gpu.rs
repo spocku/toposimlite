@@ -62,6 +62,8 @@ struct Params {
   e: vec4<f32>,  // gravity, slowest wave
   n: vec4<u32>,  // nodes, elements, surface nodes, bodies
   m: vec4<u32>,  // surface workgroups, log line length, has rate, has fracture
+  r: vec4<f32>,  // ramp time of held speeds (0: none), watched axis, watched points, log energies
+  k: vec4<u32>,  // node workgroups, element workgroups
 }
 struct Body {
   point: vec4<f32>,   // w: 0 plane, 1 cylinder
@@ -85,6 +87,8 @@ struct Scalars {
   vm: atomic<u32>,
   broken: atomic<u32>,
   eroded: atomic<u32>,
+  watch_f: f32,
+  watch_u: f32,
 }
 // Compensated sum: returns the new (sum, error).
 fn kahan(s: vec2<f32>, x: f32) -> vec2<f32> {
@@ -499,10 +503,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let h = S.h;
   var v = N[i].v;
   if (v.w > 0.5) {
-    let need = m * (N[i].hv.xyz - v.xyz) / h - f - c - m * g;
+    // Held speeds grow over the ramp time, from the time this step began.
+    var fac = 1.0;
+    if (P.r.x > 0.0) { fac = min(((S.time - S.time_c) - S.dt) / P.r.x, 1.0); }
+    let aim = N[i].hv.xyz * fac;
+    let need = m * (aim - v.xyz) / h - f - c - m * g;
     ext = kahan(ext, 0.5 * dot(need + N[i].need.xyz, du));
     N[i].need = vec4(need, 0.0);
-    v = vec4(N[i].hv.xyz, 1.0);
+    v = vec4(aim, 1.0);
   } else {
     let mm = max(m, 1e-30);
     v = vec4(v.xyz + h * ((f + c) / mm + g), 0.0);
@@ -513,11 +521,94 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+// Force the watched points need along the watched axis, and their mean movement.
+const WATCH: &str = r#"
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read_write> N: array<Node>;
+@group(0) @binding(5) var<storage, read_write> S: Scalars;
+@group(0) @binding(10) var<storage, read> X: array<u32>;
+var<workgroup> W: array<vec2<f32>, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) l: u32) {
+  let a = u32(P.r.y);
+  let count = u32(P.r.z);
+  var s = vec2<f32>(0.0);
+  for (var k = l; k < count; k += 64u) {
+    let i = X[k];
+    let fc = N[i].f.xyz + N[i].c.xyz;
+    var fa = fc.x; var ua = N[i].u.x;
+    if (a == 1u) { fa = fc.y; ua = N[i].u.y; }
+    if (a == 2u) { fa = fc.z; ua = N[i].u.z; }
+    s += vec2(-fa, ua);
+  }
+  W[l] = s;
+  workgroupBarrier();
+  if (l == 0u) {
+    var t = vec2<f32>(0.0);
+    for (var q = 0u; q < 64u; q++) { t += W[q]; }
+    S.watch_f = t.x;
+    S.watch_u = t.y / max(f32(count), 1.0);
+  }
+}
+"#;
+
+// Movement energy and the volume part of the stored energy, per workgroup of points.
+const ENERGY_N: &str = r#"
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read_write> N: array<Node>;
+@group(0) @binding(11) var<storage, read_write> QN: array<vec4<f32>>;
+var<workgroup> W: array<vec2<f32>, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) l: u32,
+        @builtin(workgroup_id) g: vec3<u32>) {
+  var c = vec2<f32>(0.0);
+  if (id.x < P.n.x) {
+    let i = id.x;
+    let v = N[i].v.xyz;
+    let nd = N[i].nodal;
+    c = vec2(0.5 * N[i].x0.w * dot(v, v), 0.5 * P.a.z * nd.z * nd.z * nd.w);
+  }
+  W[l] = c;
+  workgroupBarrier();
+  if (l == 0u && g.x < P.k.x) {
+    var s = vec2<f32>(0.0);
+    for (var q = 0u; q < 64u; q++) { s += W[q]; }
+    QN[g.x] = vec4(s, 0.0, 0.0);
+  }
+}
+"#;
+
+// Stored shape-changing energy and plastic work so far, per workgroup of elements.
+const ENERGY_E: &str = r#"
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(2) var<storage, read_write> E: array<Elem>;
+@group(0) @binding(12) var<storage, read_write> QE: array<vec4<f32>>;
+var<workgroup> W: array<vec2<f32>, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) l: u32,
+        @builtin(workgroup_id) g: vec3<u32>) {
+  var c = vec2<f32>(0.0);
+  if (id.x < P.n.y) {
+    let e = id.x;
+    c = vec2(E[e].misc.x, E[e].en.x - E[e].en.y);
+  }
+  W[l] = c;
+  workgroupBarrier();
+  if (l == 0u && g.x < P.k.y) {
+    var s = vec2<f32>(0.0);
+    for (var q = 0u; q < 64u; q++) { s += W[q]; }
+    QE[g.x] = vec4(s, 0.0, 0.0);
+  }
+}
+"#;
+
 const LOG: &str = r#"
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(5) var<storage, read_write> S: Scalars;
 @group(0) @binding(6) var<storage, read_write> B: array<Body>;
 @group(0) @binding(8) var<storage, read_write> L: array<f32>;
+@group(0) @binding(11) var<storage, read_write> QN: array<vec4<f32>>;
+@group(0) @binding(12) var<storage, read_write> QE: array<vec4<f32>>;
 @compute @workgroup_size(1)
 fn main() {
   S.dt = S.next;
@@ -528,8 +619,16 @@ fn main() {
   L[o + 3u] = f32(atomicLoad(&S.broken));
   L[o + 4u] = bitcast<f32>(atomicLoad(&S.vm));
   L[o + 5u] = f32(S.blew);
+  L[o + 6u] = S.watch_f;
+  L[o + 7u] = S.watch_u;
+  var kin = 0.0; var vol = 0.0; var el = 0.0; var pl = 0.0;
+  if (P.r.w > 0.5) {
+    for (var q = 0u; q < P.k.x; q++) { kin += QN[q].x; vol += QN[q].y; }
+    for (var q = 0u; q < P.k.y; q++) { el += QE[q].x; pl += QE[q].y; }
+  }
+  L[o + 8u] = kin; L[o + 9u] = el + vol; L[o + 10u] = pl;
   for (var b = 0u; b < P.n.w; b++) {
-    let q = o + 6u + 9u * b;
+    let q = o + 11u + 9u * b;
     L[q] = B[b].force.x; L[q + 1u] = B[b].force.y; L[q + 2u] = B[b].force.z;
     let mv = B[b].moved.xyz - B[b].moved_c.xyz;
     L[q + 3u] = mv.x; L[q + 4u] = mv.y; L[q + 5u] = mv.z;
@@ -575,7 +674,7 @@ impl GpuExplicit {
         let (fr_start, fr_energy) = x.stuff.fracture.map_or((0.0, 0.0), |f| (f.start, f.energy));
         let ns = x.surface_nodes().len();
         let surface_groups = ns.div_ceil(64).max(1) as u32;
-        let line_len = 6 + 9 * nb;
+        let line_len = 11 + 9 * nb;
         let slowest = x
             .wave_speeds()
             .iter()
@@ -597,6 +696,22 @@ impl GpuExplicit {
             x.stuff.rate.is_some() as u32,
             x.stuff.fracture.is_some() as u32,
         ]);
+        let (watch_axis, watch_list) = match &x.watch {
+            Some((nodes, axis)) => (*axis, nodes.iter().map(|&i| i as u32).collect()),
+            None => (0, vec![]),
+        };
+        raw.extend(
+            [
+                x.ramp.unwrap_or(0.0) as f32,
+                watch_axis as f32,
+                watch_list.len() as f32,
+                x.log_energy as u8 as f32,
+            ]
+            .map(f32::to_bits),
+        );
+        let node_groups = n.div_ceil(64) as u32;
+        let elem_groups = ne.div_ceil(64) as u32;
+        raw.extend([node_groups, elem_groups, 0, 0]);
         let params = gpu.uniform(&raw);
 
         // Nodes.
@@ -669,7 +784,7 @@ impl GpuExplicit {
         sc[3] = (x.time as f32).to_bits();
         sc[4] = ((x.time - (x.time as f32) as f64) as f32).to_bits();
         sc[11] = x.broken() as u32;
-        let scalars = gpu.zeroed(64)?;
+        let scalars = gpu.zeroed(96)?;
         gpu.queue
             .write_buffer(&scalars, 0, bytemuck::cast_slice(&sc));
 
@@ -699,6 +814,13 @@ impl GpuExplicit {
             .write_buffer(&bodies, 0, bytemuck::cast_slice(&body));
         let partials = gpu.zeroed(surface_groups as u64 * MAX_BODIES as u64 * 16)?;
         let log = gpu.zeroed((BATCH * line_len * 4) as u64)?;
+        let watched = gpu.filled(if watch_list.is_empty() {
+            &[0u32][..]
+        } else {
+            &watch_list
+        });
+        let qn = gpu.zeroed(node_groups.max(1) as u64 * 16)?;
+        let qe = gpu.zeroed(elem_groups.max(1) as u64 * 16)?;
 
         let one = [1, 1, 1];
         let per_node = gpu.groups(n as u32);
@@ -709,7 +831,7 @@ impl GpuExplicit {
             let bg = gpu.bind(&pl, b);
             (pl, bg, size)
         };
-        let steps = vec![
+        let mut steps = vec![
             make(BEGIN, one, &[(0, &params), (5, &scalars), (6, &bodies)]),
             make(MOVE, per_node, &[(0, &params), (1, &nodes), (5, &scalars)]),
             make(KIN, per_elem, &[(0, &params), (1, &nodes), (2, &elems)]),
@@ -762,12 +884,35 @@ impl GpuExplicit {
                 per_node,
                 &[(0, &params), (1, &nodes), (5, &scalars)],
             ),
-            make(
-                LOG,
-                one,
-                &[(0, &params), (5, &scalars), (6, &bodies), (8, &log)],
-            ),
         ];
+        if x.watch.is_some() {
+            let b = [(0, &params), (1, &nodes), (5, &scalars), (10, &watched)];
+            steps.push(make(WATCH, one, &b));
+        }
+        if x.log_energy {
+            steps.push(make(
+                ENERGY_N,
+                per_node,
+                &[(0, &params), (1, &nodes), (11, &qn)],
+            ));
+            steps.push(make(
+                ENERGY_E,
+                per_elem,
+                &[(0, &params), (2, &elems), (12, &qe)],
+            ));
+        }
+        steps.push(make(
+            LOG,
+            one,
+            &[
+                (0, &params),
+                (5, &scalars),
+                (6, &bodies),
+                (8, &log),
+                (11, &qn),
+                (12, &qe),
+            ],
+        ));
         gpu.check()?;
         Ok(Self {
             nodes,
@@ -827,8 +972,16 @@ impl Explicit {
                 self.dt = line[2] as f64;
                 self.gpu_broken = Some(line[3] as usize);
                 self.peak_stress = line[4] as f64;
+                if self.watch.is_some() {
+                    self.watched = (line[6] as f64, line[7] as f64);
+                }
+                if self.log_energy {
+                    self.energy.kinetic = line[8] as f64;
+                    self.energy.elastic = line[9] as f64;
+                    self.energy.plastic = start.plastic + line[10] as f64;
+                }
                 for b in 0..g.n_bodies {
-                    let q = &line[6 + 9 * b..15 + 9 * b];
+                    let q = &line[11 + 9 * b..20 + 9 * b];
                     let r = &mut self.rigid[b];
                     r.force = [q[0], q[1], q[2]].map(|v| v as f64);
                     r.moved = [q[3], q[4], q[5]].map(|v| v as f64);
@@ -1161,6 +1314,95 @@ mod tests {
             "{:?} {:?}",
             x.energy,
             cpu.energy
+        );
+    }
+}
+
+#[cfg(test)]
+mod grips {
+    use super::super::explicit::tests::steel;
+    use super::super::explicit::Fracture;
+    use super::*;
+    use crate::tet::mesh::fill;
+
+    /// A pull to failure as the test runs it: the moving grip speeds up over a ramp, its force
+    /// and movement are read every step, and so are the energies. Card and processor agree.
+    #[test]
+    fn ramped_pull_with_a_watched_grip_matches_the_processor() {
+        let (l, w, g, h) = (0.06, 0.01, 0.006, 0.002);
+        let boxed = |x: [f64; 3], lo: [f64; 3], hi: [f64; 3]| {
+            (0..3)
+                .map(|a| (x[a] - lo[a]).min(hi[a] - x[a]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let f = move |x: [f64; 3]| {
+            let left = boxed(x, [0.0; 3], [(l - g) / 2.0, w, w]);
+            let right = boxed(x, [(l + g) / 2.0, 0.0, 0.0], [l, w, w]);
+            let neck = boxed(
+                x,
+                [(l - g) / 2.0 - h, 0.002, 0.002],
+                [(l + g) / 2.0 + h, 0.008, 0.008],
+            );
+            left.max(right).max(neck)
+        };
+        let m = fill([0.0; 3], [l, w, w], h, &f);
+        let run = |card: bool| {
+            let mut stuff = steel(0.3, 250e6);
+            stuff.fracture = Some(Fracture {
+                start: 0.05,
+                energy: 2e5,
+            });
+            let mut x = Explicit::new(&m, stuff);
+            let right: Vec<usize> = (0..x.x0.len()).filter(|i| x.x0[*i][0] > l - 1e-9).collect();
+            for i in (0..x.x0.len()).filter(|i| x.x0[*i][0] < 1e-9) {
+                x.held.push((i, [0.0; 3]));
+            }
+            for i in &right {
+                x.held.push((*i, [4.0, 0.0, 0.0]));
+            }
+            x.ramp = Some(5e-4);
+            x.watch = Some((right, 0));
+            x.log_energy = true;
+            let (mut peak, mut at_peak, mut share) = (0.0f64, 0.0, 0.0f64);
+            let check = |x: &Explicit| {
+                let (f, moved) = x.watched;
+                if f > peak {
+                    peak = f;
+                    at_peak = moved;
+                }
+                if x.broken() == 0 && x.time > 5e-4 {
+                    let inner = x.energy.elastic + x.energy.plastic;
+                    share = share.max(x.energy.kinetic / inner.max(1e-300));
+                }
+                x.broken() > 20 && f < 0.02 * peak
+            };
+            if card {
+                let gpu = GpuContext::new().unwrap();
+                x.run_on(&gpu, 0.01, &AtomicBool::new(false), check)
+                    .unwrap();
+            } else {
+                x.run(0.01, &AtomicBool::new(false), check);
+            }
+            (peak, at_peak, share, x.time)
+        };
+        let cpu = run(false);
+        let card = run(true);
+        eprintln!(
+            "processor {cpu:?}
+card {card:?}"
+        );
+        assert!((card.0 / cpu.0 - 1.0).abs() < 0.02, "peak {card:?} {cpu:?}");
+        assert!(
+            (card.1 / cpu.1 - 1.0).abs() < 0.05,
+            "movement {card:?} {cpu:?}"
+        );
+        assert!(
+            (card.2 - cpu.2).abs() < 0.2 * cpu.2 + 1e-3,
+            "kinetic share {card:?} {cpu:?}"
+        );
+        assert!(
+            (card.3 / cpu.3 - 1.0).abs() < 0.1,
+            "time to break {card:?} {cpu:?}"
         );
     }
 }

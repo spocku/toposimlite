@@ -290,6 +290,16 @@ pub struct Explicit {
     pub blew_up: bool,
     /// Rotation of each element at the last step, as a unit quaternion.
     turn: Vec<[f64; 4]>,
+    /// Held speeds grow from zero to their full value over this time, s.
+    pub ramp: Option<f64>,
+    /// Points whose force (along an axis) and mean movement are followed every step.
+    pub watch: Option<(Vec<usize>, usize)>,
+    /// Force the watched points need along the axis (the reaction of a grip), and their mean
+    /// movement along it, at the last step.
+    pub watched: (f64, f64),
+    /// Graphics-card runs log the energies every step too (slower; only when a test reads
+    /// them while running).
+    pub log_energy: bool,
     /// While the graphics card runs the engine: broken elements at the logged step.
     pub(crate) gpu_broken: Option<usize>,
     /// Highest von Mises stress of a living element at the last step (graphics-card runs).
@@ -429,6 +439,10 @@ impl Explicit {
             nodal_buf: vec![],
             gpu_broken: None,
             peak_stress: 0.0,
+            ramp: None,
+            watch: None,
+            watched: (0.0, 0.0),
+            log_energy: false,
         }
     }
 
@@ -832,6 +846,11 @@ impl Explicit {
     pub fn step(&mut self) {
         let n = self.x0.len();
         let dt = self.dt;
+        // Held speeds at the start of this step, ramped.
+        let fac = self
+            .ramp
+            .filter(|r| *r > 0.0)
+            .map_or(1.0, |r| (self.time / r).min(1.0));
         let old_force = self.force.clone();
         let old_contact = self.contact_force.clone();
         let old_u = self.u.clone();
@@ -869,7 +888,11 @@ impl Explicit {
         self.energy.external += (0..n).map(|i| self.mass[i] * dot(g, du[i])).sum::<f64>();
         // Accelerate over the mean of the two half steps around this moment.
         let h = 0.5 * (dt + next);
-        let held: std::collections::HashMap<usize, V3> = self.held.iter().copied().collect();
+        let held: std::collections::HashMap<usize, V3> = self
+            .held
+            .iter()
+            .map(|(i, v)| (*i, v.map(|x| x * fac)))
+            .collect();
         let v_old = self.v.clone();
         for i in 0..n {
             if let Some(hv) = held.get(&i) {
@@ -888,6 +911,7 @@ impl Explicit {
         }
         let mut held_work = 0.0;
         for (k, (i, hv)) in self.held.iter().enumerate() {
+            let hv = hv.map(|x| x * fac);
             let m = self.mass[*i];
             for a in 0..3 {
                 let need = m * (hv[a] - v_old[*i][a]) / h
@@ -916,6 +940,11 @@ impl Explicit {
         let slowest_wave = self.speed.iter().copied().fold(f64::INFINITY, f64::min);
         if fastest > 0.1 * slowest_wave {
             self.blew_up = true;
+        }
+        if let Some((nodes, axis)) = &self.watch {
+            let moved =
+                nodes.iter().map(|i| self.u[*i][*axis]).sum::<f64>() / nodes.len().max(1) as f64;
+            self.watched = (self.reaction(nodes, *axis), moved);
         }
         self.energy.kinetic = self.kinetic();
         self.energy.rigid = self

@@ -884,21 +884,17 @@ impl Test for Failure {
         let mut curve = vec![[0.0, 0.0]];
         let mut kinetic_share = 0.0f64;
         let mut count = 0usize;
-        while x.time < duration && !x.blew_up {
-            if ctl.stop() {
-                return Err("Cancelled.".into());
-            }
-            // Speed ramps up over the first tenth to avoid a jolt.
-            let ramp = (x.time / (0.1 * duration)).min(1.0);
-            let mut pull = [0.0; 3];
-            pull[axis] = speed * ramp;
-            x.held.clear();
-            x.held.extend(left.iter().map(|i| (*i, [0.0; 3])));
-            x.held.extend(right.iter().map(|i| (*i, pull)));
-            x.step();
+        // Speed ramps up over the first tenth to avoid a jolt.
+        let mut pull = [0.0; 3];
+        pull[axis] = speed;
+        x.held.extend(left.iter().map(|i| (*i, [0.0; 3])));
+        x.held.extend(right.iter().map(|i| (*i, pull)));
+        x.ramp = Some(0.1 * duration);
+        x.watch = Some((right.clone(), axis));
+        x.log_energy = true;
+        let ok = engine(&mut x, duration, ctl, |x| {
             count += 1;
-            let moved = right.iter().map(|i| x.u[*i][axis]).sum::<f64>() / right.len() as f64;
-            let f = x.reaction(&right, axis);
+            let (f, moved) = x.watched;
             work += 0.5 * (f + last[1]) * (moved - last[0]);
             last = [moved, f];
             if f > peak {
@@ -916,9 +912,10 @@ impl Test for Failure {
                 curve.push(last);
                 (ctl.progress)("Pulling", (0.1 + 0.85 * x.time / duration) as f32);
             }
-            if x.broken() > 0 && f < 0.02 * peak {
-                break;
-            }
+            x.broken() > 0 && f < 0.02 * peak
+        })?;
+        if !ok {
+            return Err("Cancelled.".into());
         }
         curve.push(last);
         let broke = x.broken() > 0 && last[1] < 0.02 * peak;
