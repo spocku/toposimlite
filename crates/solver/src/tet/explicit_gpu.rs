@@ -1033,6 +1033,7 @@ mod tests {
                 peak,
                 x.energy.unexplained(&begin),
                 x.blew_up,
+                x.energy.contact / begin.kinetic,
             )
         };
         let cpu = go(false);
@@ -1043,6 +1044,15 @@ mod tests {
         assert!((card.1 - cpu.1).abs() < 0.01, "{card:?} {cpu:?}");
         assert!((card.2 / cpu.2 - 1.0).abs() < 0.05, "{card:?} {cpu:?}");
         assert!(card.3 < 0.03, "{card:?}");
+        // Work done by the wall (its damping takes a little energy): same on both.
+        eprintln!(
+            "contact work share: card {:.5} processor {:.5}",
+            card.5, cpu.5
+        );
+        assert!(
+            (card.5 - cpu.5).abs() < 0.2 * cpu.5.abs() + 1e-4,
+            "{card:?} {cpu:?}"
+        );
     }
 
     #[test]
