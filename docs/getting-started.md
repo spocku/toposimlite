@@ -5,7 +5,21 @@
 1. Open the app. Pick **Examples > 3D L-bracket**, or draw your own in **Sketch**.
 2. Press **Analyze** (F5). The colours show stress. Try **Load paths**, **Displacement** and **Bend**.
 3. Press **Optimize** (F6). Material that carries little load disappears.
-4. **Export STL** (Ctrl+E) saves the shape in millimetres.
+4. Press **Verify** (F4). The shape is smoothed and analysed again on a mesh that follows its surface. These stresses are not preliminary.
+5. **Export STL** (Ctrl+E) saves the shape in millimetres.
+
+## Kinds of optimization
+
+| Option | What it does |
+|---|---|
+| **Stiffest** | Stiffest part using the material you keep |
+| **Lightest** | Least material that stays under the **Stress limit** |
+| **Bone-like** | No neighbourhood (the **Pore size** across) may be fuller than **Fill**, so it grows a porous inside like bone |
+| **Stress limit** | Highest stress allowed, away from supports and loads |
+| **Prints without supports** | No overhang steeper than 45 degrees from the build direction |
+| **Sharpen** | Ends with solid and empty, little in between |
+
+The result card says **Converged**, **Stopped** (with what was missed) or **No design found** when the limits cannot all be kept.
 
 ## Drawing
 
@@ -22,7 +36,9 @@
 ## Reading results
 
 - Colours stop at the value 99 % of the part is below; the true peak is written next to the scale.
-- **PRELIMINARY** means stress was computed on small cubes. Trust the overall pattern, not single peaks.
+- **PRELIMINARY** means stress was computed on small cubes. Trust the overall pattern, not single peaks. Press **Verify** for real values.
+- After **Verify**: **Mesh** rows show how much the answer changed between a coarse and a fine mesh; big numbers mean less trust. **Peak, clear** leaves out supports, loads and sharp inward corners, where stress has no true highest value.
+- **Thin struts** under four cells: their stress is not reliable. Raise **Detail** or **Smallest member**.
 - **True error** is the solver's error, checked in 64-bit.
 - "Stopped before converging" means the shape might still change. Raise the step limit.
 

@@ -108,6 +108,11 @@ fn summary(name: &str, v: &[f32]) -> String {
 }
 
 impl App {
+    /// The final shape has been asked of the scene builder, so a current scene shows it.
+    fn final_requested(&self) -> bool {
+        self.submitted.is_some_and(|k| k.3)
+    }
+
     /// Returns true when finished.
     pub fn run_shots(&mut self, ctx: &egui::Context, gap: f32, work: f32) -> bool {
         let Some(mut s) = self.shots.take() else {
@@ -280,9 +285,9 @@ impl App {
                 if !busy && self.run.is_some() && self.final_run.is_none() {
                     self.do_action(ctx, Action::Verify);
                 }
-                !busy && self.final_run.is_some() && !self.verifying()
+                !busy && self.final_run.is_some() && !self.verifying() && self.final_requested()
             }
-            "4-bone-final" => !self.verifying(),
+            "4-bone-final" => !self.verifying() && self.final_requested(),
             "3-bone" | "5-stress" | "6-print" => !busy,
             _ => true,
         };

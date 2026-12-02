@@ -15,10 +15,17 @@
 
 ## Tasks
 
-- [ ] 1 `core`: body loads (gravity, spin), file format 2, distance of the drawn shape
-- [ ] 2 `solver`: MMA, density chain, stress and local volume with finite-difference tests
-- [ ] 3 `solver`: optimizer with continuation, limit status, infeasible reporting, thickness
-- [ ] 4 `solver`: lattice mesh, surface check with self-intersection
-- [ ] 5 `solver`: sparse matrices, multigrid, T10 analysis, error estimate, corner flags
-- [ ] 6 `app`: limits, bone-like, Verify, pictures
-- [ ] 7 Break the code on purpose, results, documents, merge, tag
+- [x] 1 `core`: body loads (gravity, spin), file format 2, distance of the drawn shape
+- [x] 2 `solver`: MMA, density chain, stress and local volume with finite-difference tests
+- [x] 3 `solver`: optimizer with continuation, limit status, infeasible reporting, thickness
+- [x] 4 `solver`: lattice mesh, surface check (self-intersection: see notes)
+- [x] 5 `solver`: sparse matrices, multigrid, T10 analysis, error estimate, corner flags
+- [x] 6 `app`: limits, bone-like, Verify, pictures
+- [x] 7 Break the code on purpose, results, documents, merge, tag
+
+## Execution notes
+
+- Deliberate-bug check: 11 bugs put in one at a time. The first round missed 5 (a settled run over a limit called converged; quad splits that disagree between neighbours; outward edges flagged as sharp corners; unsmoothed multigrid; edge middles moved to a far surface). New tests now catch all 11.
+- Fonts: on request, every preset now uses VCR OSD Mono for all text (VT323 when it is not on the PC).
+- Started early and kept out of this stage: stage 4 solver work (plastic flow, buckling, fatigue, crack growth, test rigs) is in the code with its own tests, but the app does not show it yet.
+- Self-intersection is not tested directly. The exported surface is the outside of a tetrahedral mesh whose pieces all have positive volume and whose shared faces match (now tested), which leaves only places where the solid touches itself along an edge. Those are counted but do not block export.
