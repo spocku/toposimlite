@@ -11,7 +11,14 @@ A short tour opens the first time; replay it from **Help > Show me around** or w
 5. **File** saves the project (Ctrl+S) and exports:
    - **STL** (Ctrl+E) or **OBJ** (Ctrl+Shift+E): the shape in millimetres, checked to be closed first
    - **Results (CSV)** (Ctrl+Shift+C): the last test's numbers and curves, or the optimization's history, in your units
-   - **Report (HTML)** (Ctrl+R): one page with a picture of the window, the part, the material and its sources, the results, warnings and assumptions. Open it in a browser and print to PDF.
+   - **DXF outline** (Ctrl+Shift+D): the shown solid cut at mid-depth, as closed outlines in millimetres for CAD or a laser cutter
+   - **Drawing (ISO 128, SVG)** (Ctrl+Shift+W): a drawing sheet with front, top and left views in first-angle projection, hidden edges dashed, overall dimensions and a title block
+   - **Report (PDF)** (Ctrl+Shift+R): the report typeset as a PDF, with the drawing sheet as its last page
+   - **Report (HTML)** (Ctrl+R): the same report as one web page with a picture of the window
+
+## Bringing in a part
+
+**File > Import STL/OBJ** (Ctrl+I) reads a part made in CAD or downloaded (binary or text STL, OBJ). Choose the file's units (most STL files are in millimetres), whether the part becomes the solid, a must-stay region or a hole, and whether the design box takes the part's size. The app checks the surface: gaps and flipped faces are reported, and inside is decided by counting crossings in three directions, so a small gap does not spoil the part. Place supports and loads in the **Sketch** tab as usual; they reach through the whole depth unless you give them their own depth. `assets/examples/ring.stl` is a sample to try.
 
 ## Kinds of optimization
 
@@ -71,7 +78,16 @@ Impact tests report an energy balance: **Unexplained energy** above 5 % means ro
 
 ## Layout
 
-**View** (or Ctrl+L and Ctrl+K) hides the left and right panels; drag a panel's edge to resize it. Sizes are remembered.
+- Each side panel has **Left**, **Right**, **Float** and **Hide** at its top. **Float** makes it a window inside the app that you can move and resize; drop it against the left or right edge to dock it again. **View > Reset panels** puts everything back.
+- **View** (or Ctrl+L and Ctrl+K) shows and hides the panels; drag a docked panel's inner edge to resize it.
+- The window works at any size down to 640 x 480. When it gets narrow, panels shrink, then become drawers that slide in from the top bar's **Steps** and **Results** buttons, and the menus fold into one **Menu** button.
+- **View > Interface size** (or Ctrl + and Ctrl -) makes everything bigger or smaller; **Fit the window** shrinks it on small windows by itself.
+
+## Older and lower-power computers
+
+The app runs on graphics built into the processor (for example Intel HD 620 in a 7th-generation Core i5 laptop) and, slowly, with no graphics driver at all (Windows' software renderer). On those it starts in **Low power** (View menu, Ctrl+Shift+P): models are kept to what the memory can hold, the screen redraws less often while the solver works, and effects are off. The **Detail** line shows how long a step takes on your computer once you have run one.
+
+Impact tests (free fall, Charpy, Izod) run on the graphics card when it is a real one, which is many times faster than the processor; Test to Failure still runs on the processor.
 
 ## Your own themes
 
@@ -83,7 +99,9 @@ Every built-in theme (CRT, CRT Console, Azure, White Paper) uses VCR OSD Mono if
 
 | Problem | Try |
 |---|---|
-| "No dedicated graphics card found" | This version needs one. Older systems are planned. |
+| "No graphics adapter could run the solver" | Update the graphics driver. The app tries the dedicated card, then the built-in graphics, then Windows' software renderer. |
+| Very slow on an older laptop | Make sure **View > Low power** is on and lower **Detail**; the Detail line says how long a step takes |
+| Wrong graphics chip used | Start it with the environment variable `TOPO_GPU=integrated` (or `dedicated`, `software`); `TOPO_BACKEND=dx12` or `vulkan` picks the driver kind |
 | "needs about N GB of graphics memory" | Lower **Detail** |
 | "can still move or spin freely" | Add supports; one point is not enough |
 | "does not touch the part" | Move that support or load onto the solid |

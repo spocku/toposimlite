@@ -3,7 +3,7 @@ use crate::rig::{layers, view, Rig, AXES};
 use crate::{choice, number, Ctl, Curve, Input, Kind, Outcome, Param, Test, Values, View};
 use std::sync::Arc;
 use topo_core::{Design, Quantity};
-use topo_solver::tet::explicit::{von_mises, Energy, Explicit, Fracture, Rigid, Shape, Stuff};
+use topo_solver::tet::explicit::{Energy, Explicit, Fracture, Rigid, Shape, Stuff};
 use topo_solver::tet::fem::{Model, Sym, EDGES};
 use topo_solver::tet::mesh::{fill, volume, TetMesh};
 
@@ -299,6 +299,27 @@ struct Swing {
     speed_after: f64,
 }
 
+/// Runs the engine on the graphics card when there is one worth using (a software renderer
+/// is slower than the processor), otherwise on the processor.
+fn engine(
+    x: &mut Explicit,
+    limit: f64,
+    ctl: &Ctl,
+    mut each: impl FnMut(&Explicit) -> bool,
+) -> Result<bool, String> {
+    use topo_solver::gpu::AdapterKind;
+    if let Some(g) = ctl
+        .gpu
+        .as_ref()
+        .filter(|g| g.kind() != AdapterKind::Software)
+    {
+        return x
+            .run_on(g, limit, ctl.cancel, &mut each)
+            .map_err(|e| format!("The graphics card stopped during the impact: {e}"));
+    }
+    Ok(x.run(limit, ctl.cancel, each))
+}
+
 fn swing(
     mut x: Explicit,
     striker: usize,
@@ -314,7 +335,7 @@ fn swing(
     let mut count = 0usize;
     let mut quiet = 0usize;
     let limit = 3.0 * travel / v0;
-    let ok = x.run(limit, ctl.cancel, |x| {
+    let ok = engine(&mut x, limit, ctl, |x| {
         count += 1;
         let f = norm(x.rigid[striker].force);
         peak = peak.max(f);
@@ -332,7 +353,7 @@ fn swing(
             0
         };
         x.rigid[striker].moved[axis].abs() >= travel || (x.broken() > 0 && quiet > 4000)
-    });
+    })?;
     if !ok {
         return Err("Cancelled.".into());
     }
@@ -484,7 +505,7 @@ impl Test for FreeFall {
         let mut count = 0usize;
         // Contact, then free flight for twenty trips of a wave across the part.
         let settle = 20.0 * size / wave;
-        let ok = x.run(0.01, ctl.cancel, |x| {
+        let ok = engine(&mut x, 0.01, ctl, |x| {
             count += 1;
             let f = norm(x.rigid[0].force);
             if f > 0.0 {
@@ -493,12 +514,12 @@ impl Test for FreeFall {
             }
             peak = peak.max(f);
             if count.is_multiple_of(20) {
-                top_stress = top_stress.max(x.stress.iter().map(von_mises).fold(0.0, f64::max));
+                top_stress = top_stress.max(x.peak_von_mises());
                 curve.push([x.time, f]);
                 (ctl.progress)("Falling", (0.1 + 0.85 * x.time / 0.01) as f32);
             }
             first.is_some() && x.time - last > settle
-        });
+        })?;
         if !ok {
             return Err("Cancelled.".into());
         }
@@ -676,6 +697,7 @@ impl Test for Charpy {
             let c = Ctl {
                 cancel: ctl.cancel,
                 progress: &quiet,
+                gpu: ctl.gpu.clone(),
             };
             (ctl.progress)("Coarser mesh first", 0.02);
             Some(one(1.5 * h, &c)?.absorbed)
@@ -771,6 +793,7 @@ impl Test for Izod {
             let c = Ctl {
                 cancel: ctl.cancel,
                 progress: &quiet,
+                gpu: ctl.gpu.clone(),
             };
             (ctl.progress)("Coarser mesh first", 0.02);
             Some(one(1.5 * h, &c)?.absorbed)

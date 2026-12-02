@@ -39,6 +39,8 @@ impl Input {
 pub struct Ctl<'a> {
     pub cancel: &'a AtomicBool,
     pub progress: &'a (dyn Fn(&str, f32) + Sync),
+    /// The graphics card, for the tests that can run on it (impacts).
+    pub gpu: Option<std::sync::Arc<topo_solver::gpu::GpuContext>>,
 }
 
 impl Ctl<'_> {
@@ -403,6 +405,7 @@ pub(crate) mod testing {
             &Ctl {
                 cancel: &cancel,
                 progress: &|_, _| {},
+                gpu: None,
             },
         )
     }

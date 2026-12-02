@@ -10,15 +10,14 @@ Nothing is finished until its checks pass.
 - [x] 4. Tension, compression, suspended, rotation, fatigue, crack prediction
 - [x] 5. Free fall, Charpy, Izod, Test to Failure
 - [x] 6. Themes, imports, exports, reports, tutorial, portable app
+- [x] 7. Older computers, any window size, docking, STL/OBJ import, DXF, ISO 128 drawings, PDF, impacts on the graphics card
 
 ## Planned, not now
 
-- Importing STL and OBJ parts
-- PDF reports through an embedded typesetter, ISO 128 drawings, DXF contours
-- Docking and floating panels
-- A graphics-card impact engine; Charpy and Izod on the drawn part
-
-- Older and lower-power systems
+- Test to Failure on the graphics card
+- Charpy and Izod on the drawn part
+- Supports and loads on curved faces of imported parts
+- Detail dimensions and section views on drawings
 - Anisotropic PLA and bone
 - Self-contact during crushing
 - Run-time plug-ins

@@ -97,6 +97,10 @@ impl App {
             .or_insert_with(|| Values::defaults(test.as_ref(), &input.design))
             .clone();
         let wake = ctx.clone();
+        let gpu = match &*self.gpu.lock().unwrap() {
+            Some(Ok(g)) => Some(g.clone()),
+            _ => None,
+        };
         let task = Task::spawn(
             move || wake.request_repaint(),
             move |c| {
@@ -107,6 +111,7 @@ impl App {
                 let ctl = topo_tests::Ctl {
                     cancel: c.cancel,
                     progress: c.progress,
+                    gpu,
                 };
                 topo_tests::run(t.as_ref(), &input, &values, &ctl)
             },

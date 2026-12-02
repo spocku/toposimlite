@@ -290,6 +290,10 @@ pub struct Explicit {
     pub blew_up: bool,
     /// Rotation of each element at the last step, as a unit quaternion.
     turn: Vec<[f64; 4]>,
+    /// While the graphics card runs the engine: broken elements at the logged step.
+    pub(crate) gpu_broken: Option<usize>,
+    /// Highest von Mises stress of a living element at the last step (graphics-card runs).
+    pub peak_stress: f64,
     /// Buffers kept between steps: large new allocations every step cost page faults.
     kin_buf: Vec<Kin>,
     out_buf: Vec<Element>,
@@ -423,6 +427,66 @@ impl Explicit {
             kin_buf: vec![],
             out_buf: vec![],
             nodal_buf: vec![],
+            gpu_broken: None,
+            peak_stress: 0.0,
+        }
+    }
+
+    pub(crate) fn surface_nodes(&self) -> &[usize] {
+        &self.surface
+    }
+    pub(crate) fn surface_stiffness(&self) -> &[f64] {
+        &self.contact_stiffness
+    }
+    pub(crate) fn wave_speeds(&self) -> &[f64] {
+        &self.speed
+    }
+    pub(crate) fn force_now(&self) -> &[V3] {
+        &self.force
+    }
+    pub(crate) fn contact_now(&self) -> &[V3] {
+        &self.contact_force
+    }
+    pub(crate) fn held_need_now(&self) -> &[V3] {
+        &self.held_need
+    }
+    pub(crate) fn turn_now(&self) -> &[[f64; 4]] {
+        &self.turn
+    }
+    /// Inverse edge matrices (rows), volumes, sizes and wave speeds.
+    pub(crate) fn element_constants(&self) -> (&[M3], &[f64], &[f64], &[f64]) {
+        (&self.inverse, &self.volume, &self.size, &self.speed)
+    }
+    /// Plastic strain rate, flow stress at damage start and stored elastic energy.
+    pub(crate) fn element_state(&self, e: usize) -> (f64, f64, f64) {
+        (self.rate[e], self.damage_stress[e], self.last_elastic[e])
+    }
+    /// Elements around each node as offsets into a list of `element << 2 | corner`.
+    pub(crate) fn around_lists(&self) -> (Vec<u32>, Vec<u32>) {
+        let mut offsets = vec![0u32];
+        let mut entries = vec![];
+        for list in &self.around {
+            entries.extend(list.iter().map(|(e, k)| e << 2 | *k as u32));
+            offsets.push(entries.len() as u32);
+        }
+        if entries.is_empty() {
+            entries.push(0);
+        }
+        (offsets, entries)
+    }
+    pub(crate) fn set_forces(&mut self, force: Vec<V3>, contact: Vec<V3>) {
+        self.force = force;
+        self.contact_force = contact;
+    }
+    pub(crate) fn set_held_need(&mut self, need: Vec<V3>) {
+        self.held_need = need;
+    }
+    pub(crate) fn set_element_state(&mut self, turn: Vec<[f64; 4]>, state: Vec<(f64, f64, f64)>) {
+        self.turn = turn;
+        for (e, (rate, start, elastic)) in state.into_iter().enumerate() {
+            self.rate[e] = rate;
+            self.damage_stress[e] = start;
+            self.last_elastic[e] = elastic;
         }
     }
 
@@ -895,8 +959,20 @@ impl Explicit {
         }
     }
 
+    /// Highest von Mises stress now: logged by the card during a graphics-card run, worked out
+    /// from the elements otherwise.
+    pub fn peak_von_mises(&self) -> f64 {
+        if self.gpu_broken.is_some() {
+            return self.peak_stress;
+        }
+        self.stress.iter().map(von_mises).fold(0.0, f64::max)
+    }
+
     pub fn broken(&self) -> usize {
-        self.alive.iter().filter(|a| !**a).count()
+        match self.gpu_broken {
+            Some(n) => n,
+            None => self.alive.iter().filter(|a| !**a).count(),
+        }
     }
 }
 
@@ -911,12 +987,12 @@ pub fn von_mises(s: &Sym) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tet::mesh::fill;
     use topo_core::material::Hardening;
 
-    fn block(size: V3, h: f64) -> TetMesh {
+    pub(crate) fn block(size: V3, h: f64) -> TetMesh {
         let f = move |x: V3| {
             (0..3)
                 .map(|a| x[a].min(size[a] - x[a]))
@@ -924,7 +1000,7 @@ mod tests {
         };
         fill([0.0; 3], size, h, &f)
     }
-    fn steel(nu: f64, yield_: f64) -> Stuff {
+    pub(crate) fn steel(nu: f64, yield_: f64) -> Stuff {
         Stuff {
             law: Law {
                 e: 200e9,

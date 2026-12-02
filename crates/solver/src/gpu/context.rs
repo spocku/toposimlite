@@ -230,7 +230,7 @@ impl GpuContext {
         l.max_buffer_size.min(l.max_storage_buffer_binding_size)
     }
 
-    pub(super) fn groups(&self, items: u32) -> [u32; 3] {
+    pub(crate) fn groups(&self, items: u32) -> [u32; 3] {
         grid_for(items, self.row)
     }
 
@@ -252,7 +252,7 @@ impl GpuContext {
         }
     }
 
-    pub(super) fn zeroed(&self, bytes: u64) -> Result<wgpu::Buffer, GpuError> {
+    pub(crate) fn zeroed(&self, bytes: u64) -> Result<wgpu::Buffer, GpuError> {
         let limit = self.largest_block();
         if bytes > limit {
             return Err(GpuError::TooLarge { need: bytes, limit });
@@ -267,10 +267,10 @@ impl GpuContext {
         }))
     }
 
-    pub(super) fn filled<T: Pod>(&self, data: &[T]) -> wgpu::Buffer {
+    pub(crate) fn filled<T: Pod>(&self, data: &[T]) -> wgpu::Buffer {
         self.init(data, wgpu::BufferUsages::STORAGE)
     }
-    pub(super) fn uniform<T: Pod>(&self, data: &[T]) -> wgpu::Buffer {
+    pub(crate) fn uniform<T: Pod>(&self, data: &[T]) -> wgpu::Buffer {
         self.init(data, wgpu::BufferUsages::UNIFORM)
     }
     fn init<T: Pod>(&self, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -282,7 +282,7 @@ impl GpuContext {
             })
     }
 
-    pub(super) fn pipeline(&self, wgsl: &str) -> wgpu::ComputePipeline {
+    pub(crate) fn pipeline(&self, wgsl: &str) -> wgpu::ComputePipeline {
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -300,7 +300,7 @@ impl GpuContext {
             })
     }
 
-    pub(super) fn bind(
+    pub(crate) fn bind(
         &self,
         pipeline: &wgpu::ComputePipeline,
         buffers: &[(u32, &wgpu::Buffer)],
@@ -320,7 +320,7 @@ impl GpuContext {
     }
 
     /// Copies a buffer back to the CPU and waits for it.
-    pub(super) fn read<T: Pod>(&self, from: &wgpu::Buffer) -> Result<Vec<T>, GpuError> {
+    pub(crate) fn read<T: Pod>(&self, from: &wgpu::Buffer) -> Result<Vec<T>, GpuError> {
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: from.size(),

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0 (2 December 2026)
+
+- Stage 7: runs on integrated graphics and older laptops (adapter fallback down to Windows' software renderer, Low power mode, model limits from the memory, a measured time per step), any window size from 640 x 480 (panels shrink, then become drawers; the interface scales), panels that dock left or right or float, STL and OBJ import, DXF outlines, ISO 128 drawing sheets, PDF reports typeset with Typst inside the app, and impact tests (free fall, Charpy, Izod) on the graphics card. Optimization steps about 30 % faster on the dedicated card.
+
 ## 1.0.0 (2 December 2026)
 
 - Stage 6: portable download, GitHub check on every push, OBJ, CSV and HTML report exports, a guided tour, hideable and resizable side panels, theme files that reload while running, version in the status bar.

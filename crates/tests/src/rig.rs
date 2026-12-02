@@ -236,6 +236,7 @@ mod tests {
         let ctl = Ctl {
             cancel: &stop,
             progress: &|_, _| {},
+            gpu: None,
         };
         let r = Rig::new(&i, 5000, &ctl).unwrap();
         assert!((r.volume / 8e-5 - 1.0).abs() < 1e-9);
