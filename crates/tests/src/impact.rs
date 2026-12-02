@@ -123,6 +123,12 @@ fn view_of(x: &Explicit) -> View {
 /// Energy rows, checks every impact result carries, and the picture.
 fn finish(o: &mut Outcome, x: &Explicit, begin: &Energy, removed_volume: f64) {
     let e = &x.energy;
+    o.row(
+        "Work by contacts on the part",
+        e.contact,
+        Quantity::Energy,
+        "floor, anvils, striker, with friction",
+    );
     o.row("Spent in plastic flow", e.plastic, Quantity::Energy, "");
     o.row(
         "Spent in breaking",
@@ -996,6 +1002,8 @@ mod tests {
         })
         .unwrap();
         assert!(o.valid, "{:?}", o.warnings);
+        let v = o.value("Speed at impact").unwrap();
+        assert!((v - (2.0 * 9.80665 * 0.05f64).sqrt()).abs() < 1e-9);
         let share = o.value("Rebound share").unwrap();
         assert!(share > 0.6 && share < 1.05, "{share}");
         assert!(o.value("Largest plastic strain").unwrap() < 1e-4);
@@ -1015,6 +1023,10 @@ mod tests {
         assert!(e > 1.0 && e < 300.0, "{e}");
         assert!(o.valid, "{:?}", o.warnings);
         assert!(o.view.is_some());
+        // What the striker lost went into the bar through the contacts (the fixed anvils do no
+        // work), apart from a little contact damping.
+        let w = o.value("Work by contacts on the part").unwrap();
+        assert!((w / e - 1.0).abs() < 0.1, "{e} {w}");
     }
 
     #[test]
