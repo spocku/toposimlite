@@ -97,7 +97,7 @@ impl App {
         ui.horizontal(|ui| {
             let t = self.theme();
             // The title gives way to the buttons on a narrow panel.
-            if ui.available_width() > 330.0 || drawer {
+            if ui.available_width() > 400.0 || drawer {
                 ui.label(
                     RichText::new(pane.title())
                         .color(color(&t.text_dim))
@@ -118,6 +118,11 @@ impl App {
                     &[]
                 } else {
                     &[
+                        (
+                            Place::Window,
+                            "Window",
+                            "Open this panel in its own window, which can go to another screen; closing it docks the panel again",
+                        ),
                         (
                             Place::Float,
                             "Float",
@@ -215,6 +220,69 @@ impl App {
         });
         if outside {
             self.drawer = None;
+        }
+    }
+
+    /// Panels in their own system windows. Closing one docks the panel back on its side.
+    pub(crate) fn system_windows(&mut self, ctx: &egui::Context) {
+        for pane in Pane::BOTH {
+            let s = *self.layout.get(pane);
+            if !s.shown || s.place != Place::Window {
+                continue;
+            }
+            let id = egui::ViewportId::from_hash_of(("pane window", pane.title()));
+            let mut b = egui::ViewportBuilder::default()
+                .with_title(format!("toposimlite - {}", pane.title()))
+                .with_inner_size([s.window[2], s.window[3]])
+                .with_min_inner_size([260.0, 240.0]);
+            let pos = if s.window[0].is_finite() {
+                Some(egui::pos2(s.window[0], s.window[1]))
+            } else {
+                // First time: beside the main window's own corner, on the same screen.
+                ctx.input(|i| i.viewport().outer_rect)
+                    .map(|r| r.min + Vec2::new(40.0, 90.0))
+            };
+            if let Some(p) = pos {
+                b = b.with_position(p);
+            }
+            if self.scripted {
+                // Walk-throughs never take the keyboard away from whoever is at the computer.
+                b = b.with_active(false).with_always_on_top();
+            }
+            let (close, outer, inner) = ctx.show_viewport_immediate(id, b, |ui, class| {
+                let rect = ui.max_rect();
+                if class != egui::ViewportClass::EmbeddedWindow {
+                    let back = color(&self.theme().background);
+                    ui.painter().rect_filled(rect, 0.0, back);
+                }
+                self.pane_card(ui, pane, rect);
+                ui.ctx().input(|i| {
+                    (
+                        i.viewport().close_requested(),
+                        i.viewport().outer_rect,
+                        i.viewport().inner_rect,
+                    )
+                })
+            });
+            if close {
+                let side = if pane == Pane::Steps {
+                    Place::Left
+                } else {
+                    Place::Right
+                };
+                self.place_pane(pane, side);
+                continue;
+            }
+            if let (Some(o), Some(i)) = (outer, inner) {
+                let w = [o.min.x, o.min.y, i.width(), i.height()];
+                if w != self.layout.get(pane).window {
+                    self.layout.get_mut(pane).window = w;
+                    let settled = !ctx.input(|i| i.pointer.any_down());
+                    if settled {
+                        self.save_settings();
+                    }
+                }
+            }
         }
     }
 }

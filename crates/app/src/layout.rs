@@ -33,6 +33,8 @@ pub enum Place {
     Left,
     Right,
     Float,
+    /// In its own system window, which can go to another screen.
+    Window,
 }
 
 impl Place {
@@ -41,6 +43,7 @@ impl Place {
             Self::Left => "left",
             Self::Right => "right",
             Self::Float => "float",
+            Self::Window => "window",
         }
     }
     fn parse(s: &str) -> Option<Self> {
@@ -48,6 +51,7 @@ impl Place {
             "left" => Some(Self::Left),
             "right" => Some(Self::Right),
             "float" => Some(Self::Float),
+            "window" => Some(Self::Window),
             _ => None,
         }
     }
@@ -67,6 +71,8 @@ pub struct PaneState {
     pub width: f32,
     /// Floating window: left, top, width, height (points).
     pub float: [f32; 4],
+    /// Own system window: left, top on the desktop, width, height (points); NaN until placed.
+    pub window: [f32; 4],
 }
 
 /// Side panels: where they are, shown or hidden, and their sizes. Remembered between runs.
@@ -86,12 +92,14 @@ impl Default for Layout {
                 place: Place::Left,
                 width: 370.0,
                 float: [80.0, 120.0, 380.0, 560.0],
+                window: [f32::NAN, f32::NAN, 380.0, 640.0],
             },
             results: PaneState {
                 shown: true,
                 place: Place::Right,
                 width: 330.0,
                 float: [900.0, 120.0, 340.0, 560.0],
+                window: [f32::NAN, f32::NAN, 360.0, 640.0],
             },
             zoom: 0.0,
         }
@@ -143,6 +151,17 @@ impl Layout {
                     s.float = [f[0], f[1], f[2], f[3]];
                 }
             }
+            if let Some(f) = n["window"].as_array() {
+                let f: Vec<f32> = f
+                    .iter()
+                    .filter_map(|x| x.as_f64())
+                    .map(|x| x as f32)
+                    .collect();
+                if f.len() == 4 && f.iter().all(|x| x.is_finite()) && f[2] >= 160.0 && f[3] >= 120.0
+                {
+                    s.window = [f[0], f[1], f[2], f[3]];
+                }
+            }
         }
         l.zoom = v["zoom"].as_f64().map_or(0.0, |z| z as f32);
         if l.zoom != 0.0 {
@@ -158,6 +177,12 @@ impl Layout {
                 "place": s.place.key(),
                 "width": s.width,
                 "float": s.float,
+                // An unplaced window is written as null and read back as unplaced.
+                "window": if s.window.iter().all(|v| v.is_finite()) {
+                    serde_json::json!(s.window)
+                } else {
+                    serde_json::Value::Null
+                },
             })
         };
         serde_json::json!({
@@ -203,7 +228,9 @@ impl Arrangement {
 pub fn arrange(layout: &Layout, width: f32) -> Arrangement {
     let docked: Vec<Pane> = Pane::BOTH
         .into_iter()
-        .filter(|&p| layout.get(p).shown && layout.get(p).place != Place::Float)
+        .filter(|&p| {
+            layout.get(p).shown && matches!(layout.get(p).place, Place::Left | Place::Right)
+        })
         .collect();
     let room = (width - MIN_CENTER).max(0.0);
     let want: f32 = docked.iter().map(|&p| layout.get(p).width).sum();
@@ -380,7 +407,17 @@ mod tests {
         l.steps.float = [10.0, 20.0, 300.0, 400.0];
         l.results.width = 500.0;
         l.zoom = 1.25;
-        assert_eq!(Layout::from_json(&l.to_json()), l);
+        l.results.place = Place::Window;
+        l.results.window = [-1400.0, 80.0, 360.0, 600.0];
+        let back = Layout::from_json(&l.to_json());
+        assert_eq!(back.results, l.results);
+        assert_eq!(back.steps.place, Place::Float);
+        assert!(
+            back.steps.window[0].is_nan(),
+            "an unplaced window stays unplaced"
+        );
+        // A panel in its own window takes no room in the main one.
+        assert!(arrange(&back, 1920.0).fit(Pane::Results).is_none());
         let old = serde_json::json!({"left": false, "right": true, "left_width": 300.0, "right_width": 9000.0});
         let l = Layout::from_json(&old);
         assert!(!l.steps.shown && l.results.shown);

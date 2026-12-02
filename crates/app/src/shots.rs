@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 10] = [
+const WALKS: [(&str, &[&str]); 11] = [
     (
         "design",
         &[
@@ -126,6 +126,7 @@ const WALKS: [(&str, &[&str]); 10] = [
         &["7-drawn-bar", "test-charpy-drawn", "test-izod-drawn"],
     ),
     ("faces", &["i-dialog", "f-faces", "f-sketch", "f-stress"]),
+    ("window", &["w-main", "w-window", "w-panel", "w-docked"]),
 ];
 
 impl Shots {
@@ -428,6 +429,17 @@ impl App {
                     self.tab = Tab::Sketch;
                 }
                 "i-preview" => self.tab = Tab::Model,
+                "w-main" => {
+                    self.load(Design::examples().remove(1));
+                    self.tab = Tab::Model;
+                    self.do_action(ctx, Action::Analyze);
+                    self.options.mode = Mode::VonMises;
+                }
+                "w-window" => {
+                    self.layout.results.place = crate::layout::Place::Window;
+                    self.layout.results.window = [f32::NAN, f32::NAN, 360.0, 560.0];
+                }
+                "w-docked" => self.layout.results.place = crate::layout::Place::Right,
                 "f-faces" => {
                     if let Some(i) = self.importing.take() {
                         self.add_part(&i);
@@ -605,7 +617,7 @@ impl App {
             }
             "4-bone-final" => !self.verifying() && self.final_requested(),
             "3-bone" | "5-stress" | "6-print" => !busy,
-            "8-optimize" | "s-model-800" | "i-stress" | "i-optimize" | "f-stress" => {
+            "8-optimize" | "s-model-800" | "i-stress" | "i-optimize" | "f-stress" | "w-main" => {
                 !busy && self.run.is_some()
             }
             "1-tour" => !busy && self.run.is_some(),
@@ -683,7 +695,18 @@ impl App {
                 }
                 done.store(true, Ordering::Relaxed);
             });
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(shot));
+            if name == "w-panel" {
+                // The panel's own window, not the main one.
+                let id = egui::ViewportId::from_hash_of(("pane window", "Results"));
+                let w = self.layout.results.window;
+                s.notes.push(format!(
+                    "w-panel: own window at {:.0}, {:.0}, {:.0} x {:.0}",
+                    w[0], w[1], w[2], w[3]
+                ));
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Screenshot(shot));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(shot));
+            }
         }
         if s.asked && s.saved.load(Ordering::Relaxed) {
             s.asked = false;

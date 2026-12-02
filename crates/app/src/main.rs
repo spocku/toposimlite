@@ -1510,6 +1510,7 @@ impl eframe::App for App {
             });
         });
         self.floating(&ctx);
+        self.system_windows(&ctx);
         self.show_drawer(&ctx);
         self.import_window(&ctx);
         if self.effects && self.theme().effects.over() {
