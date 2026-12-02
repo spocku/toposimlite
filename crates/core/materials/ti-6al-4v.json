@@ -25,5 +25,28 @@
     "source": "Typical room-temperature handbook value; check your supplier's data sheet",
     "temperature": 20
   },
+  "elongation": {
+    "value": 0.14,
+    "source": "Aerospace Metals data sheet, Ti-6Al-4V grade 5 annealed",
+    "temperature": 20
+  },
+  "hardening": {
+    "a": 867000000.0,
+    "b": 344000000.0,
+    "n": 0.361,
+    "source": "Quasi-static fit, Dry Cutting Experiments Database Ti6Al4V and Ck45 (arXiv 2209.04197)",
+    "temperature": 20
+  },
+  "rate": {
+    "c": 0.0145,
+    "reference": 0.002,
+    "source": "Same fit as the hardening curve (arXiv 2209.04197)",
+    "temperature": 20
+  },
+  "toughness": {
+    "value": 75000000.0,
+    "source": "Aerospace Metals data sheet, Ti-6Al-4V grade 5 annealed; other sources give 43 to 75",
+    "temperature": 20
+  },
   "warning": null
 }

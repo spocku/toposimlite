@@ -323,16 +323,6 @@ impl Part {
             for s in &design.supports {
                 let r = full_depth(design, &s.region);
                 let nodes = model.points_in(r.min, r.max, cell);
-                let nodes = if nodes.is_empty() {
-                    // A rounded-off edge can leave the line it was on.
-                    let g = |v: [f64; 3], k: f64| v.map(|x| x + k * 0.5 * model.spacing);
-                    let (a, b) = (r.min, r.max);
-                    let lo = std::array::from_fn(|i| a[i].min(b[i]));
-                    let hi = std::array::from_fn(|i| a[i].max(b[i]));
-                    model.points_in(g(lo, -1.0), g(hi, 1.0), cell)
-                } else {
-                    nodes
-                };
                 if nodes.is_empty() {
                     return Err(ShapeError::Misses(s.name.clone()));
                 }
@@ -667,6 +657,39 @@ pub struct Verified {
     pub smallest_angle: f64,
     pub warnings: Vec<String>,
     pub seconds: f64,
+    /// Highest stress away from supports, loads and sharp corners, per case, on the fine and
+    /// the coarse mesh.
+    pub clear: Vec<(f64, f64)>,
+    pub clear_distance: f64,
+}
+
+/// Places near which stress depends on the mesh, for quick look-up.
+struct Near {
+    bins: std::collections::HashMap<[i64; 3], Vec<[f64; 3]>>,
+    reach: f64,
+}
+
+impl Near {
+    fn new(points: impl Iterator<Item = [f64; 3]>, reach: f64) -> Self {
+        let mut bins: std::collections::HashMap<[i64; 3], Vec<[f64; 3]>> = Default::default();
+        for p in points {
+            bins.entry(p.map(|v| (v / reach).floor() as i64))
+                .or_default()
+                .push(p);
+        }
+        Self { bins, reach }
+    }
+    fn has(&self, x: [f64; 3]) -> bool {
+        let b = x.map(|v| (v / self.reach).floor() as i64);
+        (0..27).any(|k| {
+            let q = [b[0] + k % 3 - 1, b[1] + k / 3 % 3 - 1, b[2] + k / 9 - 1];
+            self.bins.get(&q).is_some_and(|l| {
+                l.iter().any(|p| {
+                    (0..3).map(|a| (p[a] - x[a]).powi(2)).sum::<f64>() < self.reach * self.reach
+                })
+            })
+        })
+    }
 }
 
 impl Verified {
@@ -796,6 +819,29 @@ pub fn verify(
         })
         .collect();
     list.sort_by(|a, b| b.fine.total_cmp(&a.fine));
+    let reach = 2.0 * rough.model.spacing;
+    let near = Near::new(
+        part.supports
+            .iter()
+            .flatten()
+            .copied()
+            .chain((0..part.loaded.len()).filter(|n| part.loaded[*n]))
+            .chain(found.iter().flatten().map(|n| *n as usize))
+            .map(|n| part.model.points[n]),
+        reach,
+    );
+    let highest = |m: &Model, c: &CaseResult| {
+        (0..m.corners)
+            .into_par_iter()
+            .filter(|n| !near.has(m.points[*n]))
+            .map(|n| c.von_mises[n])
+            .reduce(|| 0.0, f64::max)
+    };
+    let clear = cases
+        .iter()
+        .zip(&coarse)
+        .map(|(f, c)| (highest(&part.model, f), highest(&rough.model, c)))
+        .collect();
     let (surface, surface_from) = part.mesh.surface();
     let smallest_angle = part.mesh.angles().0;
     Ok(Verified {
@@ -809,6 +855,8 @@ pub fn verify(
         surface_from,
         smallest_angle,
         warnings,
+        clear,
+        clear_distance: reach,
         seconds: start.elapsed().as_secs_f64(),
     })
 }

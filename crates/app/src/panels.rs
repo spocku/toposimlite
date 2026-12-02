@@ -177,13 +177,12 @@ impl App {
 
         self.title(ui, "4 Solve");
         ui.horizontal_wrapped(|ui| {
-            for a in [
-                Action::Analyze,
-                Action::Optimize,
-                Action::Verify,
-                Action::Pause,
-                Action::Stop,
-            ] {
+            for a in [Action::Analyze, Action::Optimize, Action::Verify] {
+                self.button(ui, a);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for a in [Action::Pause, Action::Stop] {
                 self.button(ui, a);
             }
         });
@@ -240,14 +239,14 @@ impl App {
         if let Some(s) = &mut o.stress {
             ui.horizontal_wrapped(|ui| {
                 number(ui, u, Quantity::Stress, &mut s.limit, 1.0);
-                ui.label("skip");
+                ui.label("near");
                 ui.add(
                     egui::DragValue::new(&mut s.skip)
                         .range(0.0..=10.0)
                         .speed(0.05)
                         .suffix(" cells"),
                 )
-                .on_hover_text("Cells this close to supports and loads are not checked");
+                .on_hover_text("Cells this close to supports and loads may carry twice the limit");
             });
         }
         let mut bone = o.bone.is_some();
@@ -745,7 +744,9 @@ impl App {
                     Some(y) => row("Safety", format!("{:.2}", y / t.von_mises.max(1.0))),
                     None => row("Safety", "no yield data".into()),
                 }
-                row("Peak strain", format!("{:.4} %", t.strain * 100.0));
+                if t.strain.is_finite() {
+                    row("Peak strain", format!("{:.4} %", t.strain * 100.0));
+                }
                 row("Max move", u.text(Quantity::Length, t.displacement));
             }
             row("Mass", u.text(Quantity::Mass, full * s.volume));
@@ -759,18 +760,16 @@ impl App {
             if !analyze {
                 for l in &s.limits {
                     let text = match l.kind {
-                        LimitKind::Stress => format!(
-                            "{} of {}",
-                            u.text(Quantity::Stress, l.value),
-                            u.text(Quantity::Stress, l.limit)
-                        ),
-                        _ => format!("{:.1} of {:.1} %", l.value * 100.0, l.limit * 100.0),
+                        LimitKind::Stress => u.text(Quantity::Stress, l.value),
+                        _ => format!("{:.1} %", l.value * 100.0),
+                    };
+                    let name = match l.kind {
+                        LimitKind::Volume => "Material",
+                        LimitKind::Stress => "Cube stress",
+                        LimitKind::Local => "Local fill",
                     };
                     let mark = if l.met { "ok" } else { "MISSED" };
-                    row(
-                        &format!("Limit: {}", l.kind.name()),
-                        format!("{text}  {mark}"),
-                    );
+                    row(name, format!("{text} {mark}"));
                 }
                 row("Half-full", format!("{:.1} %", s.grey * 100.0));
                 if let Some(t) = thin {
@@ -806,7 +805,7 @@ impl App {
             if checked_away {
                 self.dim(
                     ui,
-                    "The stress limit is checked on cubes, away from supports and loads.",
+                    "The stress limit is checked on cubes. Close to supports and loads twice the limit is allowed.",
                 );
             }
         }
@@ -852,24 +851,27 @@ impl App {
                 ui.label(RichText::new(b).color(data));
                 ui.end_row();
             };
-            row("Peak stress", u.text(Quantity::Stress, r.peak));
+            row("Peak", u.text(Quantity::Stress, r.peak));
+            row("Peak, clear", u.text(Quantity::Stress, v.clear[case].0));
             if let Some(y) = yielding {
                 row("Safety", format!("{:.2}", y.value / r.peak.max(1.0)));
             }
             let mass = v.volume * self.doc.design.material.density.value;
             row("Mass", u.text(Quantity::Mass, mass));
-            row("Mesh change: stiffness", format!("{:.1} %", stiff * 100.0));
-            row("Mesh change: peak", format!("{:.1} %", peak * 100.0));
-            row(
-                "Elements",
-                format!(
-                    "{}k / {}k",
-                    v.coarse_elements / 1000,
-                    v.part.model.tets.len() / 1000
-                ),
-            );
+            row("Mesh: energy", format!("{:.1} %", stiff * 100.0));
+            row("Mesh: peak", format!("{:.1} %", peak * 100.0));
+            let (f, c) = v.clear[case];
+            let change = ((f - c) / f.max(1.0)).abs();
+            row("Mesh: clear", format!("{:.1} %", change * 100.0));
+            row("Elements", format!("{}k", v.part.model.tets.len() / 1000));
             row("True error", format!("{:.0e}", r.rel_residual));
         });
+        let text = format!(
+            "\"Mesh\" rows: change from a coarse mesh of {}k elements to the fine one. \"Clear\": further than {} from supports, loads and sharp corners.",
+            v.coarse_elements / 1000,
+            u.text(Quantity::Length, v.clear_distance)
+        );
+        self.dim(ui, text);
         let warn = color(&self.theme().warning);
         if let Some(p) = v.peak_place(case) {
             let text = format!("The peak is {p}; it depends on the mesh.");
@@ -914,20 +916,44 @@ impl App {
             .is_some_and(|r| r.handle.latest().is_some());
         let safe = self.doc.design.material.yield_strength.is_some();
         let on_final = self.show_final && self.verified().is_some();
-        ui.horizontal_wrapped(|ui| {
-            for m in Mode::ALL {
-                let shown = !(on_final && matches!(m, Mode::Density | Mode::Strain));
-                let ok = (has || !m.needs_result()) && (m != Mode::Safety || safe) && shown;
-                let on = self.options.mode == m;
-                let r = ui.add_enabled(ok, egui::Button::selectable(on, m.label()));
-                if r.clicked() {
-                    self.options.mode = m;
-                }
-                if m == Mode::Safety && !safe {
-                    r.on_disabled_hover_text("This material has no yield strength.");
-                }
+        let pad = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+        let room = ui.available_width();
+        let width = |ui: &Ui, text: &str| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
+                .size()
+                .x
+                + pad
+        };
+        // Rows are broken by hand: the built-in wrapping lets the last button stick out.
+        let mut rows: Vec<Vec<Mode>> = vec![vec![]];
+        let mut used = 0.0;
+        for m in Mode::ALL {
+            let w = width(ui, m.label());
+            if used + w > room - 12.0 && used > 0.0 {
+                rows.push(vec![]);
+                used = 0.0;
             }
-        });
+            used += w;
+            rows.last_mut().expect("there is a row").push(m);
+        }
+        for row in rows {
+            ui.horizontal(|ui| {
+                for m in row {
+                    let shown = !(on_final && matches!(m, Mode::Density | Mode::Strain));
+                    let ok = (has || !m.needs_result()) && (m != Mode::Safety || safe) && shown;
+                    let on = self.options.mode == m;
+                    let r = ui.add_enabled(ok, egui::Button::selectable(on, m.label()));
+                    if r.clicked() {
+                        self.options.mode = m;
+                    }
+                    if m == Mode::Safety && !safe {
+                        r.on_disabled_hover_text("This material has no yield strength.");
+                    }
+                }
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             for a in [
                 Action::ViewIso,
@@ -948,7 +974,8 @@ impl App {
                 ui.add(egui::Slider::new(&mut self.section.1, 0.0..=1.0).show_value(false));
             }
             if has && !self.run.as_ref().is_some_and(|r| r.analyze) {
-                ui.label("Show above");
+                ui.label("Above");
+                ui.spacing_mut().slider_width = 70.0;
                 ui.add(egui::Slider::new(&mut self.options.threshold, 0.1..=0.9).fixed_decimals(2));
             }
         });

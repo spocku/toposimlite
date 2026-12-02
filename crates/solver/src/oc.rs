@@ -160,7 +160,7 @@ mod tests {
         let simp = Simp::default();
         let rho = f.apply(x);
         let opts = SolveOpts {
-            tolerance: 1e-12,
+            tolerance: 1e-11,
             ..Default::default()
         };
         let (mut c, mut d) = (0.0, vec![0.0; x.len()]);

@@ -2223,6 +2223,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "topo-tests"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "topo-core",
+ "topo-solver",
+]
+
+[[package]]
 name = "toposimlite"
 version = "0.1.0"
 dependencies = [

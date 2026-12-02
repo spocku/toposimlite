@@ -365,15 +365,34 @@ impl Model {
 
     /// Stiffness of the same corners with four-node tetrahedra.
     fn vertex_stiffness(&self, d: &Dmat) -> Blocks {
+        self.vertex_stiffness_with(|_| *d)
+    }
+
+    /// Four-node stiffness with one tangent per tetrahedron.
+    pub fn vertex_stiffness_with(&self, d: impl Fn(usize) -> Dmat + Sync) -> Blocks {
         let tets: Vec<[u32; 4]> = self.tets.iter().map(|t| [t[0], t[1], t[2], t[3]]).collect();
         let mut m = Blocks::pattern(self.corners, &tets);
         assemble(&mut m, &tets, self.corners, |t| {
             let s = self.shape(t);
             let mut k = [[[0.0; 9]; 4]; 4];
-            add_stiffness(&mut k, &s.grad, d, s.volume);
+            add_stiffness(&mut k, &s.grad, &d(t), s.volume);
             k
         });
         m
+    }
+
+    /// A multigrid for a given stiffness. `fine` and `vertex` still hold their springs but
+    /// not yet their held directions.
+    pub fn multigrid(&self, mut fine: Blocks, mut vertex: Blocks, fixed: &[bool]) -> Multigrid {
+        fine.hold(fixed);
+        vertex.hold(&fixed[..3 * self.corners]);
+        Multigrid::new(
+            fine,
+            vertex,
+            self.interpolation(fixed),
+            &self.points[..self.corners],
+            &fixed[..3 * self.corners],
+        )
     }
 
     /// Corner values to all points, with held directions left out.
@@ -533,8 +552,14 @@ impl Model {
                 let mut out = [[0.0; K]; 4];
                 for k in 0..K {
                     let sum: f64 = v.iter().map(|q| q[k]).sum();
+                    // Exact for values that vary linearly; a badly shaped element is kept from
+                    // throwing a corner far outside its own points.
+                    let lo = v.iter().map(|q| q[k]).fold(f64::INFINITY, f64::min);
+                    let hi = v.iter().map(|q| q[k]).fold(f64::NEG_INFINITY, f64::max);
+                    let reach = 1.5 * (hi - lo);
                     for i in 0..4 {
-                        out[i][k] = (v[i][k] - GB * sum) / (GA - GB);
+                        out[i][k] =
+                            ((v[i][k] - GB * sum) / (GA - GB)).clamp(lo - reach, hi + reach);
                     }
                 }
                 (out, self.shape(t).volume)
@@ -587,18 +612,25 @@ impl Model {
             .collect()
     }
 
-    /// Points inside a box grown by half a spacing in its thin directions.
+    /// Points inside a box. Thin directions are widened step by step until something is found:
+    /// a rounded-off edge can leave the line it was on.
     pub fn points_in(&self, min: [f64; 3], max: [f64; 3], cell: f64) -> Vec<usize> {
+        for k in [0.01, 0.26, 0.6] {
+            let found = self.points_within(min, max, cell, k * self.spacing);
+            if found.len() >= 3 || (k > 0.5 && !found.is_empty()) {
+                return found;
+            }
+        }
+        vec![]
+    }
+
+    fn points_within(&self, min: [f64; 3], max: [f64; 3], cell: f64, wide: f64) -> Vec<usize> {
         let tiny = 1e-6 * self.spacing;
         (0..self.points.len())
             .filter(|&n| {
                 (0..3).all(|a| {
                     let (lo, hi) = (min[a].min(max[a]), min[a].max(max[a]));
-                    let pad = if hi - lo < cell {
-                        0.26 * self.spacing
-                    } else {
-                        tiny
-                    };
+                    let pad = if hi - lo < cell { wide } else { tiny };
                     let x = self.points[n][a];
                     x >= lo - pad && x <= hi + pad
                 })
@@ -705,10 +737,35 @@ pub struct Elastic {
 
 impl Elastic {
     pub fn new(model: &Model, e: f64, nu: f64, fixed: Vec<bool>) -> Self {
+        Self::with_springs(model, e, nu, fixed, &[])
+    }
+
+    /// Also tied to the ground by springs at some points (stiffness per direction), as
+    /// contact will do; the springs make a better multigrid for such solves.
+    pub fn with_springs(
+        model: &Model,
+        e: f64,
+        nu: f64,
+        fixed: Vec<bool>,
+        springs: &[(usize, [f64; 3])],
+    ) -> Self {
         let d = elasticity(e, nu);
         let mut fine = model.stiffness(|_, _| d);
-        fine.hold(&fixed);
         let mut vertex = model.vertex_stiffness(&d);
+        for (n, k) in springs {
+            let at = fine.find(*n, *n as u32);
+            for a in 0..3 {
+                fine.val[at][4 * a] += k[a];
+            }
+            // Edge middles share their spring with the corners about them, roughly.
+            if *n < model.corners {
+                let at = vertex.find(*n, *n as u32);
+                for a in 0..3 {
+                    vertex.val[at][4 * a] += k[a];
+                }
+            }
+        }
+        fine.hold(&fixed);
         vertex.hold(&fixed[..3 * model.corners]);
         let up = model.interpolation(&fixed);
         let multigrid = Multigrid::new(

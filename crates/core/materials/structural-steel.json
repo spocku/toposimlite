@@ -25,5 +25,29 @@
     "source": "ASTM A36 specified minimum",
     "temperature": 20
   },
+  "elongation": {
+    "value": 0.23,
+    "source": "ASTM A36/A36M, minimum in 50 mm for plates and bars",
+    "temperature": 20
+  },
+  "hardening": {
+    "a": 286100000.0,
+    "b": 500100000.0,
+    "n": 0.228,
+    "source": "Johnson-Cook fit for hot-rolled A36: 41.50 ksi, 72.54 ksi, 0.228 (Seidt 2005, in Schwer, 6th European LS-DYNA Users' Conference 2007, Table 1)",
+    "temperature": 20
+  },
+  "rate": {
+    "c": 0.017,
+    "reference": 1.0,
+    "source": "Same fit as the hardening curve (Seidt 2005, in Schwer 2007)",
+    "temperature": 20
+  },
+  "paris": {
+    "c": 6.9e-12,
+    "m": 3.0,
+    "source": "Barsom's fit for ferritic-pearlitic steels as a class (Barsom 1971; tabulated in Norton, Machine Design, 6th ed., section 6)",
+    "temperature": 20
+  },
   "warning": null
 }

@@ -408,13 +408,14 @@ impl Level {
 }
 
 /// Groups points so each group is about one neighbourhood.
-fn aggregate(graph: &[Vec<u32>]) -> (Vec<u32>, usize) {
+fn aggregate(graph: &[Vec<u32>], idle: &[bool]) -> (Vec<u32>, usize) {
     const NONE: u32 = u32::MAX;
     let n = graph.len();
     let mut of = vec![NONE; n];
     let mut count = 0;
     for i in 0..n {
-        if of[i] == NONE && graph[i].iter().all(|&j| of[j as usize] == NONE) {
+        let alone = |j: &u32| of[*j as usize] == NONE && !idle[*j as usize];
+        if !idle[i] && of[i] == NONE && graph[i].iter().all(alone) {
             of[i] = count;
             for &j in &graph[i] {
                 of[j as usize] = count;
@@ -424,17 +425,17 @@ fn aggregate(graph: &[Vec<u32>]) -> (Vec<u32>, usize) {
     }
     let first = of.clone();
     for i in 0..n {
-        if of[i] == NONE {
+        if of[i] == NONE && !idle[i] {
             if let Some(&j) = graph[i].iter().find(|&&j| first[j as usize] != NONE) {
                 of[i] = first[j as usize];
             }
         }
     }
     for i in 0..n {
-        if of[i] == NONE {
+        if of[i] == NONE && !idle[i] {
             of[i] = count;
             for &j in &graph[i] {
-                if of[j as usize] == NONE {
+                if of[j as usize] == NONE && !idle[j as usize] {
                     of[j as usize] = count;
                 }
             }
@@ -445,7 +446,7 @@ fn aggregate(graph: &[Vec<u32>]) -> (Vec<u32>, usize) {
 }
 
 /// `near`: six motions that cost no energy, one column each, at the points of the matrix.
-fn coarsen(a: &Csr, block: usize, near: &[[f64; 6]]) -> Option<(Csr, Vec<[f64; 6]>)> {
+fn coarsen(a: &Csr, block: usize, near: &[[f64; 6]], weak: f64) -> Option<(Csr, Vec<[f64; 6]>)> {
     let points = a.rows / block;
     let size: Vec<f64> = (0..points)
         .map(|i| {
@@ -471,19 +472,24 @@ fn coarsen(a: &Csr, block: usize, near: &[[f64; 6]]) -> Option<(Csr, Vec<[f64; 6
             for g in w.chunk_by(|a, b| a.0 == b.0) {
                 let j = g[0].0 as usize;
                 let total: f64 = g.iter().map(|v| v.1).sum();
-                if j != i && total > (0.02f64).powi(2) * size[i] * size[j] {
+                if j != i && total > weak * weak * size[i] * size[j] {
                     out.push(j as u32);
                 }
             }
             out
         })
         .collect();
-    let (of, count) = aggregate(&graph);
+    // Points that are held altogether need no group: the finer level solves them exactly.
+    let idle: Vec<bool> = (0..points)
+        .map(|i| (i * block..(i + 1) * block).all(|d| near[d] == [0.0; 6]))
+        .collect();
+    let (of, count) = aggregate(&graph, &idle);
+
     if count * 6 >= a.rows * 3 / 4 {
         return None;
     }
     let mut members = vec![vec![]; count];
-    for (i, g) in of.iter().enumerate() {
+    for (i, g) in of.iter().enumerate().filter(|(i, _)| !idle[*i]) {
         members[*g as usize].push(i);
     }
     // An orthonormal basis of the six motions on every group.
@@ -562,8 +568,9 @@ impl Multigrid {
         }
         let mut a = vertex.to_csr();
         let mut block = 3;
+        let mut weak = 0.02;
         while a.rows > DIRECT && levels.len() < 12 {
-            let Some((tent, coarse)) = coarsen(&a, block, &near) else {
+            let Some((tent, coarse)) = coarsen(&a, block, &near, weak) else {
                 break;
             };
             let inv: Vec<f64> = a
@@ -607,6 +614,8 @@ impl Multigrid {
             }
             levels.push(Level { a: m, lambda, p, r });
             a = next;
+            // Couplings spread out on coarser levels, so weaker ones count.
+            weak *= 0.1;
             block = 6;
             near = coarse;
         }

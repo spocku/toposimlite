@@ -1,0 +1,10 @@
+[package]
+name = "topo-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+topo-core = { path = "../core" }
+topo-solver = { path = "../solver" }
+rayon = "1"

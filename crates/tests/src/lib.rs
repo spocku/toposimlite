@@ -1,0 +1,373 @@
+//! Virtual tests. Each registers here once; the interface builds its form and its results page
+//! from what the test says about itself.
+// Index loops read more clearly than iterator chains in this much small linear algebra.
+#![allow(clippy::needless_range_loop)]
+pub mod fatigue;
+pub mod fracture;
+pub mod pull;
+pub mod rig;
+pub mod statics;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use topo_core::{Design, Material, Problem, Quantity};
+use topo_solver::tet::fem::Model;
+use topo_solver::tet::shape::ShapeField;
+
+/// What is tested: the drawn part, or the shape an optimization left.
+pub struct Input {
+    pub design: Design,
+    pub problem: Arc<Problem>,
+    /// Density of every cell; none means the part as drawn.
+    pub density: Option<Vec<f32>>,
+}
+
+impl Input {
+    pub fn field(&self) -> ShapeField {
+        ShapeField::new(&self.design, &self.problem, self.density.as_deref())
+    }
+    pub fn cell(&self) -> f64 {
+        self.problem.grid.h
+    }
+    pub fn material(&self) -> &Material {
+        &self.design.material
+    }
+}
+
+pub struct Ctl<'a> {
+    pub cancel: &'a AtomicBool,
+    pub progress: &'a (dyn Fn(&str, f32) + Sync),
+}
+
+impl Ctl<'_> {
+    pub fn stop(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    /// A number in the unit of the quantity, with the lowest allowed value.
+    Number(Quantity, f64),
+    Choice(Vec<String>),
+    Switch,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: Kind,
+    /// SI value, choice number, or 0/1.
+    pub default: f64,
+    pub hint: &'static str,
+}
+
+pub fn number(
+    key: &'static str,
+    label: &'static str,
+    q: Quantity,
+    default: f64,
+    hint: &'static str,
+) -> Param {
+    Param {
+        key,
+        label,
+        kind: Kind::Number(q, 0.0),
+        default,
+        hint,
+    }
+}
+
+pub fn choice(
+    key: &'static str,
+    label: &'static str,
+    list: &[&str],
+    default: usize,
+    hint: &'static str,
+) -> Param {
+    Param {
+        key,
+        label,
+        kind: Kind::Choice(list.iter().map(|s| s.to_string()).collect()),
+        default: default as f64,
+        hint,
+    }
+}
+
+/// Chosen values by key.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Values(pub BTreeMap<String, f64>);
+
+impl Values {
+    pub fn defaults(test: &dyn Test, design: &Design) -> Self {
+        Self(
+            test.params(design)
+                .into_iter()
+                .map(|p| (p.key.to_owned(), p.default))
+                .collect(),
+        )
+    }
+    pub fn get(&self, key: &str) -> f64 {
+        self.0.get(key).copied().unwrap_or(0.0)
+    }
+    pub fn pick(&self, key: &str) -> usize {
+        self.get(key).max(0.0) as usize
+    }
+    pub fn set(&mut self, key: &str, v: f64) {
+        self.0.insert(key.to_owned(), v);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Si(f64, Quantity),
+    Text(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub label: String,
+    pub value: Value,
+    /// How far to trust it, or where it comes from.
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Axis {
+    pub label: String,
+    pub quantity: Quantity,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Curve {
+    pub title: String,
+    pub x: Axis,
+    pub y: Axis,
+    /// Several lines may share a plot.
+    pub lines: Vec<(String, Vec<[f64; 2]>)>,
+    pub marks: Vec<(String, [f64; 2])>,
+    pub log: [bool; 2],
+}
+
+impl Curve {
+    pub fn new(title: &str, x: (&str, Quantity), y: (&str, Quantity)) -> Self {
+        let axis = |a: (&str, Quantity)| Axis {
+            label: a.0.into(),
+            quantity: a.1,
+        };
+        Self {
+            title: title.into(),
+            x: axis(x),
+            y: axis(y),
+            lines: vec![],
+            marks: vec![],
+            log: [false; 2],
+        }
+    }
+}
+
+/// Values on the corners of a mesh, for colouring.
+#[derive(Clone)]
+pub struct Layer {
+    pub name: String,
+    pub quantity: Quantity,
+    pub values: Vec<f64>,
+    pub signed: bool,
+}
+
+/// A line in space with one value per point, such as a crack path.
+#[derive(Clone, Debug)]
+pub struct Path {
+    pub points: Vec<[f64; 3]>,
+    pub value: f64,
+}
+
+#[derive(Clone)]
+pub struct View {
+    pub model: Arc<Model>,
+    pub surface: Arc<topo_solver::surface::Surface>,
+    /// Mesh corner of every surface point.
+    pub from: Vec<u32>,
+    /// Per mesh point, m.
+    pub displacement: Vec<f64>,
+    pub layers: Vec<Layer>,
+    pub paths: Vec<Path>,
+}
+
+/// What a test found.
+#[derive(Clone)]
+pub struct Outcome {
+    pub test: String,
+    pub rows: Vec<Row>,
+    pub curves: Vec<Curve>,
+    pub view: Option<View>,
+    pub warnings: Vec<String>,
+    /// Stated so a reader can judge the result.
+    pub assumptions: Vec<String>,
+    /// False when the result must not be used; the reason is in the warnings.
+    pub valid: bool,
+    pub seconds: f64,
+}
+
+impl Outcome {
+    pub fn new(test: &str) -> Self {
+        Self {
+            test: test.into(),
+            rows: vec![],
+            curves: vec![],
+            view: None,
+            warnings: vec![],
+            assumptions: vec![],
+            valid: true,
+            seconds: 0.0,
+        }
+    }
+    pub fn row(&mut self, label: impl Into<String>, v: f64, q: Quantity, note: impl Into<String>) {
+        self.rows.push(Row {
+            label: label.into(),
+            value: Value::Si(v, q),
+            note: note.into(),
+        });
+    }
+    pub fn text(
+        &mut self,
+        label: impl Into<String>,
+        v: impl Into<String>,
+        note: impl Into<String>,
+    ) {
+        self.rows.push(Row {
+            label: label.into(),
+            value: Value::Text(v.into()),
+            note: note.into(),
+        });
+    }
+    /// The value of a row, for checks and comparisons.
+    pub fn value(&self, label: &str) -> Option<f64> {
+        self.rows
+            .iter()
+            .find(|r| r.label == label)
+            .and_then(|r| match r.value {
+                Value::Si(v, _) => Some(v),
+                Value::Text(_) => None,
+            })
+    }
+}
+
+pub trait Test: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn name(&self) -> &'static str;
+    fn hint(&self) -> &'static str;
+    fn params(&self, design: &Design) -> Vec<Param>;
+    /// Why this material or design cannot be tested, if so.
+    fn missing(&self, design: &Design) -> Option<String>;
+    fn run(&self, input: &Input, values: &Values, ctl: &Ctl) -> Result<Outcome, String>;
+}
+
+pub fn registry() -> Vec<Box<dyn Test>> {
+    vec![
+        Box::new(pull::Tension),
+        Box::new(pull::Compression),
+        Box::new(statics::Suspended),
+        Box::new(statics::Rotation),
+        Box::new(statics::Buckling),
+        Box::new(fatigue::Fatigue),
+        Box::new(fracture::Fracture),
+    ]
+}
+
+/// Runs a test after checking it can be run, and times it.
+pub fn run(test: &dyn Test, input: &Input, values: &Values, ctl: &Ctl) -> Result<Outcome, String> {
+    if let Some(m) = test.missing(&input.design) {
+        return Err(m);
+    }
+    let start = std::time::Instant::now();
+    let mut o = test.run(input, values, ctl)?;
+    o.seconds = start.elapsed().as_secs_f64();
+    if let Some(w) = &input.material().warning {
+        o.warnings.push(w.clone());
+    }
+    Ok(o)
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use topo_core::design::{Geometry, Role, Shape};
+
+    /// A plain steel block as drawn.
+    pub fn block(size: [f64; 3], cells: usize) -> Input {
+        let mut d = Design::examples().remove(0);
+        d.size = size;
+        d.cells = cells;
+        d.shapes = vec![Shape {
+            geometry: Geometry::Rect {
+                min: [0.0; 2],
+                max: [size[0], size[1]],
+            },
+            role: Role::Design,
+            z: None,
+        }];
+        d.supports[0].region.min = [0.0; 3];
+        d.supports[0].region.max = [0.0, size[1], size[2]];
+        d.loads[0].region.min = [size[0], 0.0, 0.0];
+        d.loads[0].region.max = [size[0], size[1], size[2]];
+        let problem = Arc::new(d.build(1_000_000).unwrap().problem);
+        Input {
+            design: d,
+            problem,
+            density: None,
+        }
+    }
+
+    pub fn go(t: &dyn Test, i: &Input, f: impl Fn(&mut Values)) -> Result<Outcome, String> {
+        let mut v = Values::defaults(t, &i.design);
+        f(&mut v);
+        let cancel = AtomicBool::new(false);
+        run(
+            t,
+            i,
+            &v,
+            &Ctl {
+                cancel: &cancel,
+                progress: &|_, _| {},
+            },
+        )
+    }
+
+    #[test]
+    fn ids_are_unique_and_every_form_has_defaults() {
+        let d = Design::empty();
+        let r = registry();
+        for (i, a) in r.iter().enumerate() {
+            assert!(!a.name().is_empty() && !a.hint().is_empty());
+            for b in &r[i + 1..] {
+                assert_ne!(a.id(), b.id());
+            }
+            let v = Values::defaults(a.as_ref(), &d);
+            for p in a.params(&d) {
+                assert!(v.0.contains_key(p.key));
+                if let Kind::Choice(list) = &p.kind {
+                    assert!((p.default as usize) < list.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_data_switches_a_test_off() {
+        let mut i = block([0.1, 0.02, 0.02], 20);
+        i.design.material.basquin = None;
+        i.design.material.toughness = None;
+        i.design.material.yield_strength = None;
+        i.design.material.hardening = None;
+        for t in registry() {
+            let needs = ["fatigue", "fracture", "tension", "compression"].contains(&t.id());
+            assert_eq!(t.missing(&i.design).is_some(), needs, "{}", t.id());
+            if needs {
+                assert!(go(t.as_ref(), &i, |_| {}).is_err());
+            }
+        }
+    }
+}

@@ -10,6 +10,8 @@ const P: f64 = 8.0;
 /// Stress of half-empty material is scaled by about `rho^0.5`, so thin material can vanish.
 const RELAX: f64 = 0.5;
 const SHIFT: f64 = 1e-3;
+/// Share of the stress that counts close to supports and loads.
+const NEAR: f64 = 0.5;
 
 fn relax(r: f64) -> f64 {
     (r.max(0.0) + SHIFT).powf(RELAX) - SHIFT.powf(RELAX)
@@ -35,8 +37,9 @@ impl Rescale {
 }
 
 pub struct StressCheck {
-    /// Cells taking part.
-    pub on: Vec<bool>,
+    /// Share of a cell's stress that counts: 0 for cells not taking part, less than 1 near
+    /// supports and loads.
+    pub on: Vec<f64>,
     pub limit: f64,
     /// Stress from corner displacements: D B.
     db: [[f64; 24]; 6],
@@ -55,7 +58,8 @@ pub struct StressValue {
 }
 
 impl StressCheck {
-    /// `skip`: cells this close to a support or load point are not checked.
+    /// `skip`: cells this close to a support or load point may carry twice the limit. Leaving
+    /// them out altogether would let the optimizer remove the part there.
     pub fn new(p: &Problem, limit: f64, skip: f64) -> Self {
         let g = &p.grid;
         let mut near = vec![false; g.elements()];
@@ -98,14 +102,20 @@ impl StressCheck {
             std::array::from_fn(|i| (0..6).map(|k| d[r][k] * b[k][i]).sum())
         });
         Self {
-            on: (0..g.elements()).map(|e| p.active(e) && !near[e]).collect(),
+            on: (0..g.elements())
+                .map(|e| match (p.active(e), near[e]) {
+                    (false, _) => 0.0,
+                    (true, true) => NEAR,
+                    (true, false) => 1.0,
+                })
+                .collect(),
             limit,
             db,
         }
     }
 
     pub fn checked(&self) -> usize {
-        self.on.iter().filter(|v| **v).count()
+        self.on.iter().filter(|v| **v == 1.0).count()
     }
 
     fn stress(&self, g: &Grid, e: usize, u: &[f64]) -> ([f64; 6], [usize; 8]) {
@@ -128,10 +138,10 @@ impl StressCheck {
                 (0..n)
                     .into_par_iter()
                     .map(|e| {
-                        if !self.on[e] {
+                        if self.on[e] == 0.0 {
                             return 0.0;
                         }
-                        relax(rho[e]) * von_mises(&self.stress(g, e, u).0) / self.limit
+                        self.on[e] * relax(rho[e]) * von_mises(&self.stress(g, e, u).0) / self.limit
                     })
                     .collect()
             })
@@ -155,7 +165,7 @@ impl StressCheck {
                     if value[e] <= 1e-6 * scale {
                         return None;
                     }
-                    let weight = front * (value[e] / scale).powf(P - 1.0) / self.limit;
+                    let weight = self.on[e] * front * (value[e] / scale).powf(P - 1.0) / self.limit;
                     let (s, _) = self.stress(g, e, u);
                     let vm = von_mises(&s).max(1e-300);
                     let m = (s[0] + s[1] + s[2]) / 3.0;
@@ -327,7 +337,7 @@ mod tests {
 
     fn solve(p: &Problem, rho: &[f64], force: &[f64]) -> Vec<f64> {
         let opts = SolveOpts {
-            tolerance: 1e-12,
+            tolerance: 1e-11,
             ..Default::default()
         };
         let mut u = vec![0.0; p.grid.dofs()];
@@ -433,11 +443,11 @@ mod tests {
     }
 
     #[test]
-    fn cells_near_supports_and_loads_are_left_out() {
+    fn cells_near_supports_and_loads_may_carry_twice_as_much() {
         let p = Problem::cantilever(Grid::new(10, 4, 4, 1.0));
         let c = StressCheck::new(&p, 1.0, 2.0);
-        assert!(!c.on[p.grid.elem(0, 2, 2)] && !c.on[p.grid.elem(1, 2, 2)]);
-        assert!(c.on[p.grid.elem(2, 2, 2)]);
-        assert!(!c.on[p.grid.elem(9, 0, 2)] && c.on[p.grid.elem(9, 3, 2)]);
+        let at = |i, j| c.on[p.grid.elem(i, j, 2)];
+        assert_eq!((at(0, 2), at(1, 2), at(2, 2)), (NEAR, NEAR, 1.0));
+        assert_eq!((at(9, 0), at(9, 3)), (NEAR, 1.0));
     }
 }

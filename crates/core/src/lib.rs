@@ -1,7 +1,7 @@
 //! Geometry, materials and problem definition. SI units throughout: m, N, Pa.
 pub mod design;
 mod grid;
-mod material;
+pub mod material;
 mod problem;
 mod units;
 pub use design::Design;

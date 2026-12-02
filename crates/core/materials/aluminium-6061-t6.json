@@ -25,5 +25,34 @@
     "source": "Typical room-temperature handbook value; check your supplier's data sheet",
     "temperature": 20
   },
+  "elongation": {
+    "value": 0.17,
+    "source": "ASM data sheet for 6061-T6, typical, 12.7 mm diameter",
+    "temperature": 20
+  },
+  "hardening": {
+    "a": 324000000.0,
+    "b": 114000000.0,
+    "n": 0.42,
+    "source": "Johnson-Cook fit attributed to Johnson et al., as listed by Akram et al. 2019 (AUB repository)",
+    "temperature": 20
+  },
+  "rate": {
+    "c": 0.002,
+    "reference": 1.0,
+    "source": "Same fit as the hardening curve (Akram et al. 2019)",
+    "temperature": 20
+  },
+  "basquin": {
+    "strength": 705000000.0,
+    "exponent": -0.11,
+    "source": "Extruded 6061-T6, Brammer et al. 2013 (J. Mater. Eng. Perform. 22), as tabulated in UPB Scientific Bulletin",
+    "temperature": 20
+  },
+  "toughness": {
+    "value": 29000000.0,
+    "source": "ASM data sheet for 6061-T6, K_IC, TL orientation",
+    "temperature": 20
+  },
   "warning": null
 }

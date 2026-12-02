@@ -349,6 +349,11 @@ fn run(p: &Problem, s: &Settings, solver: &mut dyn LinearSolver, shared: &Shared
     let mut misses: Vec<f64> = vec![];
     let mut u = vec![vec![0.0; p.grid.dofs()]; p.cases.len()];
     let mut adjoint = u.clone();
+    // A gradient needs fewer digits than a result.
+    let adjoint_opts = SolveOpts {
+        tolerance: s.solve.tolerance.max(1e-5),
+        ..s.solve.clone()
+    };
     let cancelled = || shared.cancel.load(Ordering::Relaxed);
     let steps = if optimize { s.max_iterations } else { 1 };
     'steps: for iteration in 1..=steps {
@@ -437,7 +442,7 @@ fn run(p: &Problem, s: &Settings, solver: &mut dyn LinearSolver, shared: &Shared
                     continue;
                 }
                 let l = &mut adjoint[i];
-                match solver.solve(p, rhs, &modulus, l, &s.solve) {
+                match solver.solve(p, rhs, &modulus, l, &adjoint_opts) {
                     Ok(r) => cg += r.iterations,
                     Err(SolveError::Cancelled) => return RunState::Stopped,
                     Err(e) => return RunState::Failed(e.to_string()),

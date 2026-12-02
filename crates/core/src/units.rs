@@ -16,6 +16,18 @@ pub enum Quantity {
     Torque,
     Energy,
     Mass,
+    Area,
+    Stiffness,
+    Speed,
+    Acceleration,
+    Time,
+    /// Shown in percent.
+    Strain,
+    /// J/m^2
+    Toughness,
+    Rpm,
+    Cycles,
+    Number,
 }
 
 impl Units {
@@ -35,6 +47,23 @@ impl Units {
         const LBF: f64 = 4.4482216152605;
         use Quantity::*;
         match (self, q) {
+            (_, Strain) => ("%", 0.01),
+            (_, Rpm) => ("rpm", 1.0),
+            (_, Cycles) => ("cycles", 1.0),
+            (_, Number) => ("", 1.0),
+            (_, Time) => ("ms", 1e-3),
+            (Units::SiMm, Area) => ("mm2", 1e-6),
+            (Units::SiMm, Stiffness) => ("N/mm", 1e3),
+            (Units::SiM, Area) => ("m2", 1.0),
+            (Units::SiM, Stiffness) => ("kN/m", 1e3),
+            (Units::Imperial, Area) => ("in2", IN * IN),
+            (Units::Imperial, Stiffness) => ("lbf/in", LBF / IN),
+            (Units::SiMm | Units::SiM, Speed) => ("m/s", 1.0),
+            (Units::Imperial, Speed) => ("ft/s", 0.3048),
+            (Units::SiMm | Units::SiM, Acceleration) => ("m/s2", 1.0),
+            (Units::Imperial, Acceleration) => ("ft/s2", 0.3048),
+            (Units::SiMm | Units::SiM, Toughness) => ("kJ/m2", 1e3),
+            (Units::Imperial, Toughness) => ("ft lbf/in2", 1.3558179483314 / (IN * IN)),
             (Units::SiMm, Length) => ("mm", 1e-3),
             (Units::SiMm, Force) => ("N", 1.0),
             (Units::SiMm, Stress) => ("MPa", 1e6),
@@ -72,7 +101,12 @@ impl Units {
         } else {
             format!("{v:.3}")
         };
-        format!("{n} {}", self.unit(q).0)
+        let unit = self.unit(q).0;
+        if unit.is_empty() {
+            n
+        } else {
+            format!("{n} {unit}")
+        }
     }
 }
 
@@ -93,7 +127,24 @@ mod tests {
     fn round_trip() {
         use Quantity::*;
         for u in Units::ALL {
-            for q in [Length, Force, Stress, Torque, Energy, Mass] {
+            for q in [
+                Length,
+                Force,
+                Stress,
+                Torque,
+                Energy,
+                Mass,
+                Area,
+                Stiffness,
+                Speed,
+                Acceleration,
+                Time,
+                Strain,
+                Toughness,
+                Rpm,
+                Cycles,
+                Number,
+            ] {
                 assert!((u.to_si(q, u.show(q, 3.7)) - 3.7).abs() < 1e-12);
             }
         }

@@ -135,6 +135,10 @@ impl App {
             return true;
         }
         let name = steps[s.step];
+        if !s.entered && self.gpu.lock().unwrap().is_none() {
+            self.shots = Some(s);
+            return false;
+        }
         if !s.entered {
             s.entered = true;
             s.began = Instant::now();

@@ -21,5 +21,10 @@
     "source": "Representative literature value; varies widely between samples",
     "temperature": 20
   },
+  "toughness": {
+    "value": 2000000.0,
+    "source": "Low end of the 2 to 12 MPa m^0.5 range in a PLoS ONE table of human bone properties (PMC3909231)",
+    "temperature": 37
+  },
   "warning": "Bone is stronger along its grain. This model treats it as equally strong in every direction."
 }
