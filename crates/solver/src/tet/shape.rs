@@ -914,6 +914,7 @@ mod tests {
                 max: [0.0, w, 0.01],
             },
             fix: [true; 3],
+            faces: None,
         }];
         d.loads = vec![Load {
             name: "Pull".into(),
@@ -923,6 +924,7 @@ mod tests {
             },
             kind: LoadKind::Force([10_000.0, 0.0, 0.0]),
             case: 0,
+            faces: None,
         }];
         let p = d.build(1_000_000).unwrap().problem;
         let (c, q) = quiet();

@@ -157,6 +157,26 @@ pub struct Support {
     pub name: String,
     pub region: Region,
     pub fix: [bool; 3],
+    /// On an imported part: the smooth face around a picked point instead of the box.
+    #[serde(default)]
+    pub faces: Option<Faces>,
+}
+
+/// A face of an imported part, found from a picked point: every triangle reached from the one
+/// nearest the point without crossing an edge sharper than `angle` degrees.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Faces {
+    /// Which imported part.
+    pub solid: usize,
+    pub seed: [f64; 3],
+    pub angle: f64,
+    /// Only faces turned less than this many degrees from the picked one; 180 keeps all.
+    #[serde(default = "all_round")]
+    pub spread: f64,
+}
+
+fn all_round() -> f64 {
+    180.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -183,6 +203,9 @@ pub struct Load {
     pub region: Region,
     pub kind: LoadKind,
     pub case: usize,
+    /// On an imported part: the smooth face around a picked point instead of the box.
+    #[serde(default)]
+    pub faces: Option<Faces>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -555,7 +578,10 @@ impl Design {
             {
                 return Err(BuildError::BadNumber(s.name.clone()));
             }
-            let nodes = self.pick(&p, &s.region);
+            let nodes = match &s.faces {
+                Some(f) => self.pick_faces(&p, f),
+                None => self.pick(&p, &s.region),
+            };
             if nodes.is_empty() {
                 return Err(BuildError::SupportMisses(s.name.clone()));
             }
@@ -609,7 +635,10 @@ impl Design {
                 });
                 continue;
             }
-            let nodes = self.pick(&p, &l.region);
+            let nodes = match &l.faces {
+                Some(f) => self.pick_faces(&p, f),
+                None => self.pick(&p, &l.region),
+            };
             if nodes.is_empty() {
                 return Err(BuildError::LoadMisses(l.name.clone()));
             }
@@ -685,6 +714,72 @@ impl Design {
         })
     }
 
+    /// Points of the part within about a cell of a picked face, each with its share.
+    fn pick_faces(&self, p: &Problem, f: &Faces) -> Vec<(usize, f64)> {
+        let Some(solid) = self.solids.get(f.solid) else {
+            return vec![];
+        };
+        if !f.seed.iter().chain([&f.angle]).all(|v| v.is_finite()) {
+            return vec![];
+        }
+        let tris = solid.part.triangles();
+        let g = &p.grid;
+        let reach = 0.75 * g.h;
+        let n = [g.nx, g.ny, g.nz];
+        let mut seen = std::collections::HashSet::new();
+        let mut out = vec![];
+        for i in crate::mesh::patch(tris, f.seed, f.angle, f.spread) {
+            let t = &tris[i];
+            let (lo, hi) = crate::mesh::bounds(std::slice::from_ref(t));
+            let range = |a: usize| {
+                let l = ((lo[a] - reach) / g.h).floor().max(0.0) as usize;
+                let h = (((hi[a] + reach) / g.h).ceil().max(0.0) as usize).min(n[a]);
+                l..=h
+            };
+            for k in range(2) {
+                for j in range(1) {
+                    for i in range(0) {
+                        let at = [i as f64 * g.h, j as f64 * g.h, k as f64 * g.h];
+                        let node = g.node(i, j, k);
+                        if seen.contains(&node) || crate::mesh::distance(at, t) > reach {
+                            continue;
+                        }
+                        let around = (0..8)
+                            .filter(|c| {
+                                let (a, b, d) = (c & 1, c >> 1 & 1, c >> 2);
+                                i >= a
+                                    && j >= b
+                                    && k >= d
+                                    && i - a < g.nx
+                                    && j - b < g.ny
+                                    && k - d < g.nz
+                                    && p.active(g.elem(i - a, j - b, k - d))
+                            })
+                            .count();
+                        if around > 0 {
+                            seen.insert(node);
+                            out.push((node, around as f64));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The box around a picked face, so the face shows on the drawing and in 3D.
+    pub fn faces_box(&self, f: &Faces) -> Option<Region> {
+        let tris = self.solids.get(f.solid)?.part.triangles();
+        let picked: Vec<_> = crate::mesh::patch(tris, f.seed, f.angle, f.spread)
+            .into_iter()
+            .map(|i| tris[i])
+            .collect();
+        let (min, max) = crate::mesh::bounds(&picked);
+        min.iter()
+            .all(|v| v.is_finite())
+            .then_some(Region { min, max })
+    }
+
     /// Points of the part inside a region, each with its share (number of cells around it).
     fn pick(&self, p: &Problem, r: &Region) -> Vec<(usize, f64)> {
         let g = &p.grid;
@@ -756,12 +851,14 @@ impl Design {
             name: name.into(),
             region: r,
             fix,
+            faces: None,
         };
         let force = |name: &str, r: Region, f, case| Load {
             name: name.into(),
             region: r,
             kind: LoadKind::Force(f),
             case,
+            faces: None,
         };
         let base = Design::empty();
 
@@ -883,6 +980,7 @@ impl Design {
                     region: region([0.12, 0.0, 0.0], [0.12, 0.06, 0.05]),
                     kind: LoadKind::Torque([60.0, 0.0, 0.0]),
                     case: 0,
+                    faces: None,
                 },
                 force(
                     "Bend",
@@ -1306,5 +1404,66 @@ mod tests {
             Design::from_json(&d.to_json()),
             Err(OpenError::Damaged(_))
         ));
+    }
+
+    #[test]
+    fn a_support_on_a_curved_face_holds_only_that_face() {
+        use crate::mesh::{tests::cylinder, Part};
+        let tris: Vec<_> = cylinder(0.01, 0.03, 48)
+            .into_iter()
+            .map(|t| t.map(|p| [p[0] + 0.0105, p[1] + 0.0105, p[2]]))
+            .collect();
+        let mut d = Design::empty();
+        d.size = [0.021, 0.021, 0.03];
+        d.cells = 42;
+        d.solids.push(Solid {
+            part: Part::new("rod", tris),
+            role: Role::Design,
+        });
+        let faces = Faces {
+            solid: 0,
+            seed: [0.0206, 0.0105, 0.015],
+            angle: 30.0,
+            spread: 180.0,
+        };
+        d.supports.push(Support {
+            name: "Side".into(),
+            region: Region {
+                min: [0.0; 3],
+                max: [0.0; 3],
+            },
+            fix: [true; 3],
+            faces: Some(faces),
+        });
+        d.loads.push(Load {
+            name: "Top".into(),
+            region: Region {
+                min: [0.0, 0.0, 0.03],
+                max: [0.021, 0.021, 0.03],
+            },
+            kind: LoadKind::Force([0.0, 0.0, 100.0]),
+            case: 0,
+            faces: None,
+        });
+        let b = d.build(1_000_000).unwrap();
+        let g = b.problem.grid;
+        // Points with no material around them are held anyway; only the part's points count.
+        let mut alive = vec![false; g.nodes()];
+        for e in (0..g.elements()).filter(|&e| b.problem.active(e)) {
+            g.elem_nodes(e).iter().for_each(|&n| alive[n] = true);
+        }
+        let held: Vec<usize> = (0..g.nodes())
+            .filter(|&n| b.problem.fixed[3 * n] && alive[n])
+            .collect();
+        assert!(held.len() > 100, "{}", held.len());
+        for n in held {
+            let [i, j, k] = g.node_ijk(n);
+            let (x, y) = (i as f64 * g.h - 0.0105, j as f64 * g.h - 0.0105);
+            let r = x.hypot(y);
+            assert!((r - 0.01).abs() < 1.5 * g.h, "held point {r} from the axis");
+            let _ = k;
+        }
+        let bx = d.faces_box(&faces).unwrap();
+        assert!(bx.min[2] < 1e-9 && bx.max[2] > 0.03 - 1e-9);
     }
 }

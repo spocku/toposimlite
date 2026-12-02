@@ -62,6 +62,8 @@ pub struct Sketch {
     points: Vec<[f64; 2]>,
     /// Where a dragged item was last moved to.
     grab: Option<[f64; 2]>,
+    /// A support or load waiting for a click on an imported part's face.
+    pub face_pick: Option<Pick>,
 }
 
 impl Default for Sketch {
@@ -75,6 +77,7 @@ impl Default for Sketch {
             start: None,
             points: vec![],
             grab: None,
+            face_pick: None,
         }
     }
 }
@@ -222,6 +225,7 @@ impl Sketch {
                 name: format!("Support {}", d.supports.len() + 1),
                 region,
                 fix: [true; 3],
+                faces: None,
             });
             self.selected = Some(Pick::Support(d.supports.len() - 1));
         } else {
@@ -230,6 +234,7 @@ impl Sketch {
                 region,
                 kind: LoadKind::Force([0.0, -1000.0, 0.0]),
                 case: 0,
+                faces: None,
             });
             self.selected = Some(Pick::Load(d.loads.len() - 1));
         }
@@ -260,6 +265,38 @@ impl Sketch {
 
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.cancel();
+            self.face_pick = None;
+        }
+        // Picking a face: the first part surface met looking from the front (largest z).
+        if let (Some(target), true, Some(p)) = (self.face_pick, resp.clicked(), raw) {
+            let mut best: Option<(usize, f64)> = None;
+            for (k, s) in d.solids.iter().enumerate() {
+                let lines = topo_core::mesh::Lines::new(s.part.triangles());
+                if let Some(z) = lines.hits(2, p[0], p[1]).last() {
+                    if best.is_none_or(|b| *z > b.1) {
+                        best = Some((k, *z));
+                    }
+                }
+            }
+            if let Some((k, z)) = best {
+                let faces = match target {
+                    Pick::Support(i) => d.supports.get_mut(i).map(|s| &mut s.faces),
+                    Pick::Load(i) => d.loads.get_mut(i).map(|l| &mut l.faces),
+                    _ => None,
+                };
+                if let Some(slot) = faces {
+                    let (angle, spread) = slot.map_or((30.0, 180.0), |f| (f.angle, f.spread));
+                    *slot = Some(topo_core::design::Faces {
+                        solid: k,
+                        seed: [p[0], p[1], z],
+                        angle,
+                        spread,
+                    });
+                }
+                self.face_pick = None;
+                self.selected = Some(target);
+                return;
+            }
         }
         match self.tool {
             Tool::Select => {

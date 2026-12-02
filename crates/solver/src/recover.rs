@@ -338,6 +338,7 @@ mod tests {
                     max: [0.0, 0.1, 0.05],
                 },
                 fix: [true, false, false],
+                faces: None,
             },
             Support {
                 name: "y".into(),
@@ -346,6 +347,7 @@ mod tests {
                     max: [0.0, 0.0, 0.05],
                 },
                 fix: [false, true, false],
+                faces: None,
             },
             Support {
                 name: "z".into(),
@@ -354,6 +356,7 @@ mod tests {
                     max: [0.0, 0.1, 0.0],
                 },
                 fix: [false, false, true],
+                faces: None,
             },
         ];
         d.loads[0].region = Region {

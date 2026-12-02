@@ -131,6 +131,8 @@ pub struct App {
     drawer: Option<Pane>,
     /// The interface zoom this app last set; a different one came from Ctrl + / Ctrl -.
     applied_zoom: f32,
+    /// The last face found for a face-picked support or load, and its box.
+    face_box: Option<(topo_core::design::Faces, topo_core::design::Region)>,
     /// An STL or OBJ part waiting for the user's import choices.
     importing: Option<import::Importing>,
     /// The area between the top and bottom bars, for floating panels and drawers.
@@ -316,6 +318,7 @@ impl App {
             applied_zoom: 1.0,
             work: Rect::NOTHING,
             importing: None,
+            face_box: None,
             tour: (!toured).then_some(0),
             toured,
             tour_shown_in_walk: false,

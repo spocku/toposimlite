@@ -346,6 +346,68 @@ impl Bins {
     }
 }
 
+/// The smooth face around `seed`: the triangle nearest the point, and every triangle reached
+/// from it across edges where the faces turn by less than `angle` degrees. A cylinder's side is
+/// one face; its flat ends, 90 degrees away, are not part of it. `spread` also keeps out faces
+/// turned further than that from the first one, for parts of a smooth surface.
+pub fn patch(tris: &[Tri], seed: [f64; 3], angle: f64, spread: f64) -> Vec<usize> {
+    use std::collections::HashMap;
+    if tris.is_empty() {
+        return vec![];
+    }
+    let start = (0..tris.len())
+        .min_by(|a, b| distance(seed, &tris[*a]).total_cmp(&distance(seed, &tris[*b])))
+        .unwrap_or(0);
+    let (lo, hi) = bounds(tris);
+    let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
+    let tol = (size * 1e-6).max(1e-300);
+    let key = |p: [f64; 3]| p.map(|v| (v / tol).round() as i64);
+    let mut edges: HashMap<([i64; 3], [i64; 3]), Vec<usize>> = HashMap::new();
+    for (i, t) in tris.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (key(t[k]), key(t[(k + 1) % 3]));
+            if a != b {
+                edges
+                    .entry(if a < b { (a, b) } else { (b, a) })
+                    .or_default()
+                    .push(i);
+            }
+        }
+    }
+    let normal = |t: &Tri| {
+        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        let l = dot(n, n).sqrt().max(1e-300);
+        n.map(|v| v / l)
+    };
+    let cos = angle.to_radians().cos();
+    let cos_spread = spread.min(180.0).to_radians().cos();
+    let first = normal(&tris[start]);
+    let mut seen = vec![false; tris.len()];
+    let mut out = vec![start];
+    seen[start] = true;
+    let mut k = 0;
+    while k < out.len() {
+        let i = out[k];
+        k += 1;
+        let n = normal(&tris[i]);
+        for e in 0..3 {
+            let (a, b) = (key(tris[i][e]), key(tris[i][(e + 1) % 3]));
+            if a == b {
+                continue;
+            }
+            for &j in &edges[&if a < b { (a, b) } else { (b, a) }] {
+                let nj = normal(&tris[j]);
+                if !seen[j] && dot(n, nj) >= cos && dot(first, nj) >= cos_spread - 1e-12 {
+                    seen[j] = true;
+                    out.push(j);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// Lines along the axes through a set of triangles, for repeated queries (hidden lines in
 /// drawings). Binned once per axis.
 pub struct Lines<'a> {
@@ -427,7 +489,7 @@ pub fn inside_grid(tris: &[Tri], axes: [&[f64]; 3]) -> Vec<bool> {
 }
 
 /// Distance from a point to a triangle.
-fn distance(p: [f64; 3], t: &Tri) -> f64 {
+pub fn distance(p: [f64; 3], t: &Tri) -> f64 {
     // Ericson, Real-Time Collision Detection, 5.1.5.
     let (a, b, c) = (t[0], t[1], t[2]);
     let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
@@ -891,6 +953,40 @@ pub mod tests {
         assert!(
             serde_json::from_str::<Part>(r#"{"name":"x","triangles":2,"data":"AAAA"}"#).is_err()
         );
+    }
+
+    /// A closed cylinder along z: `n` sides, flat ends.
+    pub fn cylinder(r: f64, h: f64, n: usize) -> Vec<Tri> {
+        let p = |k: usize, z: f64| {
+            let a = std::f64::consts::TAU * k as f64 / n as f64;
+            [r * a.cos(), r * a.sin(), z]
+        };
+        let mut t = vec![];
+        for k in 0..n {
+            let (a0, a1, b0, b1) = (p(k, 0.0), p(k + 1, 0.0), p(k, h), p(k + 1, h));
+            t.push([a0, a1, b1]);
+            t.push([a0, b1, b0]);
+            t.push([[0.0, 0.0, 0.0], a1, a0]);
+            t.push([[0.0, 0.0, h], b0, b1]);
+        }
+        t
+    }
+
+    #[test]
+    fn a_picked_face_stops_at_sharp_edges() {
+        let t = cylinder(0.01, 0.02, 32);
+        let side = patch(&t, [0.0101, 0.0, 0.01], 30.0, 180.0);
+        // Every side triangle (two per facet), no end triangle.
+        assert_eq!(side.len(), 64);
+        assert!(side.iter().all(|&i| i % 4 < 2));
+        let end = patch(&t, [0.0, 0.0, 0.0201], 30.0, 180.0);
+        assert_eq!(end.len(), 32);
+        assert!(end.iter().all(|&i| i % 4 == 3));
+        // A tiny angle stops at the first facet edge.
+        assert_eq!(patch(&t, [0.0101, 0.0, 0.01], 1.0, 180.0).len(), 2);
+        // A limited spread keeps the side's facets within 50 degrees of the picked one:
+        // 9 facets of 11.25 degrees, two triangles each.
+        assert_eq!(patch(&t, [0.0101, 0.0, 0.01], 30.0, 50.0).len(), 18);
     }
 
     #[test]

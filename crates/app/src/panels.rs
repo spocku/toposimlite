@@ -479,6 +479,7 @@ impl App {
                     },
                     kind: LoadKind::Gravity([0.0, -9.81, 0.0]),
                     case: 0,
+                    faces: None,
                 });
                 self.sketch.selected = Some(Pick::Load(self.doc.design.loads.len() - 1));
             }
@@ -695,7 +696,12 @@ impl App {
                         }
                     }
                 });
-                Self::region(ui, u, &mut s.region, two_d);
+                let (parts, centre) = parts_centre(d);
+                let s = &mut d.supports[i];
+                if !Self::face_choice(ui, &mut s.faces, parts, centre, &mut self.sketch, pick) {
+                    Self::region(ui, u, &mut s.region, two_d);
+                }
+                self.refresh_face_box(pick);
             }
             Pick::Load(i) => {
                 let cases: Vec<String> = d.cases.iter().map(|c| c.name.clone()).collect();
@@ -768,9 +774,106 @@ impl App {
                         });
                 }
                 if !matches!(l.kind, LoadKind::Gravity(_) | LoadKind::Spin { .. }) {
-                    Self::region(ui, u, &mut l.region, two_d);
+                    let (parts, centre) = parts_centre(d);
+                    let l = &mut d.loads[i];
+                    if !Self::face_choice(ui, &mut l.faces, parts, centre, &mut self.sketch, pick) {
+                        Self::region(ui, u, &mut l.region, two_d);
+                    }
                 }
+                self.refresh_face_box(pick);
             }
+        }
+    }
+
+    /// For designs with imported parts: put a support or load on a face picked in the sketch
+    /// instead of a box. Returns true when a face is used.
+    fn face_choice(
+        ui: &mut Ui,
+        faces: &mut Option<topo_core::design::Faces>,
+        parts: usize,
+        centre: [f64; 3],
+        sketch: &mut crate::sketch::Sketch,
+        pick: Pick,
+    ) -> bool {
+        if parts == 0 {
+            *faces = None;
+            return false;
+        }
+        let mut on = faces.is_some();
+        if ui
+            .checkbox(&mut on, "On a face of the imported part")
+            .on_hover_text(
+                "For curved faces: the smooth face around a point you pick in the Sketch tab",
+            )
+            .changed()
+        {
+            *faces = on.then_some(topo_core::design::Faces {
+                solid: 0,
+                seed: centre,
+                angle: 30.0,
+                spread: 180.0,
+            });
+            if on {
+                sketch.face_pick = Some(pick);
+            }
+        }
+        let Some(f) = faces else { return false };
+        if parts > 1 {
+            ui.horizontal(|ui| {
+                ui.label("Part");
+                for k in 0..parts {
+                    ui.selectable_value(&mut f.solid, k, format!("{}", k + 1));
+                }
+            });
+        }
+        // Labels above their sliders: the side panel can be narrow.
+        ui.spacing_mut().slider_width = (ui.available_width() - 90.0).clamp(60.0, 200.0);
+        ui.label("Stops at edges sharper than");
+        ui.add(
+            egui::Slider::new(&mut f.angle, 2.0..=89.0)
+                .suffix(" deg")
+                .max_decimals(0),
+        );
+        ui.label("Goes round at most")
+            .on_hover_text("For smooth parts with no sharp edges: how far from the picked direction the face may turn");
+        ui.add(
+            egui::Slider::new(&mut f.spread, 5.0..=180.0)
+                .suffix(" deg")
+                .max_decimals(0),
+        );
+        let waiting = sketch.face_pick == Some(pick);
+        let label = if waiting {
+            "Click the part in the Sketch tab..."
+        } else {
+            "Pick the face again"
+        };
+        if ui.selectable_label(waiting, label).clicked() {
+            sketch.face_pick = if waiting { None } else { Some(pick) };
+        }
+        true
+    }
+
+    /// Keeps a face-picked support or load's box around its face, for drawing it.
+    fn refresh_face_box(&mut self, pick: Pick) {
+        let d = &self.doc.design;
+        let faces = match pick {
+            Pick::Support(i) => d.supports.get(i).and_then(|s| s.faces),
+            Pick::Load(i) => d.loads.get(i).and_then(|l| l.faces),
+            _ => None,
+        };
+        let Some(f) = faces.filter(|f| f.seed.iter().all(|v| v.is_finite())) else {
+            return;
+        };
+        if self.face_box.as_ref().is_some_and(|(k, _)| *k == f) {
+            return; // unchanged: finding the face again is not free
+        }
+        let Some(bx) = d.faces_box(&f) else { return };
+        self.face_box = Some((f, bx));
+        let d = &mut self.doc.design;
+        match pick {
+            Pick::Support(i) => d.supports[i].region = bx,
+            Pick::Load(i) => d.loads[i].region = bx,
+            _ => {}
         }
     }
 
@@ -1312,4 +1415,13 @@ pub fn seconds(s: f64) -> String {
     } else {
         format!("{:.0} min", s / 60.0)
     }
+}
+
+/// Number of imported parts, and the middle of the first one (where a new face pick starts).
+fn parts_centre(d: &topo_core::Design) -> (usize, [f64; 3]) {
+    let centre = d.solids.first().map_or([0.0; 3], |s| {
+        let (lo, hi) = topo_core::mesh::bounds(s.part.triangles());
+        [0, 1, 2].map(|a| 0.5 * (lo[a] + hi[a]))
+    });
+    (d.solids.len(), centre)
 }

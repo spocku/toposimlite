@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 9] = [
+const WALKS: [(&str, &[&str]); 10] = [
     (
         "design",
         &[
@@ -125,6 +125,7 @@ const WALKS: [(&str, &[&str]); 9] = [
         "drawn",
         &["7-drawn-bar", "test-charpy-drawn", "test-izod-drawn"],
     ),
+    ("faces", &["i-dialog", "f-faces", "f-sketch", "f-stress"]),
 ];
 
 impl Shots {
@@ -412,6 +413,7 @@ impl App {
                             max: [0.0, h, t],
                         },
                         fix: [true; 3],
+                        faces: None,
                     }];
                     d.loads = vec![topo_core::design::Load {
                         name: "Right".into(),
@@ -421,10 +423,53 @@ impl App {
                         },
                         kind: topo_core::design::LoadKind::Force([0.0, -800.0, 0.0]),
                         case: 0,
+                        faces: None,
                     }];
                     self.tab = Tab::Sketch;
                 }
                 "i-preview" => self.tab = Tab::Model,
+                "f-faces" => {
+                    if let Some(i) = self.importing.take() {
+                        self.add_part(&i);
+                    }
+                    let d = &mut self.doc.design;
+                    d.cells = 72;
+                    let face = |x: f64| {
+                        Some(topo_core::design::Faces {
+                            solid: 0,
+                            seed: [x, 0.038, 0.008],
+                            angle: 30.0,
+                            spread: 40.0,
+                        })
+                    };
+                    let none = topo_core::design::Region {
+                        min: [0.0; 3],
+                        max: [0.0; 3],
+                    };
+                    d.supports = vec![topo_core::design::Support {
+                        name: "Left rim".into(),
+                        region: d.faces_box(&face(0.0).unwrap()).unwrap_or(none),
+                        fix: [true; 3],
+                        faces: face(0.0),
+                    }];
+                    d.loads = vec![topo_core::design::Load {
+                        name: "Right rim".into(),
+                        region: d.faces_box(&face(0.076).unwrap()).unwrap_or(none),
+                        kind: topo_core::design::LoadKind::Force([0.0, -800.0, 0.0]),
+                        case: 0,
+                        faces: face(0.076),
+                    }];
+                    self.tab = Tab::Sketch;
+                }
+                "f-sketch" => {
+                    self.tab = Tab::Sketch;
+                    self.sketch.selected = Some(crate::sketch::Pick::Support(0));
+                }
+                "f-stress" => {
+                    self.tab = Tab::Model;
+                    self.do_action(ctx, Action::Analyze);
+                    self.options.mode = Mode::VonMises;
+                }
                 "i-exports" => {
                     let f = &self.scene.surface;
                     let at = self.doc.design.size[2] / 2.0;
@@ -560,7 +605,9 @@ impl App {
             }
             "4-bone-final" => !self.verifying() && self.final_requested(),
             "3-bone" | "5-stress" | "6-print" => !busy,
-            "8-optimize" | "s-model-800" | "i-stress" | "i-optimize" => !busy && self.run.is_some(),
+            "8-optimize" | "s-model-800" | "i-stress" | "i-optimize" | "f-stress" => {
+                !busy && self.run.is_some()
+            }
             "1-tour" => !busy && self.run.is_some(),
             "4-report" => s.folder.join("report.html").exists(),
             "i-exports" => s.folder.join("report.pdf").exists(),
