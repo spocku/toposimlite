@@ -123,8 +123,15 @@ fn main() -> eframe::Result {
         .cloned()
         .unwrap_or_default();
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // Half the logical processors: with every one busy, the interface shares a core with a
+    // worker and Verify made frames late (13 of 1,089 over 16 ms with 14 workers, none with 8,
+    // for 4 % more time). `TOPO_THREADS` overrides it.
+    let workers = std::env::var("TOPO_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or((cores / 2).max(1));
     let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(cores.saturating_sub(2).max(1))
+        .num_threads(workers)
         .start_handler(|_| lower_priority())
         .build_global();
     let mut window = egui::ViewportBuilder::default()
@@ -726,7 +733,7 @@ impl App {
         let key = match &test_view {
             Some(_) => (
                 self.doc.revision,
-                u64::MAX,
+                self.bench.key(),
                 self.bench.layer,
                 false,
                 Options {

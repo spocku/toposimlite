@@ -18,6 +18,8 @@ pub struct Bench {
     pub optimized: bool,
     pub run: Option<TestRun>,
     pub layer: usize,
+    /// Counts started runs, so each result gets its own picture.
+    pub number: u64,
 }
 
 pub struct TestRun {
@@ -35,6 +37,7 @@ impl Default for Bench {
             optimized: true,
             run: None,
             layer: 0,
+            number: 0,
         }
     }
 }
@@ -45,6 +48,10 @@ impl Bench {
     }
     pub fn outcome(&self) -> Option<Arc<Outcome>> {
         self.run.as_ref()?.task.result()
+    }
+    /// Scene key slot for the current test result.
+    pub fn key(&self) -> u64 {
+        u64::MAX - self.number
     }
 }
 
@@ -110,6 +117,7 @@ impl App {
             name,
         });
         b.layer = 0;
+        b.number += 1;
         self.tab = Tab::Tests;
         self.say(Level::Info, format!("{name}: running..."));
     }

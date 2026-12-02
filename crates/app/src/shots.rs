@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 2] = [
+const WALKS: [(&str, &[&str]); 4] = [
     (
         "design",
         &[
@@ -42,7 +42,7 @@ const WALKS: [(&str, &[&str]); 2] = [
             "7-solving",
             "8-optimized",
             "9-tension",
-            "10-blueprint",
+            "10-azure",
             "11-paper",
             "12-2d",
             "13-console-preview",
@@ -59,6 +59,22 @@ const WALKS: [(&str, &[&str]); 2] = [
             "4-bone-final",
             "5-stress",
             "6-print",
+        ],
+    ),
+    ("verify", &["1-verify", "2-corner"]),
+    (
+        "tests",
+        &[
+            "0-part",
+            "test-tension",
+            "test-compression",
+            "test-suspended",
+            "test-rotation",
+            "test-buckling",
+            "test-fatigue",
+            "test-fracture",
+            "8-optimize",
+            "9-fatigue-optimized",
         ],
     ),
 ];
@@ -113,13 +129,28 @@ impl App {
         self.submitted.is_some_and(|k| k.3)
     }
 
+    /// The finished test's result is what the scene was last asked to draw.
+    fn test_shown(&self) -> bool {
+        !self.bench.running()
+            && self.bench.outcome().is_some_and(|o| {
+                o.view.is_none() || self.submitted.is_some_and(|k| k.1 == self.bench.key())
+            })
+    }
+
+    fn start_named_test(&mut self, ctx: &egui::Context, id: &str) {
+        if let Some(i) = self.bench.tests.iter().position(|t| t.id() == id) {
+            self.bench.pick = i;
+            self.start_test(ctx);
+        }
+    }
+
     /// Returns true when finished.
     pub fn run_shots(&mut self, ctx: &egui::Context, gap: f32, work: f32) -> bool {
         let Some(mut s) = self.shots.take() else {
             return false;
         };
         ctx.request_repaint();
-        let busy = self.busy();
+        let busy = self.busy() || self.verifying() || self.bench.running();
         // The first half second of each step includes set-up work.
         if s.entered && s.began.elapsed().as_secs_f32() > 0.5 && !s.asked {
             s.step_gaps.push(gap);
@@ -180,7 +211,7 @@ impl App {
                     self.options.mode = Mode::Density;
                 }
                 "9-tension" => self.options.mode = Mode::Principal,
-                "10-blueprint" => self.set_theme(ctx, 2),
+                "10-azure" => self.set_theme(ctx, 2),
                 "11-paper" => self.set_theme(ctx, 3),
                 "13-console-preview" => {
                     self.set_theme(ctx, 1);
@@ -272,7 +303,24 @@ impl App {
                     self.do_action(ctx, Action::Optimize);
                     self.do_action(ctx, Action::ViewFront);
                 }
-                _ => {}
+                "0-part" => {
+                    self.load(Design::examples().remove(0));
+                    self.bench.optimized = false;
+                    self.tab = Tab::Tests;
+                }
+                "8-optimize" => {
+                    self.tab = Tab::Model;
+                    self.do_action(ctx, Action::Optimize);
+                }
+                "9-fatigue-optimized" => {
+                    self.bench.optimized = true;
+                    self.start_named_test(ctx, "fatigue");
+                }
+                other => {
+                    if let Some(id) = other.strip_prefix("test-") {
+                        self.start_named_test(ctx, id);
+                    }
+                }
             }
         }
         let t = s.began.elapsed().as_secs_f32();
@@ -289,9 +337,17 @@ impl App {
             }
             "4-bone-final" => !self.verifying() && self.final_requested(),
             "3-bone" | "5-stress" | "6-print" => !busy,
+            "8-optimize" => !busy && self.run.is_some(),
+            n if n.starts_with("test-") || n == "9-fatigue-optimized" => self.test_shown(),
             _ => true,
         };
-        let ready = (solved && t > 2.5 && self.scene_is_current()) || t > 400.0;
+        // Nonlinear tests can take many minutes; other steps give up sooner.
+        let patience = if name.starts_with("test-") || name.starts_with('9') {
+            1500.0
+        } else {
+            400.0
+        };
+        let ready = (solved && t > 2.5 && self.scene_is_current()) || t > patience;
         if ready && !s.asked {
             s.asked = true;
             let (a, b) = (summary("gap", &s.step_gaps), summary("cpu", &s.step_work));
@@ -299,6 +355,28 @@ impl App {
             s.step_gaps.clear();
             s.step_work.clear();
             s.saved = Arc::default();
+            if name.starts_with("test-") || name == "9-fatigue-optimized" {
+                match self.bench.run.as_ref().map(|r| r.task.result()) {
+                    Some(Some(o)) => {
+                        let rows: Vec<String> = o
+                            .rows
+                            .iter()
+                            .map(|r| match &r.value {
+                                topo_tests::Value::Si(v, _) => format!("{} = {v:.4e}", r.label),
+                                topo_tests::Value::Text(x) => format!("{} = {x}", r.label),
+                            })
+                            .collect();
+                        s.notes.push(format!(
+                            "{name}: valid {} in {:.1} s | {} | warnings: {}",
+                            o.valid,
+                            o.seconds,
+                            rows.join("; "),
+                            o.warnings.join(" / ")
+                        ));
+                    }
+                    _ => s.notes.push(format!("{name}: no result")),
+                }
+            }
             if let Some(r) = &self.run {
                 let last = r.handle.latest().map(|l| {
                     format!(

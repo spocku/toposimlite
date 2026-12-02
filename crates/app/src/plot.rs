@@ -86,7 +86,7 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
             hi[a] = hi[a].max(q[a]);
         }
     }
-    let title = format!("{}", c.title);
+    let title = c.title.to_string();
     p.text(
         rect.left_top() + Vec2::new(6.0, 4.0),
         Align2::LEFT_TOP,

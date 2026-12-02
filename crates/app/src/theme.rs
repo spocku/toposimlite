@@ -406,6 +406,18 @@ mod tests {
     }
 
     #[test]
+    fn azure_matches_the_azure_look() {
+        let t = load().0.into_iter().find(|t| t.name == "Azure").unwrap();
+        assert_eq!(t.background, "#02203c");
+        assert_eq!(t.accent, "#419adb");
+        assert_eq!(t.text, "#f2f8ff");
+        assert_eq!(
+            [t.success.as_str(), t.warning.as_str(), t.danger.as_str()],
+            ["#4fb59a", "#e8b92e", "#e8574a"]
+        );
+    }
+
+    #[test]
     fn console_matches_the_webpmesim_crt_colours() {
         let t = load()
             .0

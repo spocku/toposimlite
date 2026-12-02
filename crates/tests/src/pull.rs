@@ -426,6 +426,8 @@ impl Test for Tension {
                 "area times ultimate strength; an upper bound for uneven parts",
             );
         }
+        o.warnings
+            .extend(beyond_the_data(input, v, &h, length, section));
         o.assumptions = vec![
             "Small strains: no necking, so the load does not drop before the break.".into(),
             "Break: one element's mean plastic strain reaches ln(1 + elongation). Elongation is a gauge-length average, so at notches this depends on the mesh.".into(),
@@ -434,6 +436,47 @@ impl Test for Tension {
         finish(&mut o, &rig, &n);
         Ok(o)
     }
+}
+
+/// Where the model has gone past what it or its material data can say, in plain words.
+fn beyond_the_data(
+    input: &Input,
+    v: &Values,
+    h: &History,
+    length: f64,
+    section: f64,
+) -> Vec<String> {
+    let mut out = vec![];
+    if section <= 0.0 {
+        return out;
+    }
+    let m = input.material();
+    let peak = h.load.iter().map(|p| p[1]).fold(0.0, f64::max);
+    if let Some(u) = &m.ultimate {
+        let carry = section * u.value;
+        if peak > carry {
+            out.push(format!(
+                "The highest load is {:.0} % of what the smallest section carries at the ultimate                  strength. A real part necks and loses load before that; this model cannot neck,                  so the curve past that point is too high.",
+                100.0 * peak / carry
+            ));
+        }
+    }
+    let gauge = if v.get("gauge") > 0.0 {
+        v.get("gauge")
+    } else {
+        length
+    };
+    if let (Some(p), Some(y)) = (offset_yield(&h.load, gauge), &m.yield_strength) {
+        let s = p[1] / section;
+        if s > 1.25 * y.value {
+            out.push(format!(
+                "The flow curve yields at about {:.0} MPa (0.2 % offset over the smallest                  section), above the listed yield strength of {:.0} MPa. The curve was fitted to                  tested material; the listed value is a minimum.",
+                s / 1e6,
+                y.value / 1e6
+            ));
+        }
+    }
+    out
 }
 
 fn finish(o: &mut Outcome, rig: &Rig, n: &Nonlinear) {
@@ -685,6 +728,18 @@ mod tests {
         assert!((y / h.flow(0.002) - 1.0).abs() < 0.04, "{y}");
         assert!((o.value("Smallest section").unwrap() / area - 1.0).abs() < 1e-3);
         assert_eq!(o.curves.len(), 3);
+        // About 507 MPa at 3 % against a 400 MPa ultimate, and the fit yields near 407 MPa
+        // against a listed 250 MPa: both must be said, not left in the assumptions.
+        assert!(
+            o.warnings.iter().any(|w| w.contains("cannot neck")),
+            "{:?}",
+            o.warnings
+        );
+        assert!(
+            o.warnings.iter().any(|w| w.contains("listed yield")),
+            "{:?}",
+            o.warnings
+        );
     }
 
     #[test]
