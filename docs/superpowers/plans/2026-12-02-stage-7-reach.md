@@ -13,7 +13,7 @@ The user asked (2 December 2026) for the remaining roadmap items, done without w
 
 ## Tasks
 
-- [ ] 1 Low-power support
+- [x] 1 Low-power support
   - Ask the adapter for its own limits and fit buffers and workgroups to them, never assume a
     dedicated card's limits.
   - Pick a default fineness from the adapter (integrated, discrete, software) and the memory it has.
@@ -21,13 +21,13 @@ The user asked (2 December 2026) for the remaining roadmap items, done without w
   - A "Low power" switch: fewer threads, lower frame rate when idle, no effects, coarser previews.
   - Tests: limits fitting, fineness choice, running the solver with the downlevel limits wgpu
     guarantees on any adapter.
-- [ ] 2 Window at any size
+- [x] 2 Window at any size
   - Side panels collapse automatically below a width, become overlays on very narrow windows, the
     toolbar wraps, scale follows the screen's pixel density, and the minimum window size is set.
   - Every panel scrolls instead of cutting off.
   - Test: layout rules for a range of window sizes; walk-through screenshots at 800x600, 1280x720,
     1920x1080.
-- [ ] 3 Docking and floating panels
+- [x] 3 Docking and floating panels
   - Each side panel can be popped out to a floating window inside the app, moved, resized and docked
     back on the left or right edge. The arrangement is saved.
 - [ ] 4 STL and OBJ import
@@ -53,3 +53,14 @@ The user asked (2 December 2026) for the remaining roadmap items, done without w
 ## Rulings
 
 (Decisions made without the user, written down as they come.)
+
+- Floating panels are windows inside the app, not separate system windows: they cannot land on
+  another screen, and they work the same with any graphics driver.
+- Low power turns on by itself for integrated or software graphics or four or fewer processor
+  threads; the user's own choice (View > Low power) wins after that.
+- No integrated chip of the target's age was available. The measurements use this laptop's
+  Intel RaptorLake-S Mobile graphics (a 32-unit chip, the same class as HD 620's 24 units) with
+  2 worker threads; the software renderer covers a computer with no working driver.
+- A shader variant that read neighbours where used (instead of holding all 27) was slower on
+  Intel and was not kept; dropping the mask read on inputs was 10 % faster but would weaken a
+  guarantee the tests check, so it was not kept either.
