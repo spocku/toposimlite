@@ -246,6 +246,24 @@ impl Surface {
         }
     }
 
+    /// Wavefront OBJ in millimetres: points, then triangles numbered from one.
+    pub fn obj(&self) -> String {
+        let mut out = String::with_capacity(40 * (self.points.len() + self.triangles.len()));
+        out.push_str("# toposimlite, units: mm\n");
+        for p in &self.points {
+            out.push_str(&format!(
+                "v {} {} {}\n",
+                p[0] * 1000.0,
+                p[1] * 1000.0,
+                p[2] * 1000.0
+            ));
+        }
+        for t in &self.triangles {
+            out.push_str(&format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1));
+        }
+        out
+    }
+
     /// Binary STL in millimetres.
     pub fn stl(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(84 + 50 * self.triangles.len());
@@ -276,6 +294,20 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obj_lists_points_in_mm_and_triangles_from_one() {
+        let s = Surface {
+            points: vec![[0.0, 0.0, 0.0], [0.001, 0.0, 0.0], [0.0, 0.002, 0.0]],
+            triangles: vec![[0, 1, 2]],
+            cell: vec![0; 3],
+        };
+        let text = s.obj();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[2], "v 1 0 0");
+        assert_eq!(lines[3], "v 0 2 0");
+        assert_eq!(lines[4], "f 1 2 3");
+    }
 
     #[test]
     fn block_is_closed_with_the_right_size() {

@@ -30,6 +30,12 @@ pub enum Action {
     Bend,
     Grid,
     NextTheme,
+    ExportObj,
+    ExportCsv,
+    ExportReport,
+    Tour,
+    LeftPanel,
+    RightPanel,
     Effects,
 }
 
@@ -97,6 +103,12 @@ pub const ACTIONS: &[Info] = &[
     info(Action::Bend, "bend", "Bend", "Show the bending, exaggerated", NONE, Key::B),
     info(Action::Grid, "grid", "Marks", "Show supports, loads and the outline", NONE, Key::G),
     info(Action::NextTheme, "next-theme", "Theme", "Next theme", NONE, Key::F9),
+    info(Action::ExportObj, "export-obj", "Export OBJ...", "Save the shown solid as an OBJ mesh (mm)", CTRL_SHIFT, Key::E),
+    info(Action::ExportCsv, "export-csv", "Export results (CSV)...", "Save the last test's or run's numbers as a table", CTRL_SHIFT, Key::C),
+    info(Action::ExportReport, "export-report", "Report (HTML)...", "Save a one-page report with a picture; print it to PDF from a browser", CTRL, Key::R),
+    info(Action::Tour, "tour", "Show me around", "A short guided tour of the steps", NONE, Key::F11),
+    info(Action::LeftPanel, "left-panel", "Left panel", "Show or hide the steps on the left", CTRL, Key::L),
+    info(Action::RightPanel, "right-panel", "Right panel", "Show or hide the results on the right", CTRL, Key::K),
     info(Action::Effects, "effects", "Effects", "Turn screen effects on or off", NONE, Key::F10),
 ];
 

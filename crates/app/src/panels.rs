@@ -1023,9 +1023,21 @@ impl App {
                     Action::Save,
                     Action::SaveAs,
                     Action::ExportStl,
+                    Action::ExportObj,
+                    Action::ExportCsv,
+                    Action::ExportReport,
                 ] {
                     self.button(ui, a);
                 }
+            });
+            ui.menu_button("View", |ui| {
+                for a in [Action::LeftPanel, Action::RightPanel] {
+                    self.button(ui, a);
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                self.button(ui, Action::Tour);
+                ui.hyperlink_to("Guide and source", "https://github.com/spocku/toposimlite");
             });
             ui.menu_button("Examples", |ui| {
                 for d in Design::examples() {
@@ -1092,6 +1104,7 @@ impl App {
             });
             ui.label(RichText::new(text).color(c));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.dim(ui, format!("v{}", env!("CARGO_PKG_VERSION")));
                 let (m, w) = self.frame_times();
                 self.dim(ui, format!("frame {m:.1} / {w:.0} ms"));
                 self.dim(ui, self.solver_name.clone());

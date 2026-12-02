@@ -132,6 +132,19 @@ fn folders() -> Vec<PathBuf> {
     out
 }
 
+/// Newest change time of any theme file in the folders read by `load`, in milliseconds.
+pub fn stamp() -> u64 {
+    folders()
+        .into_iter()
+        .filter_map(|d| std::fs::read_dir(d.join("themes")).ok())
+        .flat_map(|files| files.flatten())
+        .filter_map(|f| f.metadata().ok()?.modified().ok())
+        .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Built-in themes, then any `themes/*.json` next to the app or in its settings folder.
 /// A file with the same name replaces the built-in one. Problems are returned as text.
 pub fn load() -> (Vec<Theme>, Vec<String>) {

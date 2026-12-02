@@ -1,0 +1,25 @@
+# Runs on every push. GitHub's build machines have no graphics card, so the tests that need one
+# (the optimizer and its solver) run on the developer's PC before each release instead.
+name: Check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Lints
+        run: cargo clippy --release --workspace --all-targets -- -D warnings
+      - name: Build the app
+        run: cargo build --release -p toposimlite
+      - name: Tests that need no graphics card
+        run: cargo test --release -p topo-core -p topo-tests -p toposimlite

@@ -12,7 +12,7 @@ pub mod statics;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use topo_core::{Design, Material, Problem, Quantity};
+use topo_core::{Design, Material, Problem, Quantity, Units};
 use topo_solver::tet::fem::Model;
 use topo_solver::tet::shape::ShapeField;
 
@@ -244,6 +244,72 @@ impl Outcome {
             note: note.into(),
         });
     }
+    /// Rows, warnings and curves as comma-separated text, in the given units.
+    pub fn csv(&self, units: Units) -> String {
+        let cell = |s: &str| {
+            if s.contains([',', '"', '\n']) {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.to_string()
+            }
+        };
+        let label = |a: &Axis| {
+            let (u, _) = units.unit(a.quantity);
+            if u.is_empty() {
+                a.label.clone()
+            } else {
+                format!("{} ({u})", a.label)
+            }
+        };
+        let mut out = format!("{}\nQuantity,Value,Unit,Note\n", cell(&self.test));
+        for r in &self.rows {
+            match &r.value {
+                Value::Si(v, q) => {
+                    let (u, k) = units.unit(*q);
+                    out.push_str(&format!(
+                        "{},{},{},{}\n",
+                        cell(&r.label),
+                        v / k,
+                        cell(u),
+                        cell(&r.note)
+                    ));
+                }
+                Value::Text(t) => {
+                    out.push_str(&format!(
+                        "{},{},,{}\n",
+                        cell(&r.label),
+                        cell(t),
+                        cell(&r.note)
+                    ));
+                }
+            }
+        }
+        for w in &self.warnings {
+            out.push_str(&format!("Warning,{},,\n", cell(w)));
+        }
+        out.push_str(&format!(
+            "Valid,{},,\n",
+            if self.valid { "yes" } else { "no" }
+        ));
+        for c in &self.curves {
+            let (_, kx) = units.unit(c.x.quantity);
+            let (_, ky) = units.unit(c.y.quantity);
+            for (name, points) in &c.lines {
+                out.push_str(&format!(
+                    "\n{}: {}\n{},{}\n",
+                    cell(&c.title),
+                    cell(name),
+                    cell(&label(&c.x)),
+                    cell(&label(&c.y))
+                ));
+                for p in points {
+                    out.push_str(&format!("{},{}\n", p[0] / kx, p[1] / ky));
+                }
+            }
+        }
+        out
+    }
+
     /// The value of a row, for checks and comparisons.
     pub fn value(&self, label: &str) -> Option<f64> {
         self.rows
@@ -358,6 +424,32 @@ pub(crate) mod testing {
                 }
             }
         }
+    }
+
+    #[test]
+    fn csv_shows_rows_in_the_chosen_units_and_quotes_commas() {
+        let mut o = Outcome::new("Tension");
+        o.row(
+            "Highest load",
+            1500.0,
+            Quantity::Force,
+            "within the run, roughly",
+        );
+        o.text("How it ended", "Reached the end.", "");
+        let mut c = Curve::new(
+            "Load",
+            ("Movement", Quantity::Length),
+            ("Load", Quantity::Force),
+        );
+        c.lines.push(("Part".into(), vec![[0.001, 1000.0]]));
+        o.curves.push(c);
+        let text = o.csv(Units::SiMm);
+        assert!(
+            text.contains("Highest load,1500,N,\"within the run, roughly\""),
+            "{text}"
+        );
+        assert!(text.contains("Movement (mm),Load (N)"), "{text}");
+        assert!(text.contains("\n1,1000\n"), "{text}");
     }
 
     #[test]

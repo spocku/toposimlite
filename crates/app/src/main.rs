@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod actions;
 mod crt;
+mod export;
 mod panels;
 mod plot;
 mod scene;
@@ -11,6 +12,7 @@ mod state;
 mod task;
 mod testing;
 mod theme;
+mod tour;
 mod view;
 
 use actions::{Action, ACTIONS};
@@ -110,6 +112,54 @@ pub struct App {
     shots: Option<shots::Shots>,
     /// The app is driving itself; keep the user's settings and autosave alone.
     scripted: bool,
+    layout: Layout,
+    /// Step of the guided tour on screen, if any.
+    tour: Option<usize>,
+    /// The tour has been seen once, so it does not open by itself again.
+    toured: bool,
+    /// When theme files were last looked at, and their newest change then.
+    theme_check: (Instant, u64),
+}
+
+/// Side panels: shown or hidden, and their widths. Remembered between runs.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Layout {
+    pub left: bool,
+    pub right: bool,
+    pub left_width: f32,
+    pub right_width: f32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            left: true,
+            right: true,
+            left_width: 350.0,
+            right_width: 310.0,
+        }
+    }
+}
+
+impl Layout {
+    fn from_json(v: &serde_json::Value) -> Self {
+        let d = Self::default();
+        let w = |k: &str, d: f32| v[k].as_f64().map_or(d, |x| (x as f32).clamp(220.0, 700.0));
+        Self {
+            left: v["left"].as_bool().unwrap_or(d.left),
+            right: v["right"].as_bool().unwrap_or(d.right),
+            left_width: w("left_width", d.left_width),
+            right_width: w("right_width", d.right_width),
+        }
+    }
+    fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "left": self.left,
+            "right": self.right,
+            "left_width": self.left_width,
+            "right_width": self.right_width,
+        })
+    }
 }
 
 fn main() -> eframe::Result {
@@ -205,11 +255,12 @@ impl App {
         let builder = Builder::spawn(move || wake.request_repaint());
         let scene = builder.latest.lock().unwrap().clone();
         let (themes, problems) = theme::load();
-        let settings = load_settings();
-        let theme_index = settings
-            .as_ref()
-            .and_then(|(name, _)| themes.iter().position(|t| t.name == *name))
+        let settings = load_settings().unwrap_or(serde_json::Value::Null);
+        let theme_index = settings["theme"]
+            .as_str()
+            .and_then(|name| themes.iter().position(|t| t.name == name))
             .unwrap_or(0);
+        let toured = settings["toured"].as_bool().unwrap_or(false);
         let font = themes[theme_index].apply(ctx);
         let design = Design::examples().remove(0);
         let restore = state::settings_dir()
@@ -251,7 +302,11 @@ impl App {
             themes,
             theme_index,
             font,
-            effects: settings.is_none_or(|(_, e)| e),
+            effects: settings["effects"].as_bool().unwrap_or(true),
+            layout: Layout::from_json(&settings["layout"]),
+            tour: (!toured).then_some(0),
+            toured,
+            theme_check: (Instant::now(), theme::stamp()),
             tube: Default::default(),
             log: problems.into_iter().map(|p| (Level::Warn, p)).collect(),
             mail: channel(),
@@ -286,7 +341,12 @@ impl App {
             return;
         }
         if let Some(d) = state::settings_dir() {
-            let v = serde_json::json!({ "theme": self.theme().name, "effects": self.effects });
+            let v = serde_json::json!({
+                "theme": self.theme().name,
+                "effects": self.effects,
+                "layout": self.layout.to_json(),
+                "toured": self.toured,
+            });
             let _ = state::write_safely(&d.join("settings.json"), v.to_string().as_bytes());
         }
     }
@@ -369,6 +429,9 @@ impl App {
             Action::Grid => self.marks,
             Action::Effects => self.effects,
             Action::Pause => self.paused,
+            Action::LeftPanel => self.layout.left,
+            Action::RightPanel => self.layout.right,
+            Action::Tour => self.tour.is_some(),
             _ => false,
         }
     }
@@ -397,7 +460,10 @@ impl App {
                         .missing(&self.doc.design)
                         .is_none()
             }
-            Action::ExportStl => !self.scene.indices.is_empty() && !self.stale(),
+            Action::ExportStl | Action::ExportObj => {
+                !self.scene.indices.is_empty() && !self.stale()
+            }
+            Action::ExportCsv => self.run.is_some() || self.bench.outcome().is_some(),
             Action::Effects => self.theme().effects.any(),
             _ => true,
         }
@@ -476,6 +542,20 @@ impl App {
                 }
             }
             Action::ExportStl => self.export_stl(ctx),
+            Action::ExportObj => self.export_obj(ctx),
+            Action::ExportCsv => self.export_csv(ctx),
+            Action::ExportReport => self.export_report(ctx),
+            Action::Tour => {
+                self.tour = if self.tour.is_some() { None } else { Some(0) };
+            }
+            Action::LeftPanel => {
+                self.layout.left = !self.layout.left;
+                self.save_settings();
+            }
+            Action::RightPanel => {
+                self.layout.right = !self.layout.right;
+                self.save_settings();
+            }
             Action::ViewIso => self.camera = Default::default(),
             Action::ViewFront => self.camera.look(0.0, 0.0),
             Action::ViewSide => self.camera.look(std::f32::consts::FRAC_PI_2, 0.0),
@@ -1219,10 +1299,9 @@ fn file_name(s: &str) -> String {
     }
 }
 
-fn load_settings() -> Option<(String, bool)> {
+fn load_settings() -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(state::settings_dir()?.join("settings.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    Some((v["theme"].as_str()?.to_owned(), v["effects"].as_bool()?))
+    serde_json::from_str(&text).ok()
 }
 
 impl eframe::App for App {
@@ -1286,36 +1365,61 @@ impl eframe::App for App {
                 let inner = ui.max_rect().shrink2(Vec2::new(17.0, 10.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| self.bottom(ui));
             });
-        egui::Panel::left("left")
-            .frame(none)
-            .exact_size(350.0)
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                self.theme()
-                    .paint_card(ui.painter(), ui.max_rect().shrink(5.0));
-                let inner = ui.max_rect().shrink2(Vec2::new(17.0, 14.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("left")
-                        .auto_shrink(false)
-                        .show(ui, |ui| self.left(ui));
-                });
-            });
-        egui::Panel::right("right")
-            .frame(none)
-            .exact_size(310.0)
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                self.theme()
-                    .paint_card(ui.painter(), ui.max_rect().shrink(5.0));
-                let inner = ui.max_rect().shrink2(Vec2::new(17.0, 14.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("right")
-                        .auto_shrink(false)
-                        .show(ui, |ui| self.right(ui));
-                });
-            });
+        let layout = self.layout;
+        let left = layout.left.then(|| {
+            egui::Panel::left("left")
+                .frame(none)
+                .resizable(true)
+                .default_size(layout.left_width)
+                .size_range(220.0..=700.0)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    self.theme()
+                        .paint_card(ui.painter(), ui.max_rect().shrink(5.0));
+                    let inner = ui.max_rect().shrink2(Vec2::new(17.0, 14.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("left")
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.left(ui));
+                    });
+                })
+        });
+        let right = layout.right.then(|| {
+            egui::Panel::right("right")
+                .frame(none)
+                .resizable(true)
+                .default_size(layout.right_width)
+                .size_range(220.0..=700.0)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    self.theme()
+                        .paint_card(ui.painter(), ui.max_rect().shrink(5.0));
+                    let inner = ui.max_rect().shrink2(Vec2::new(17.0, 14.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("right")
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.right(ui));
+                    });
+                })
+        });
+        // Widths are kept once a drag ends, so they come back next time.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            let mut now = self.layout;
+            if let Some(r) = left {
+                now.left_width = r.response.rect.width();
+            }
+            if let Some(r) = right {
+                now.right_width = r.response.rect.width();
+            }
+            if (now.left_width - self.layout.left_width).abs() > 1.0
+                || (now.right_width - self.layout.right_width).abs() > 1.0
+            {
+                self.layout = now;
+                self.save_settings();
+            }
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let rect = ui.max_rect().shrink(8.0);
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match self.tab {
@@ -1338,6 +1442,18 @@ impl eframe::App for App {
         self.doc.commit(before, settled);
         for a in std::mem::take(&mut self.queue) {
             self.do_action(&ctx, a);
+        }
+        if self.shots.is_none() {
+            self.tour_window(&ctx);
+        }
+        // Theme files in the settings folder show their changes within a second or so.
+        if self.theme_check.0.elapsed() > Duration::from_secs(1) {
+            let stamp = theme::stamp();
+            if stamp != self.theme_check.1 {
+                self.set_theme(&ctx, self.theme_index);
+                self.say(Level::Info, "Theme files changed; reloaded.");
+            }
+            self.theme_check = (Instant::now(), stamp);
         }
         let finished = self.run_shots(&ctx, dt * 1e3, frame.info().cpu_usage.unwrap_or(0.0) * 1e3);
         self.follow();
