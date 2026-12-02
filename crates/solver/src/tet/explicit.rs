@@ -988,6 +988,12 @@ mod tests {
         x.energy.kinetic = start;
         let begin = x.energy;
         x.run(0.005, &AtomicBool::new(false), |_| false);
+        // A run that went unstable stops early and would pass the stress check by accident.
+        assert!(
+            !x.blew_up && x.time >= 0.005 - x.dt0,
+            "stopped at {}",
+            x.time
+        );
         let top = x.stress.iter().map(von_mises).fold(0.0, f64::max);
         assert!(top < 3e6, "{top}");
         assert!(x.energy.unexplained(&begin) < 0.01, "{:?}", x.energy);
@@ -1022,6 +1028,7 @@ mod tests {
             }
             false
         });
+        assert!(!x.blew_up, "unstable");
         let duration = last - first.unwrap();
         assert!((duration / (2.0 * l / c) - 1.0).abs() < 0.1, "{duration}");
         let p: f64 = (0..x.x0.len()).map(|i| x.mass[i] * x.v[i][0]).sum::<f64>() / x.total_mass();
@@ -1046,6 +1053,7 @@ mod tests {
         }
         // 2 % stretch over 2 ms: about a hundred trips of the wave along the bar.
         x.run(0.002, &AtomicBool::new(false), |_| false);
+        assert!(!x.blew_up, "unstable");
         let stress = x.reaction(&right, 0) / (w * w);
         let p = x.points.iter().map(|p| p.p).sum::<f64>() / x.points.len() as f64;
         let want = flow.flow(p);
@@ -1074,9 +1082,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pulled_bar_breaks_in_its_neck_and_keeps_its_energy_balance() {
-        // A 60 mm bar with a 6 x 6 mm neck, 6 mm long, in the middle.
+    /// A 60 mm bar with a 6 x 6 mm neck, 6 mm long, pulled until it breaks.
+    fn pull_neck(energy: f64) -> (Explicit, Energy, f64) {
         let (l, w, g, h) = (0.06, 0.01, 0.006, 0.002);
         let boxed = |x: V3, lo: V3, hi: V3| {
             (0..3)
@@ -1097,7 +1104,7 @@ mod tests {
         let mut stuff = steel(0.3, 250e6);
         stuff.fracture = Some(Fracture {
             start: 0.05,
-            energy: 2e5,
+            energy,
         });
         let mut x = Explicit::new(&m, stuff);
         let right: Vec<usize> = (0..x.x0.len()).filter(|i| x.x0[*i][0] > l - 1e-9).collect();
@@ -1112,10 +1119,19 @@ mod tests {
         x.run(0.01, &AtomicBool::new(false), |x| {
             let f = x.reaction(&right, 0);
             peak = peak.max(f);
-            x.broken() > 0 && f < 0.02 * peak
+            x.broken() > x.eroded && f < 0.02 * peak
         });
+        let moved = x.u[right[0]][0];
+        (x, begin, moved)
+    }
+
+    #[test]
+    fn pulled_bar_breaks_in_its_neck_and_keeps_its_energy_balance() {
+        let (l, g, h) = (0.06, 0.006, 0.002);
+        let (x, begin, _) = pull_neck(2e5);
         assert!(!x.blew_up);
-        assert!(x.broken() > 0, "it must break");
+        // Broken through, not only crushed elements taken out.
+        assert!(x.broken() > x.eroded, "it must break");
         for e in (0..x.tets.len()).filter(|e| !x.alive[*e]) {
             let c = x.tets[e].iter().map(|i| x.x0[*i as usize][0]).sum::<f64>() / 4.0;
             assert!(
@@ -1127,5 +1143,16 @@ mod tests {
         // neck's 30 to 50 % strain. Runs that blow up miss by 30 % or more.
         let miss = x.energy.unexplained(&begin);
         assert!(miss < 0.08, "{miss} {:?}", x.energy);
+    }
+
+    #[test]
+    fn tougher_material_takes_more_work_to_break() {
+        // Four times the fracture energy adds about 22 J to a break that otherwise takes ~40 J.
+        let (a, _, moved_a) = pull_neck(2e5);
+        let (b, _, moved_b) = pull_neck(8e5);
+        assert!(a.broken() > a.eroded && b.broken() > b.eroded);
+        let (wa, wb) = (a.energy.external, b.energy.external);
+        assert!(wb > 1.2 * wa, "{wa} {wb}");
+        assert!(moved_b > moved_a, "{moved_a} {moved_b}");
     }
 }
