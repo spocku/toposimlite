@@ -26,7 +26,13 @@
 
 ## Tasks
 
-- [ ] 1 `solver`: explicit engine (corotational T4, nodal pressure, rate, damage, mass scaling, rigid contact, energy) with tests: rigid spin unstressed, elastic bar wave speed and impact force `rho c A v`, energy kept in free vibration, plastic bar follows the flow curve, damage energy matches `G` times area
-- [ ] 2 `tests`: free fall, Charpy, Izod, Test to Failure with their own checks
-- [ ] 3 `app`: the four tests in the Tests tab, deleted elements hidden, energy rows
-- [ ] 4 Deliberate-bug check, walk-through on screen 1, results, documents, merge, tag
+- [x] 1 `solver`: explicit engine (corotational T4, nodal pressure, rate, damage, mass scaling, rigid contact, energy) with tests: rigid spin unstressed, elastic bar wave speed and impact force `rho c A v`, energy kept in free vibration, plastic bar follows the flow curve, damage energy matches `G` times area
+- [x] 2 `tests`: free fall, Charpy, Izod, Test to Failure with their own checks
+- [x] 3 `app`: the four tests in the Tests tab, deleted elements hidden, energy rows
+- [x] 4 Deliberate-bug check, walk-through on screen 1, results, documents, merge, tag
+
+## Execution notes
+
+- Engine checks that first passed by accident (a spinning part drifting apart without stress, runs that stopped early, crushed elements counted as breaks) were found by the deliberate-bug check and fixed; 9 of 11 bugs are caught. Turning off the shared pressure and weaker mass scaling are not caught; see the results.
+- Speed: 9.4 million element steps per second on the processor, limited by memory bandwidth. A graphics-card port is not done.
+- Charpy and Izod on the drawn part ("custom part" impacts) are not done.

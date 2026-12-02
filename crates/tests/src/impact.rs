@@ -318,7 +318,7 @@ fn swing(
         count += 1;
         let f = norm(x.rigid[striker].force);
         peak = peak.max(f);
-        if count % 40 == 0 {
+        if count.is_multiple_of(40) {
             let moved = x.rigid[striker].moved[axis].abs();
             time_force.push([x.time, f]);
             move_force.push([moved, f]);
@@ -448,7 +448,7 @@ impl Test for FreeFall {
         let rig = Rig::new(input, budget, ctl)?;
         let mut x = Explicit::new(&rig.mesh, stuff(input, false)?);
         let d = v.pick("down").min(5);
-        let (a, sign) = (d / 2, if d % 2 == 0 { -1.0 } else { 1.0 });
+        let (a, sign) = (d / 2, if d.is_multiple_of(2) { -1.0 } else { 1.0 });
         let g = 9.80665;
         let speed = (2.0 * g * v.get("height").max(0.0)).sqrt();
         let mut down = [0.0; 3];
@@ -492,7 +492,7 @@ impl Test for FreeFall {
                 last = x.time;
             }
             peak = peak.max(f);
-            if count % 20 == 0 {
+            if count.is_multiple_of(20) {
                 top_stress = top_stress.max(x.stress.iter().map(von_mises).fold(0.0, f64::max));
                 curve.push([x.time, f]);
                 (ctl.progress)("Falling", (0.1 + 0.85 * x.time / 0.01) as f32);
@@ -889,7 +889,7 @@ impl Test for Failure {
                     kinetic_share = kinetic_share.max(x.energy.kinetic / inner);
                 }
             }
-            if count % 50 == 0 {
+            if count.is_multiple_of(50) {
                 curve.push(last);
                 (ctl.progress)("Pulling", (0.1 + 0.85 * x.time / duration) as f32);
             }
