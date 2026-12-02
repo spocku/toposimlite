@@ -12,13 +12,13 @@ A short tour opens the first time; replay it from **Help > Show me around** or w
    - **STL** (Ctrl+E) or **OBJ** (Ctrl+Shift+E): the shape in millimetres, checked to be closed first
    - **Results (CSV)** (Ctrl+Shift+C): the last test's numbers and curves, or the optimization's history, in your units
    - **DXF outline** (Ctrl+Shift+D): the shown solid cut at mid-depth, as closed outlines in millimetres for CAD or a laser cutter
-   - **Drawing (ISO 128, SVG)** (Ctrl+Shift+W): a drawing sheet with front, top and left views in first-angle projection, hidden edges dashed, overall dimensions and a title block
+   - **Drawing (ISO 128, SVG)** (Ctrl+Shift+W): a drawing sheet with front, top and left views in first-angle projection, hidden edges dashed, a hatched section A-A through the middle, round holes and overall dimensions, and a title block
    - **Report (PDF)** (Ctrl+Shift+R): the report typeset as a PDF, with the drawing sheet as its last page
    - **Report (HTML)** (Ctrl+R): the same report as one web page with a picture of the window
 
 ## Bringing in a part
 
-**File > Import STL/OBJ** (Ctrl+I) reads a part made in CAD or downloaded (binary or text STL, OBJ). Choose the file's units (most STL files are in millimetres), whether the part becomes the solid, a must-stay region or a hole, and whether the design box takes the part's size. The app checks the surface: gaps and flipped faces are reported, and inside is decided by counting crossings in three directions, so a small gap does not spoil the part. Place supports and loads in the **Sketch** tab as usual; they reach through the whole depth unless you give them their own depth. `assets/examples/ring.stl` is a sample to try.
+**File > Import STL/OBJ** (Ctrl+I) reads a part made in CAD or downloaded (binary or text STL, OBJ). Choose the file's units (most STL files are in millimetres), whether the part becomes the solid, a must-stay region or a hole, and whether the design box takes the part's size. The app checks the surface: gaps and flipped faces are reported, and inside is decided by counting crossings in three directions, so a small gap does not spoil the part. Place supports and loads in the **Sketch** tab as usual; they reach through the whole depth unless you give them their own depth. For a curved face, select the support or load and tick **On a face of the imported part**, then click the part in the Sketch tab: it takes the smooth face around that point, stopping at sharp edges. On a smooth part with no sharp edges, **Goes round at most** limits how far the face reaches. `assets/examples/ring.stl` is a sample to try.
 
 ## Kinds of optimization
 
@@ -65,7 +65,7 @@ Open **Tests** (F3), pick a test, check its settings and press **Run test** (Ctr
 
 A test needing material data that is missing is greyed out and says what is missing. Charpy, Izod and Test to Failure need the material's elongation at break and fracture toughness; in the built-in library aluminium 6061-T6 and titanium Ti-6Al-4V have both. Warnings in yellow say where a result goes beyond what the model or the data can tell you; read them. Open **Assumptions** to see how each number was found.
 
-Impact tests report an energy balance: **Unexplained energy** above 5 % means rough numbers, above 10 % (or a run that went unstable) means NOT VALID. Charpy and Izod energies are estimates for comparing parts tested the same way; the tick box **Check on a coarser mesh** shows how much the answer still depends on element size.
+Impact tests report an energy balance: **Unexplained energy** above 5 % means rough numbers, above 10 % (or a run that went unstable) means NOT VALID. Charpy and Izod test the standard bar, or your own part with **Specimen: The drawn part** (choose its length axis and which way the striker moves). Their energies are estimates for comparing parts tested the same way; the tick box **Check on a coarser mesh** shows how much the answer still depends on element size.
 
 ## Reading results
 
@@ -78,7 +78,7 @@ Impact tests report an energy balance: **Unexplained energy** above 5 % means ro
 
 ## Layout
 
-- Each side panel has **Left**, **Right**, **Float** and **Hide** at its top. **Float** makes it a window inside the app that you can move and resize; drop it against the left or right edge to dock it again. **View > Reset panels** puts everything back.
+- Each side panel has **Left**, **Right**, **Window**, **Float** and **Hide** at its top. **Window** opens it in its own window, which you can move to another screen; close that window to dock the panel again. **Float** makes it a window inside the app that you can move and resize; drop it against the left or right edge to dock it again. **View > Reset panels** puts everything back.
 - **View** (or Ctrl+L and Ctrl+K) shows and hides the panels; drag a docked panel's inner edge to resize it.
 - The window works at any size down to 640 x 480. When it gets narrow, panels shrink, then become drawers that slide in from the top bar's **Steps** and **Results** buttons, and the menus fold into one **Menu** button.
 - **View > Interface size** (or Ctrl + and Ctrl -) makes everything bigger or smaller; **Fit the window** shrinks it on small windows by itself.
@@ -87,7 +87,7 @@ Impact tests report an energy balance: **Unexplained energy** above 5 % means ro
 
 The app runs on graphics built into the processor (for example Intel HD 620 in a 7th-generation Core i5 laptop) and, slowly, with no graphics driver at all (Windows' software renderer). On those it starts in **Low power** (View menu, Ctrl+Shift+P): models are kept to what the memory can hold, the screen redraws less often while the solver works, and effects are off. The **Detail** line shows how long a step takes on your computer once you have run one.
 
-Impact tests (free fall, Charpy, Izod) run on the graphics card when it is a real one, which is many times faster than the processor; Test to Failure still runs on the processor.
+Impact tests (free fall, Charpy, Izod) and Test to Failure run on the graphics card when it is a real one, which is many times faster than the processor.
 
 ## Your own themes
 

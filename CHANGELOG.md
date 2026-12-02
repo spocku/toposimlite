@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0 (3 December 2026)
+
+- Stage 8: Test to Failure on the graphics card (17 times faster, same results); Charpy and Izod on the drawn part as well as the standard bar; supports and loads on faces of imported parts, picked in the Sketch tab; drawing sheets with section A-A, hatching, the cutting plane and hole dimensions; panels that open in their own windows.
+
 ## 1.1.0 (2 December 2026)
 
 - Stage 7: runs on integrated graphics and older laptops (adapter fallback down to Windows' software renderer, Low power mode, model limits from the memory, a measured time per step), any window size from 640 x 480 (panels shrink, then become drawers; the interface scales), panels that dock left or right or float, STL and OBJ import, DXF outlines, ISO 128 drawing sheets, PDF reports typeset with Typst inside the app, and impact tests (free fall, Charpy, Izod) on the graphics card. Optimization steps about 30 % faster on the dedicated card.

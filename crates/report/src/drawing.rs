@@ -962,6 +962,21 @@ mod section {
     }
 
     #[test]
+    fn a_round_part_is_not_its_own_hole() {
+        let disc = Polyline {
+            points: circle([0.0, 0.0], 0.03, 60),
+            closed: true,
+        };
+        let hole = Polyline {
+            points: circle([0.01, 0.0], 0.004, 40),
+            closed: true,
+        };
+        let found = round_holes(&[disc, hole]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, 1);
+    }
+
+    #[test]
     fn hatching_covers_the_wall_and_leaves_the_hole_clear() {
         let outer = vec![[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]];
         let inner = vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]];

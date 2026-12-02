@@ -2,7 +2,7 @@
 
 A Windows app for mechanical engineering students: draw a solid, choose a material, apply loads, see where stress goes, remove excess material, and test the result.
 
-> **Version 1.1: all seven stages built.** It now runs on older laptops, fits any window, imports STL and OBJ parts, makes drawings and PDF reports, and runs impact tests on the graphics card. What is not done yet is listed below, and every stage's measured results are linked.
+> **Version 1.2: all eight stages built.** Runs on older laptops, fits any window, imports STL and OBJ parts with supports on their curved faces, makes drawings with sections and PDF reports, and runs every impact test on the graphics card, on standard specimens or your own part. What is not done yet is listed below, and every stage's measured results are linked.
 
 ![Final-shape check of an L-bracket](docs/images/stage-3-final-shape.png)
 
@@ -19,25 +19,23 @@ Needs Windows 10 or 11. A dedicated graphics card is fastest (tested on an NVIDI
 ## What it does
 
 - Draw in 2D and extrude, or work on a plate; holes and must-stay regions; materials with their sources
-- Import STL and OBJ parts as the solid, a must-stay region or a hole
+- Import STL and OBJ parts as the solid, a must-stay region or a hole; put supports and loads on their curved faces
 - Supports, forces, pressure, torque, gravity, spin; several load cases
 - Stress, strain, deflection, safety factor and load paths, live on the graphics card
 - Topology optimization: stiffest or lightest, stress limits, bone-like infill, printing without supports, with an honest converged / stopped / impossible verdict
 - Verify: the smooth final shape analysed on a curved tetrahedral mesh with an error estimate
-- Virtual tests: tension, compression, hanging, spinning, buckling, fatigue, crack prediction, drops onto a floor, Charpy, Izod and pulling to failure, each with its assumptions and warnings; impacts run on the graphics card
-- Exports: STL, OBJ, DXF outlines, an ISO 128 drawing sheet (three first-angle views, hidden lines, dimensions, title block), CSV, and reports as PDF (typeset inside the app) or HTML
+- Virtual tests: tension, compression, hanging, spinning, buckling, fatigue, crack prediction, drops onto a floor, Charpy and Izod (standard bar or your own part) and pulling to failure, each with its assumptions and warnings; impacts and pulling to failure run on the graphics card
+- Exports: STL, OBJ, DXF outlines, an ISO 128 drawing sheet (three first-angle views, hidden lines, section A-A, hole and overall dimensions, title block), CSV, and reports as PDF (typeset inside the app) or HTML
 - Four themes (CRT, CRT Console, Azure, White Paper); your own themes reload while the app runs
-- Panels dock left or right, float, or slide in as drawers on small windows; the interface scales with the window; a Low power mode for older laptops
+- Panels dock left or right, float, open in their own windows, or slide in as drawers on small windows; the interface scales with the window; a Low power mode for older laptops
 
 Results are study-grade estimates. They are not certification for safety-critical parts.
 
 ## Not done yet
 
-- Test to Failure on the graphics card (it still runs on the processor)
-- Charpy and Izod on the drawn part (they use the standard specimens)
-- Supports and loads placed on curved faces of an imported part (they are boxes through the depth)
-- Detail dimensions and section views on drawings (only overall dimensions now)
-- Panels as separate system windows (floating panels stay inside the app)
+- Faces of imported parts are picked from the front only
+- Drawings dimension round holes and overall sizes only; the section shows the cut face, not the edges behind it
+- Anisotropic materials (printed PLA, bone), self-contact while crushing
 
 ## Find your way around
 
@@ -45,7 +43,7 @@ Results are study-grade estimates. They are not certification for safety-critica
 |---|---|
 | How to use it | [docs/getting-started.md](docs/getting-started.md) |
 | Full design | [docs/superpowers/specs](docs/superpowers/specs/2026-12-01-toposimlite-design.md) |
-| Speed and accuracy measurements | [stage 1](docs/results/stage-1.md), [stage 2](docs/results/stage-2.md), [stage 3](docs/results/stage-3.md), [stage 4](docs/results/stage-4.md), [stage 5](docs/results/stage-5.md), [stage 6](docs/results/stage-6.md), [stage 7](docs/results/stage-7.md) |
+| Speed and accuracy measurements | [stage 1](docs/results/stage-1.md), [stage 2](docs/results/stage-2.md), [stage 3](docs/results/stage-3.md), [stage 4](docs/results/stage-4.md), [stage 5](docs/results/stage-5.md), [stage 6](docs/results/stage-6.md), [stage 7](docs/results/stage-7.md), [stage 8](docs/results/stage-8.md) |
 | What comes next | [ROADMAP.md](ROADMAP.md) |
 | What changed | [CHANGELOG.md](CHANGELOG.md) |
 | Suggest an idea or report a bug | Issues tab, New issue |

@@ -416,8 +416,15 @@ mod tests {
             back.steps.window[0].is_nan(),
             "an unplaced window stays unplaced"
         );
-        // A panel in its own window takes no room in the main one.
+        // A panel in its own window takes no room in the main one: at 1024 points the steps
+        // keep their full width, where two docked panels would have to shrink.
         assert!(arrange(&back, 1920.0).fit(Pane::Results).is_none());
+        let mut one = Layout::default();
+        one.results.place = Place::Window;
+        assert_eq!(
+            arrange(&one, 1024.0).fit(Pane::Steps),
+            Some(Fit::Docked(370.0))
+        );
         let old = serde_json::json!({"left": false, "right": true, "left_width": 300.0, "right_width": 9000.0});
         let l = Layout::from_json(&old);
         assert!(!l.steps.shown && l.results.shown);
