@@ -1,0 +1,998 @@
+//! Explicit dynamics on four-node tetrahedra, for impacts, pendulum tests and breaking.
+//!
+//! Central differences with lumped masses. Each element follows its own rotation (polar
+//! decomposition of the deformation gradient) and finds its stress in the rotated frame with the
+//! J2 law of `plastic`, so a part that only spins carries no stress. Volume change is averaged
+//! over the elements around each corner (Bonet and Burton 1998), so the volume-keeping plastic
+//! flow does not lock the four-node elements. Damage after the strain at break is regularised by
+//! the fracture energy, so the energy used to break does not depend on the element size.
+use super::fem::Sym;
+use super::mesh::TetMesh;
+use super::plastic::{Law, Point};
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+type V3 = [f64; 3];
+type M3 = [[f64; 3]; 3];
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+fn mul(a: &M3, b: &M3) -> M3 {
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
+}
+fn transpose(a: &M3) -> M3 {
+    std::array::from_fn(|i| std::array::from_fn(|j| a[j][i]))
+}
+fn det(a: &M3) -> f64 {
+    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+}
+fn inverse(a: &M3) -> M3 {
+    let d = det(a);
+    let c = |i: usize, j: usize| {
+        let (r0, r1) = ((i + 1) % 3, (i + 2) % 3);
+        let (c0, c1) = ((j + 1) % 3, (j + 2) % 3);
+        a[r0][c0] * a[r1][c1] - a[r0][c1] * a[r1][c0]
+    };
+    // Adjugate over determinant: inverse[i][j] = cofactor[j][i] / d.
+    std::array::from_fn(|i| std::array::from_fn(|j| c(j, i) / d))
+}
+
+/// Rotation of the polar decomposition `F = R U`, by Higham's iteration.
+pub fn rotation(f: &M3) -> M3 {
+    let mut r = *f;
+    for _ in 0..30 {
+        let it = transpose(&inverse(&r));
+        let next: M3 = std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (r[i][j] + it[i][j])));
+        let change: f64 = (0..3)
+            .flat_map(|i| (0..3).map(move |j| (i, j)))
+            .map(|(i, j)| (next[i][j] - r[i][j]).abs())
+            .fold(0.0, f64::max);
+        r = next;
+        if change < 1e-13 {
+            break;
+        }
+    }
+    r
+}
+
+/// Fracture data: damage starts at `start` (equivalent plastic strain) and the element breaks
+/// after using `energy` per unit crack area.
+#[derive(Clone, Copy, Debug)]
+pub struct Fracture {
+    pub start: f64,
+    pub energy: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stuff {
+    pub law: Law,
+    pub density: f64,
+    /// Johnson-Cook rate term: C and reference plastic strain rate.
+    pub rate: Option<(f64, f64)>,
+    pub fracture: Option<Fracture>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Shape {
+    /// Solid below the plane: `normal` points out of the solid, towards the part.
+    Plane { point: V3, normal: V3 },
+    /// Infinitely long round bar.
+    Cylinder { point: V3, axis: V3, radius: f64 },
+}
+
+#[derive(Clone, Debug)]
+pub struct Rigid {
+    pub name: String,
+    pub shape: Shape,
+    /// How far it has moved since the start.
+    pub moved: V3,
+    pub velocity: V3,
+    /// None: moves at its velocity whatever pushes on it.
+    pub mass: Option<f64>,
+    pub friction: f64,
+    /// Force the part puts on it now.
+    pub force: V3,
+}
+
+impl Rigid {
+    /// Signed distance from the surface (negative inside) and the outward normal there.
+    fn gap(&self, x: V3) -> (f64, V3) {
+        match self.shape {
+            Shape::Plane { point, normal } => {
+                let p = [
+                    point[0] + self.moved[0],
+                    point[1] + self.moved[1],
+                    point[2] + self.moved[2],
+                ];
+                (dot(sub(x, p), normal), normal)
+            }
+            Shape::Cylinder {
+                point,
+                axis,
+                radius,
+            } => {
+                let p = [
+                    point[0] + self.moved[0],
+                    point[1] + self.moved[1],
+                    point[2] + self.moved[2],
+                ];
+                let d = sub(x, p);
+                let along = dot(d, axis);
+                let r = [
+                    d[0] - along * axis[0],
+                    d[1] - along * axis[1],
+                    d[2] - along * axis[2],
+                ];
+                let l = norm(r).max(1e-300);
+                (l - radius, r.map(|v| v / l))
+            }
+        }
+    }
+}
+
+/// Energies at one moment, J.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Energy {
+    pub kinetic: f64,
+    /// Work of the internal forces: elastic, plastic and damage together.
+    pub internal: f64,
+    pub plastic: f64,
+    pub damage: f64,
+    /// Work done on the part by contacts (including friction and contact damping).
+    pub contact: f64,
+    /// Work done on the part by gravity and by held points.
+    pub external: f64,
+    /// Kinetic energy of rigid bodies with mass.
+    pub rigid: f64,
+    /// Elastic energy stored in the material now, from its own stresses and strains.
+    pub elastic: f64,
+}
+
+impl Energy {
+    /// Share of the energy that the balance cannot account for.
+    /// The material's own energies (stored elastic, spent in plastic flow and in breaking) are
+    /// compared with the work put in, so a run that blows up shows here.
+    pub fn unexplained(&self, start: &Energy) -> f64 {
+        let put_in = start.kinetic + self.contact + self.external;
+        let now = self.kinetic + self.elastic + self.plastic + self.damage;
+        let size = start
+            .kinetic
+            .max(self.elastic + self.plastic + self.damage)
+            .max(self.kinetic)
+            .max(self.contact.abs())
+            .max(self.external.abs())
+            .max(1e-300);
+        (now - put_in).abs() / size
+    }
+}
+
+pub struct Explicit {
+    pub x0: Vec<V3>,
+    pub tets: Vec<[u32; 4]>,
+    pub stuff: Stuff,
+    pub u: Vec<V3>,
+    /// Velocity at the last half step.
+    pub v: Vec<V3>,
+    pub mass: Vec<f64>,
+    /// Extra mass given to the smallest elements so the step can stay usable.
+    pub added_mass: f64,
+    pub dt: f64,
+    pub time: f64,
+    pub gravity: V3,
+    /// Points moved at a set velocity: (node, velocity), applied to all three directions.
+    pub held: Vec<(usize, V3)>,
+    pub rigid: Vec<Rigid>,
+    pub points: Vec<Point>,
+    pub damage: Vec<f64>,
+    pub alive: Vec<bool>,
+    /// Plastic strain rate of each element at the last step.
+    rate: Vec<f64>,
+    volume: Vec<f64>,
+    /// Inverse of the reference edge matrix.
+    inverse: Vec<M3>,
+    size: Vec<f64>,
+    /// Elements around each node: (element, corner).
+    around: Vec<Vec<(u32, u8)>>,
+    surface: Vec<usize>,
+    force: Vec<V3>,
+    contact_force: Vec<V3>,
+    pub energy: Energy,
+    pub stress: Vec<Sym>,
+    /// Damage dissipation rate needs the flow stress at damage start.
+    damage_stress: Vec<f64>,
+    contact_stiffness: Vec<f64>,
+    /// Force each held point needed at the last step, for the work it does.
+    held_need: Vec<V3>,
+    /// Wave speed of each element, slowed by any extra mass.
+    speed: Vec<f64>,
+    /// Step at the start.
+    pub dt0: f64,
+    /// Elastic energy of each element at the last step.
+    last_elastic: Vec<f64>,
+    /// Elements removed because they were crushed or turned inside out.
+    pub eroded: usize,
+    /// A point moved faster than any real test could make it: the run went unstable.
+    pub blew_up: bool,
+}
+
+/// What one element found in a step.
+struct Element {
+    stress: Sym,
+    point: Point,
+    damage: f64,
+    rate: f64,
+    start: f64,
+    forces: [V3; 4],
+    plastic: f64,
+    /// Energy spent by damage this step.
+    broke: f64,
+    elastic: f64,
+    step: f64,
+    /// Removed for distortion.
+    crushed: bool,
+    alive: bool,
+}
+
+impl Explicit {
+    pub fn new(mesh: &TetMesh, stuff: Stuff) -> Self {
+        let x0 = mesh.points.clone();
+        let tets = mesh.tets.clone();
+        let n = x0.len();
+        let ne = tets.len();
+        let law = &stuff.law;
+        let lambda = law.e * law.nu / ((1.0 + law.nu) * (1.0 - 2.0 * law.nu));
+        let mu = law.e / (2.0 * (1.0 + law.nu));
+        let wave = ((lambda + 2.0 * mu) / stuff.density).sqrt();
+        let mut volume = vec![0.0; ne];
+        let mut inverse = vec![[[0.0; 3]; 3]; ne];
+        let mut size = vec![0.0; ne];
+        let mut steps = vec![0.0; ne];
+        for (e, t) in tets.iter().enumerate() {
+            let p = t.map(|i| x0[i as usize]);
+            let dm: M3 = std::array::from_fn(|r| std::array::from_fn(|c| p[c + 1][r] - p[0][r]));
+            volume[e] = det(&dm) / 6.0;
+            inverse[e] = inverse_of(&dm);
+            // Smallest height: three volumes over the largest face.
+            let faces = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
+            let biggest = faces
+                .iter()
+                .map(|f| 0.5 * norm(cross(sub(p[f[1]], p[f[0]]), sub(p[f[2]], p[f[0]]))))
+                .fold(0.0, f64::max);
+            let height = 3.0 * volume[e] / biggest.max(1e-300);
+            size[e] = volume[e].abs().cbrt();
+            steps[e] = height / wave;
+        }
+        // The step: 0.8 of the smallest stable step, but not below 0.8 of the step of the
+        // element at the half-percent mark; smaller elements get extra mass instead.
+        let mut sorted = steps.clone();
+        sorted.sort_by(f64::total_cmp);
+        let floor = sorted[(ne / 200).min(ne - 1)];
+        let dt = 0.8 * floor;
+        let mut mass = vec![0.0; n];
+        let mut added = 0.0;
+        let mut speed = vec![wave; ne];
+        for (e, t) in tets.iter().enumerate() {
+            let m = stuff.density * volume[e];
+            let scale = if steps[e] < floor {
+                (floor / steps[e]).powi(2)
+            } else {
+                1.0
+            };
+            speed[e] = wave / scale.sqrt();
+            added += m * (scale - 1.0);
+            for i in t {
+                mass[*i as usize] += 0.25 * m * scale;
+            }
+        }
+        let mut around = vec![vec![]; n];
+        for (e, t) in tets.iter().enumerate() {
+            for (k, i) in t.iter().enumerate() {
+                around[*i as usize].push((e as u32, k as u8));
+            }
+        }
+        let mut area = vec![0.0; n];
+        for (_, f) in mesh.boundary() {
+            let p = f.map(|i| x0[i as usize]);
+            let a = 0.5 * norm(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+            for i in f {
+                area[i as usize] += a / 3.0;
+            }
+        }
+        let surface: Vec<usize> = (0..n).filter(|i| area[*i] > 0.0).collect();
+        // Stiff enough to keep the part out, soft enough to stay stable with this step.
+        let contact_stiffness = surface.iter().map(|i| 0.2 * mass[*i] / (dt * dt)).collect();
+        Self {
+            u: vec![[0.0; 3]; n],
+            v: vec![[0.0; 3]; n],
+            force: vec![[0.0; 3]; n],
+            contact_force: vec![[0.0; 3]; n],
+            points: vec![Point::default(); ne],
+            damage: vec![0.0; ne],
+            alive: vec![true; ne],
+            rate: vec![0.0; ne],
+            stress: vec![[0.0; 6]; ne],
+            damage_stress: vec![0.0; ne],
+            added_mass: added,
+            dt,
+            time: 0.0,
+            gravity: [0.0; 3],
+            held: vec![],
+            rigid: vec![],
+            energy: Energy::default(),
+            x0,
+            tets,
+            stuff,
+            mass,
+            volume,
+            inverse,
+            size,
+            around,
+            surface,
+            contact_stiffness,
+            held_need: vec![],
+            speed,
+            dt0: dt,
+            last_elastic: vec![0.0; ne],
+            eroded: 0,
+            blew_up: false,
+        }
+    }
+
+    pub fn total_mass(&self) -> f64 {
+        self.volume.iter().sum::<f64>() * self.stuff.density
+    }
+
+    pub fn position(&self, i: usize) -> V3 {
+        let (x, u) = (self.x0[i], self.u[i]);
+        [x[0] + u[0], x[1] + u[1], x[2] + u[2]]
+    }
+
+    /// Gives every node the same starting velocity.
+    pub fn set_velocity(&mut self, v: V3) {
+        self.v.iter_mut().for_each(|x| *x = v);
+        self.energy.kinetic = self.kinetic();
+    }
+
+    pub fn kinetic(&self) -> f64 {
+        self.v
+            .par_iter()
+            .zip(&self.mass)
+            .map(|(v, m)| 0.5 * m * dot(*v, *v))
+            .sum()
+    }
+
+    /// Internal forces at the current displacement; updates stress, damage and element state,
+    /// removes elements too distorted to go on, and returns the largest stable step now.
+    fn internal(&mut self) -> f64 {
+        let ne = self.tets.len();
+        let n = self.x0.len();
+        let dt = self.dt;
+        // Deformation, its rotation and the strain in the rotated frame, per element.
+        let kin: Vec<(M3, f64, M3, Sym)> = (0..ne)
+            .into_par_iter()
+            .map(|e| {
+                let t = self.tets[e];
+                let p = t.map(|i| self.position(i as usize));
+                let ds: M3 =
+                    std::array::from_fn(|r| std::array::from_fn(|c| p[c + 1][r] - p[0][r]));
+                let f = mul(&ds, &self.inverse[e]);
+                let j = det(&f);
+                let r = if self.alive[e] && j > 0.0 {
+                    rotation(&f)
+                } else {
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+                };
+                let u = mul(&transpose(&r), &f);
+                let strain: Sym = [
+                    u[0][0] - 1.0,
+                    u[1][1] - 1.0,
+                    u[2][2] - 1.0,
+                    u[0][1] + u[1][0],
+                    u[1][2] + u[2][1],
+                    u[0][2] + u[2][0],
+                ];
+                (f, j, r, strain)
+            })
+            .collect();
+        // Average nodal pressure (Bonet and Burton 1998): each corner carries the mean volume
+        // change of the living elements around it, weighted by volume, and each element takes
+        // the mean pressure of its four corners. That keeps the forces the exact derivative of
+        // the stored energy, so they cannot feed energy in, and stops the four-node elements
+        // locking under volume-keeping plastic flow.
+        let (nodal, weight): (Vec<f64>, Vec<f64>) = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let (mut s, mut w) = (0.0, 0.0);
+                for (e, _) in &self.around[i] {
+                    let e = *e as usize;
+                    if self.alive[e] {
+                        let st = &kin[e].3;
+                        s += self.volume[e] * (st[0] + st[1] + st[2]);
+                        w += self.volume[e];
+                    }
+                }
+                if w > 0.0 {
+                    (s / w, 0.25 * w)
+                } else {
+                    (0.0, 0.0)
+                }
+            })
+            .unzip();
+        let bulk = self.stuff.law.e / (3.0 * (1.0 - 2.0 * self.stuff.law.nu));
+        let stuff = &self.stuff;
+        let floor = 0.25 * self.dt0;
+        let out: Vec<Element> = (0..ne)
+            .into_par_iter()
+            .map(|e| {
+                let t = self.tets[e];
+                let dead = Element {
+                    stress: [0.0; 6],
+                    point: self.points[e],
+                    damage: self.damage[e],
+                    rate: 0.0,
+                    start: self.damage_stress[e],
+                    forces: [[0.0; 3]; 4],
+                    plastic: 0.0,
+                    broke: 0.0,
+                    elastic: 0.0,
+                    step: f64::INFINITY,
+                    crushed: false,
+                    alive: false,
+                };
+                if !self.alive[e] {
+                    return dead;
+                }
+                let (_, j, r, strain) = kin[e];
+                // The current smallest height decides this element's stable step.
+                let p = t.map(|i| self.position(i as usize));
+                let faces = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
+                let biggest = faces
+                    .iter()
+                    .map(|q| 0.5 * norm(cross(sub(p[q[1]], p[q[0]]), sub(p[q[2]], p[q[0]]))))
+                    .fold(0.0, f64::max);
+                let height = 3.0 * j * self.volume[e] / biggest.max(1e-300);
+                let step = 0.8 * height / self.speed[e];
+                if j <= 0.0 || step < floor {
+                    // Crushed or turned inside out: it takes no further part.
+                    return Element {
+                        crushed: true,
+                        ..dead
+                    };
+                }
+                let scale = match stuff.rate {
+                    Some((c, reference)) => 1.0 + c * (self.rate[e] / reference).max(1.0).ln(),
+                    None => 1.0,
+                };
+                let old = self.points[e];
+                let resp = stuff.law.respond_scaled(&strain, &old, false, scale);
+                let dp = resp.state.p - old.p;
+                // Shape-changing elastic energy density; the volume part is kept at the corners.
+                let own = strain[0] + strain[1] + strain[2];
+                let psi: f64 = (0..6)
+                    .map(|i| 0.5 * resp.stress[i] * (strain[i] - resp.state.plastic[i]))
+                    .sum::<f64>()
+                    - 0.5 * bulk * own * own;
+                let mut d = self.damage[e];
+                let mut start = self.damage_stress[e];
+                if let Some(fr) = stuff.fracture {
+                    if resp.state.p >= fr.start {
+                        if start == 0.0 {
+                            start = scale * stuff.law.flow.flow(fr.start);
+                        }
+                        // Opening, at full flow stress, that uses up the fracture energy.
+                        let reach = fr.energy / start.max(1.0);
+                        let opened = self.size[e] * (resp.state.p - fr.start);
+                        d = (opened / reach).clamp(d, 1.0);
+                    }
+                }
+                let vol = self.volume[e];
+                // No softening: four-node elements that soften gather all the strain and get
+                // crushed. The element keeps its strength until the opening has used the
+                // fracture energy, then it is removed (its stored energy counts as breaking).
+                let broke = 0.0;
+                // Work spent in plastic flow: stress times the plastic strain increment, exactly
+                // as the return mapping made it.
+                let plastic = (0..6)
+                    .map(|i| resp.stress[i] * (resp.state.plastic[i] - old.plastic[i]))
+                    .sum::<f64>()
+                    * vol;
+                let mut s = resp.stress;
+                let mean = (s[0] + s[1] + s[2]) / 3.0;
+                let shared = bulk * t.iter().map(|i| nodal[*i as usize]).sum::<f64>() / 4.0;
+                for v in s.iter_mut().take(3) {
+                    *v += shared - mean;
+                }
+                // Forces in the rotated frame from the reference gradients, then rotated back.
+                let inv = &self.inverse[e];
+                let g0 = [
+                    -(inv[0][0] + inv[1][0] + inv[2][0]),
+                    -(inv[0][1] + inv[1][1] + inv[2][1]),
+                    -(inv[0][2] + inv[1][2] + inv[2][2]),
+                ];
+                let g = [g0, inv[0], inv[1], inv[2]];
+                let sigma: M3 = [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]];
+                let forces: [V3; 4] = std::array::from_fn(|a| {
+                    let local: V3 = std::array::from_fn(|i| -vol * dot(sigma[i], g[a]));
+                    std::array::from_fn(|i| dot(r[i], local))
+                });
+                Element {
+                    stress: s,
+                    point: resp.state,
+                    damage: d,
+                    rate: dp / dt,
+                    start,
+                    forces,
+                    plastic,
+                    broke,
+                    elastic: psi * vol,
+                    step,
+                    crushed: false,
+                    alive: d < 1.0,
+                }
+            })
+            .collect();
+        let mut step = f64::INFINITY;
+        let (mut plastic, mut broke) = (0.0, 0.0);
+        let mut pushing = vec![true; ne];
+        for (e, o) in out.iter().enumerate() {
+            if !self.alive[e] {
+                pushing[e] = false;
+                continue;
+            }
+            if o.crushed {
+                // Removed for distortion: its stored energy leaves with it.
+                self.eroded += 1;
+                broke += self.last_elastic[e];
+                self.last_elastic[e] = 0.0;
+                self.alive[e] = false;
+                pushing[e] = false;
+                continue;
+            }
+            self.stress[e] = o.stress;
+            self.points[e] = o.point;
+            self.damage[e] = o.damage;
+            self.rate[e] = o.rate;
+            self.damage_stress[e] = o.start;
+            plastic += o.plastic;
+            broke += o.broke;
+            self.last_elastic[e] = o.elastic;
+            if o.alive {
+                step = step.min(o.step);
+            } else {
+                // Broken through: what it still held is spent in the break.
+                broke += o.elastic;
+                self.last_elastic[e] = 0.0;
+                self.alive[e] = false;
+            }
+        }
+        self.energy.plastic += plastic;
+        self.energy.damage += broke;
+        let volume_energy: f64 = nodal
+            .iter()
+            .zip(&weight)
+            .map(|(v, w)| 0.5 * bulk * v * v * w)
+            .sum();
+        self.energy.elastic = self.last_elastic.iter().sum::<f64>() + volume_energy;
+        let around = &self.around;
+        self.force = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let mut f = [0.0; 3];
+                for (e, k) in &around[i] {
+                    if !pushing[*e as usize] {
+                        continue;
+                    }
+                    let g = out[*e as usize].forces[*k as usize];
+                    for a in 0..3 {
+                        f[a] += g[a];
+                    }
+                }
+                f
+            })
+            .collect();
+        step
+    }
+
+    /// Contact forces on the surface nodes, and their reaction on the rigid bodies.
+    fn contacts(&mut self) {
+        for c in self.contact_force.iter_mut() {
+            *c = [0.0; 3];
+        }
+        let me = &*self;
+        let rigid = &me.rigid;
+        let found: Vec<(usize, V3, usize)> = self
+            .surface
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(s, &i)| {
+                let x = me.position(i);
+                let v = me.v[i];
+                let k = me.contact_stiffness[s];
+                let m = me.mass[i];
+                rigid.iter().enumerate().filter_map(move |(b, body)| {
+                    let (gap, n) = body.gap(x);
+                    if gap >= 0.0 {
+                        return None;
+                    }
+                    let rel = sub(v, body.velocity);
+                    let vn = dot(rel, n);
+                    // Penalty with a little damping against chatter.
+                    let damping = 0.2 * (k * m).sqrt();
+                    let fn_ = (-k * gap - damping * vn).max(0.0);
+                    let vt = [rel[0] - vn * n[0], rel[1] - vn * n[1], rel[2] - vn * n[2]];
+                    let st = norm(vt);
+                    let ft = if st > 1e-12 {
+                        let limit = body.friction * fn_;
+                        // Sticks below a small slip speed, slides above it.
+                        let soft = (m * st / me.dt).min(limit);
+                        vt.map(|x| -soft * x / st)
+                    } else {
+                        [0.0; 3]
+                    };
+                    let f = [fn_ * n[0] + ft[0], fn_ * n[1] + ft[1], fn_ * n[2] + ft[2]];
+                    Some((i, f, b))
+                })
+            })
+            .collect();
+        for r in self.rigid.iter_mut() {
+            r.force = [0.0; 3];
+        }
+        for (i, f, b) in found {
+            for a in 0..3 {
+                self.contact_force[i][a] += f[a];
+                self.rigid[b].force[a] -= f[a];
+            }
+        }
+    }
+
+    /// Force the supports must give the held `nodes` along `axis`, N.
+    pub fn reaction(&self, nodes: &[usize], axis: usize) -> f64 {
+        nodes
+            .iter()
+            .map(|i| -(self.force[*i][axis] + self.contact_force[*i][axis]))
+            .sum()
+    }
+
+    /// One step of central differences, with the step size following the elements as they
+    /// deform.
+    pub fn step(&mut self) {
+        let n = self.x0.len();
+        let dt = self.dt;
+        let old_force = self.force.clone();
+        let old_contact = self.contact_force.clone();
+        let old_u = self.u.clone();
+        // Move: u(n+1) = u(n) + dt v(n+1/2).
+        for (u, v) in self.u.iter_mut().zip(&self.v) {
+            for a in 0..3 {
+                u[a] += dt * v[a];
+            }
+        }
+        for r in self.rigid.iter_mut() {
+            for a in 0..3 {
+                r.moved[a] += dt * r.velocity[a];
+            }
+        }
+        self.time += dt;
+        let stable = self.internal();
+        self.contacts();
+        let next = self.dt0.min(stable);
+        // Work over the move, by the trapezoid rule.
+        let du: Vec<V3> = (0..n).map(|i| sub(self.u[i], old_u[i])).collect();
+        let work = |a: &[V3], b: &[V3]| -> f64 {
+            (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    0.5 * dot(
+                        [a[i][0] + b[i][0], a[i][1] + b[i][1], a[i][2] + b[i][2]],
+                        du[i],
+                    )
+                })
+                .sum()
+        };
+        self.energy.internal -= work(&old_force, &self.force);
+        self.energy.contact += work(&old_contact, &self.contact_force);
+        let g = self.gravity;
+        self.energy.external += (0..n).map(|i| self.mass[i] * dot(g, du[i])).sum::<f64>();
+        // Accelerate over the mean of the two half steps around this moment.
+        let h = 0.5 * (dt + next);
+        let held: std::collections::HashMap<usize, V3> = self.held.iter().copied().collect();
+        let v_old = self.v.clone();
+        for i in 0..n {
+            if let Some(hv) = held.get(&i) {
+                self.v[i] = *hv;
+                continue;
+            }
+            let m = self.mass[i].max(1e-300);
+            for a in 0..3 {
+                self.v[i][a] += h * ((self.force[i][a] + self.contact_force[i][a]) / m + g[a]);
+            }
+        }
+        // Work by held points: what their supports had to push to keep them moving, by the
+        // same trapezoid rule as the other forces.
+        if self.held_need.len() != self.held.len() {
+            self.held_need = vec![[0.0; 3]; self.held.len()];
+        }
+        let mut held_work = 0.0;
+        for (k, (i, hv)) in self.held.iter().enumerate() {
+            let m = self.mass[*i];
+            for a in 0..3 {
+                let need = m * (hv[a] - v_old[*i][a]) / h
+                    - self.force[*i][a]
+                    - self.contact_force[*i][a]
+                    - m * g[a];
+                held_work += 0.5 * (need + self.held_need[k][a]) * du[*i][a];
+                self.held_need[k][a] = need;
+            }
+        }
+        self.energy.external += held_work;
+        for r in self.rigid.iter_mut() {
+            if let Some(m) = r.mass {
+                for a in 0..3 {
+                    r.velocity[a] += h * r.force[a] / m;
+                }
+            }
+        }
+        self.dt = next;
+        let fastest = self
+            .v
+            .par_iter()
+            .map(|v| dot(*v, *v))
+            .reduce(|| 0.0, f64::max)
+            .sqrt();
+        let slowest_wave = self.speed.iter().copied().fold(f64::INFINITY, f64::min);
+        if fastest > 0.1 * slowest_wave {
+            self.blew_up = true;
+        }
+        self.energy.kinetic = self.kinetic();
+        self.energy.rigid = self
+            .rigid
+            .iter()
+            .filter_map(|r| r.mass.map(|m| 0.5 * m * dot(r.velocity, r.velocity)))
+            .sum();
+    }
+
+    /// Runs until `done` says so or `limit` seconds of model time pass.
+    pub fn run(
+        &mut self,
+        limit: f64,
+        cancel: &AtomicBool,
+        mut each: impl FnMut(&Explicit) -> bool,
+    ) -> bool {
+        while self.time < limit {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            self.step();
+            if self.blew_up || each(self) {
+                break;
+            }
+        }
+        true
+    }
+
+    /// Living elements as a mesh, for drawing.
+    pub fn living(&self) -> TetMesh {
+        TetMesh {
+            points: (0..self.x0.len()).map(|i| self.position(i)).collect(),
+            tets: self
+                .tets
+                .iter()
+                .zip(&self.alive)
+                .filter(|(_, a)| **a)
+                .map(|(t, _)| *t)
+                .collect(),
+            spacing: 0.0,
+        }
+    }
+
+    pub fn broken(&self) -> usize {
+        self.alive.iter().filter(|a| !**a).count()
+    }
+}
+
+fn inverse_of(m: &M3) -> M3 {
+    inverse(m)
+}
+
+/// Von Mises stress of a stress vector (xx, yy, zz, xy, yz, xz).
+pub fn von_mises(s: &Sym) -> f64 {
+    let d = (s[0] - s[1]).powi(2) + (s[1] - s[2]).powi(2) + (s[2] - s[0]).powi(2);
+    (0.5 * d + 3.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tet::mesh::fill;
+    use topo_core::material::Hardening;
+
+    fn block(size: V3, h: f64) -> TetMesh {
+        let f = move |x: V3| {
+            (0..3)
+                .map(|a| x[a].min(size[a] - x[a]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        fill([0.0; 3], size, h, &f)
+    }
+    fn steel(nu: f64, yield_: f64) -> Stuff {
+        Stuff {
+            law: Law {
+                e: 200e9,
+                nu,
+                flow: Hardening {
+                    a: yield_,
+                    b: 0.3 * yield_,
+                    n: 0.3,
+                    source: String::new(),
+                    temperature: 20.0,
+                },
+                ratio: 1.0,
+            },
+            density: 7800.0,
+            rate: None,
+            fracture: None,
+        }
+    }
+
+    #[test]
+    fn polar_rotation_of_a_stretched_turn() {
+        let (c, s) = (0.6f64, 0.8f64);
+        let r: M3 = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+        let u: M3 = [[1.1, 0.05, 0.0], [0.05, 0.95, 0.02], [0.0, 0.02, 1.02]];
+        let got = rotation(&mul(&r, &u));
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((got[i][j] - r[i][j]).abs() < 1e-10, "{got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn spinning_part_carries_no_stress() {
+        // Half a radian at 100 rad/s; centripetal stress is only about 0.1 MPa.
+        let m = block([0.1, 0.05, 0.05], 0.0125);
+        let mut x = Explicit::new(&m, steel(0.3, 250e6));
+        let c = [0.05, 0.025, 0.025];
+        for i in 0..x.x0.len() {
+            let d = sub(x.x0[i], c);
+            x.v[i] = [-100.0 * d[1], 100.0 * d[0], 0.0];
+        }
+        let start = x.kinetic();
+        x.energy.kinetic = start;
+        let begin = x.energy;
+        x.run(0.005, &AtomicBool::new(false), |_| false);
+        let top = x.stress.iter().map(von_mises).fold(0.0, f64::max);
+        assert!(top < 3e6, "{top}");
+        assert!(x.energy.unexplained(&begin) < 0.01, "{:?}", x.energy);
+    }
+
+    #[test]
+    fn bar_hitting_a_wall_rebounds_with_the_wave_speed() {
+        // One-dimensional theory: contact lasts 2 L / c and the mean force is rho c A v.
+        let (l, w) = (0.2, 0.02);
+        let m = block([l, w, w], 0.005);
+        let mut x = Explicit::new(&m, steel(0.0, 1e12));
+        x.rigid.push(Rigid {
+            name: "wall".into(),
+            shape: Shape::Plane {
+                point: [-1e-6, 0.0, 0.0],
+                normal: [1.0, 0.0, 0.0],
+            },
+            moved: [0.0; 3],
+            velocity: [0.0; 3],
+            mass: None,
+            friction: 0.0,
+            force: [0.0; 3],
+        });
+        x.set_velocity([-1.0, 0.0, 0.0]);
+        let begin = x.energy;
+        let c = (200e9f64 / 7800.0).sqrt();
+        let (mut first, mut last) = (None, 0.0);
+        x.run(4.0 * l / c, &AtomicBool::new(false), |x| {
+            if x.rigid[0].force[0].abs() > 0.0 {
+                first.get_or_insert(x.time);
+                last = x.time;
+            }
+            false
+        });
+        let duration = last - first.unwrap();
+        assert!((duration / (2.0 * l / c) - 1.0).abs() < 0.1, "{duration}");
+        let p: f64 = (0..x.x0.len()).map(|i| x.mass[i] * x.v[i][0]).sum::<f64>() / x.total_mass();
+        assert!((p - 1.0).abs() < 0.05, "rebound {p}");
+        assert!(x.energy.unexplained(&begin) < 0.03, "{:?}", x.energy);
+    }
+
+    #[test]
+    fn slowly_pulled_bar_follows_the_flow_curve() {
+        let (l, w) = (0.1, 0.02);
+        let m = block([l, w, w], 0.005);
+        let stuff = steel(0.3, 250e6);
+        let flow = stuff.law.flow.clone();
+        let mut x = Explicit::new(&m, stuff);
+        let right: Vec<usize> = (0..x.x0.len()).filter(|i| x.x0[*i][0] > l - 1e-9).collect();
+        let left: Vec<usize> = (0..x.x0.len()).filter(|i| x.x0[*i][0] < 1e-9).collect();
+        for i in &left {
+            x.held.push((*i, [0.0; 3]));
+        }
+        for i in &right {
+            x.held.push((*i, [1.0, 0.0, 0.0]));
+        }
+        // 2 % stretch over 2 ms: about a hundred trips of the wave along the bar.
+        x.run(0.002, &AtomicBool::new(false), |_| false);
+        let stress = x.reaction(&right, 0) / (w * w);
+        let p = x.points.iter().map(|p| p.p).sum::<f64>() / x.points.len() as f64;
+        let want = flow.flow(p);
+        assert!((stress / want - 1.0).abs() < 0.06, "{stress} {want} at {p}");
+    }
+
+    #[test]
+    fn pulled_bar_breaks_in_its_neck_and_keeps_its_energy_balance() {
+        // A 60 mm bar with a 6 x 6 mm neck, 6 mm long, in the middle.
+        let (l, w, g, h) = (0.06, 0.01, 0.006, 0.002);
+        let boxed = |x: V3, lo: V3, hi: V3| {
+            (0..3)
+                .map(|a| (x[a] - lo[a]).min(hi[a] - x[a]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let f = move |x: V3| {
+            let left = boxed(x, [0.0; 3], [(l - g) / 2.0, w, w]);
+            let right = boxed(x, [(l + g) / 2.0, 0.0, 0.0], [l, w, w]);
+            let neck = boxed(
+                x,
+                [(l - g) / 2.0 - h, 0.002, 0.002],
+                [(l + g) / 2.0 + h, 0.008, 0.008],
+            );
+            left.max(right).max(neck)
+        };
+        let m = fill([0.0; 3], [l, w, w], h, &f);
+        let mut stuff = steel(0.3, 250e6);
+        stuff.fracture = Some(Fracture {
+            start: 0.05,
+            energy: 2e5,
+        });
+        let mut x = Explicit::new(&m, stuff);
+        let right: Vec<usize> = (0..x.x0.len()).filter(|i| x.x0[*i][0] > l - 1e-9).collect();
+        for i in (0..x.x0.len()).filter(|i| x.x0[*i][0] < 1e-9) {
+            x.held.push((i, [0.0; 3]));
+        }
+        for i in &right {
+            x.held.push((*i, [4.0, 0.0, 0.0]));
+        }
+        let begin = x.energy;
+        let mut peak = 0.0f64;
+        x.run(0.01, &AtomicBool::new(false), |x| {
+            let f = x.reaction(&right, 0);
+            peak = peak.max(f);
+            x.broken() > 0 && f < 0.02 * peak
+        });
+        assert!(!x.blew_up);
+        assert!(x.broken() > 0, "it must break");
+        for e in (0..x.tets.len()).filter(|e| !x.alive[*e]) {
+            let c = x.tets[e].iter().map(|i| x.x0[*i as usize][0]).sum::<f64>() / 4.0;
+            assert!(
+                (c - l / 2.0).abs() < g / 2.0 + h,
+                "broke outside the neck at {c}"
+            );
+        }
+        // About 5 % here: the small-strain law in the rotated frame is an approximation at the
+        // neck's 30 to 50 % strain. Runs that blow up miss by 30 % or more.
+        let miss = x.energy.unexplained(&begin);
+        assert!(miss < 0.08, "{miss} {:?}", x.energy);
+    }
+}

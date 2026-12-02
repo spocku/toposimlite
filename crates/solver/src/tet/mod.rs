@@ -2,6 +2,7 @@
 // Index loops read more clearly than iterator chains in this much linear algebra.
 #![allow(clippy::needless_range_loop, clippy::type_complexity)]
 pub mod buckle;
+pub mod explicit;
 pub mod fem;
 pub mod mesh;
 pub mod plastic;

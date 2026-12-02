@@ -44,6 +44,11 @@ impl Law {
 
     /// Stress from total strain and the state at the start of the step.
     pub fn respond(&self, strain: &Sym, old: &Point, tangent: bool) -> Response {
+        self.respond_scaled(strain, old, tangent, 1.0)
+    }
+
+    /// As `respond`, with the flow stress multiplied by `scale` (strain-rate strengthening).
+    pub fn respond_scaled(&self, strain: &Sym, old: &Point, tangent: bool, scale: f64) -> Response {
         let g = self.e / (2.0 * (1.0 + self.nu));
         let k = self.e / (3.0 * (1.0 - 2.0 * self.nu));
         let el: Sym = std::array::from_fn(|i| strain[i] - old.plastic[i]);
@@ -61,7 +66,7 @@ impl Law {
             + 2.0 * (3..6).map(|i| s[i] * s[i]).sum::<f64>();
         let q = (1.5 * norm2).sqrt();
         let (a, share) = self.cone();
-        let limit = |x: f64| share * self.flow.flow(x) - a * p;
+        let limit = |x: f64| share * scale * self.flow.flow(x) - a * p;
         if q <= limit(old.p) {
             let mut out: Sym = s;
             for v in out.iter_mut().take(3) {
@@ -84,7 +89,7 @@ impl Law {
             } else {
                 hi = d;
             }
-            let slope = -3.0 * g - share * self.flow.slope(old.p + d);
+            let slope = -3.0 * g - share * scale * self.flow.slope(old.p + d);
             let next = d - v / slope;
             let next = if next > lo && next < hi {
                 next
@@ -109,7 +114,7 @@ impl Law {
             *v += p;
         }
         let tangent = tangent.then(|| {
-            let h = share * self.flow.slope(state.p);
+            let h = share * scale * self.flow.slope(state.p);
             let n: Sym = s.map(|v| v / norm2.sqrt());
             let bar = 1.0 / (1.0 + h / (3.0 * g)) - (1.0 - theta);
             std::array::from_fn(|i| {
