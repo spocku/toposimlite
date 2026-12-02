@@ -3,6 +3,7 @@
 //! lines (ISO 128-20, line group 0.5), overall dimensions (ISO 129-1), a frame with a filing
 //! margin (ISO 5457) and a title block with the ISO 7200 fields. Written as SVG in
 //! millimetres.
+use crate::dxf::{slice, Polyline};
 use std::collections::HashMap;
 use std::fmt::Write;
 use topo_core::mesh::{Lines, Tri};
@@ -29,6 +30,97 @@ pub struct Drawing {
     pub scale_text: String,
     pub visible_segments: usize,
     pub hidden_segments: usize,
+    /// Round holes found in the section, dimensioned on the sheet.
+    pub holes: Vec<Hole>,
+}
+
+/// A round hole in the section A-A: centre from the part's left and bottom edges, and
+/// diameter, in millimetres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hole {
+    pub centre: [f64; 2],
+    pub diameter: f64,
+}
+
+fn inside(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let mut c = false;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        if (a[1] > p[1]) != (b[1] > p[1])
+            && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
+        {
+            c = !c;
+        }
+    }
+    c
+}
+
+/// Loops of a cut that lie inside another loop and are round: holes, as (loop, centre,
+/// diameter) in the cut's own units.
+pub fn round_holes(loops: &[Polyline]) -> Vec<(usize, [f64; 2], f64)> {
+    let mut out = vec![];
+    for (i, l) in loops.iter().enumerate() {
+        if !l.closed || l.points.len() < 8 {
+            continue;
+        }
+        let enclosed = loops
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != i && o.closed && inside(l.points[0], &o.points));
+        if !enclosed {
+            continue;
+        }
+        let n = l.points.len() as f64;
+        let c = [
+            l.points.iter().map(|p| p[0]).sum::<f64>() / n,
+            l.points.iter().map(|p| p[1]).sum::<f64>() / n,
+        ];
+        let r: Vec<f64> = l
+            .points
+            .iter()
+            .map(|p| (p[0] - c[0]).hypot(p[1] - c[1]))
+            .collect();
+        let mean = r.iter().sum::<f64>() / n;
+        let worst = r.iter().map(|v| (v - mean).abs()).fold(0.0, f64::max);
+        if mean > 0.0 && worst < 0.06 * mean {
+            out.push((i, c, 2.0 * mean));
+        }
+    }
+    out
+}
+
+/// Hatching for a cut face (ISO 128-50): narrow lines at 45 degrees, `spacing` apart, inside
+/// the loops by the even-odd rule, so holes stay clear. Paper coordinates.
+pub fn hatch(loops: &[Vec<[f64; 2]>], spacing: f64) -> Vec<[f64; 4]> {
+    let all = loops.iter().flatten();
+    let (lo, hi) = all.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| {
+        (l.min(p[0] + p[1]), h.max(p[0] + p[1]))
+    });
+    let mut out = vec![];
+    if !lo.is_finite() {
+        return out;
+    }
+    // Lines x + y = s; offset by half a space so they never pass through corners exactly.
+    let mut s = lo + 0.5 * spacing;
+    while s < hi {
+        let mut xs = vec![];
+        for l in loops {
+            for i in 0..l.len() {
+                let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                let (sa, sb) = (a[0] + a[1], b[0] + b[1]);
+                if (sa - s) * (sb - s) < 0.0 {
+                    let u = (s - sa) / (sb - sa);
+                    xs.push(a[0] + u * (b[0] - a[0]));
+                }
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        for pair in xs.chunks_exact(2) {
+            out.push([pair[0], s - pair[0], pair[1], s - pair[1]]);
+        }
+        s += spacing;
+    }
+    out
 }
 
 /// A view: paper right and paper up as model axes with signs, and the side the viewer is on.
@@ -86,7 +178,8 @@ const NARROW: f64 = 0.25;
 fn fits(size_mm: [f64; 3], sheet: [f64; 2], k: f64) -> bool {
     let room_w = sheet[0] - MARGIN_LEFT - MARGIN;
     let room_h = sheet[1] - 2.0 * MARGIN - BLOCK[1];
-    let w = (size_mm[0] + size_mm[2]) * k + 3.0 * GAP;
+    // Front, side and the section A-A in a row; the top view under the front.
+    let w = (2.0 * size_mm[0] + size_mm[2]) * k + 4.0 * GAP;
     let h = (size_mm[1] + size_mm[2]) * k + 3.0 * GAP;
     w <= room_w && h <= room_h
 }
@@ -596,6 +689,106 @@ pub fn drawing(points: &[[f32; 3]], tris: &[[u32; 3]], info: &TitleBlock) -> Dra
         left_at[1] - 8.0,
         &mm(size_mm[2]),
     );
+    // Section A-A through the middle of the depth, seen from the front, beside the side view.
+    let mid = 0.5 * (lo[2] + hi[2]);
+    let sec_at = [left_at[0] + d + GAP, y0];
+    let to_sec = |p: [f64; 2]| {
+        [
+            sec_at[0] + (p[0] - lo[0]) * 1e3 * k,
+            sec_at[1] + (hi[1] - p[1]) * 1e3 * k,
+        ]
+    };
+    let cut = slice(points, tris, 2, mid);
+    let paper: Vec<Vec<[f64; 2]>> = cut
+        .iter()
+        .filter(|l| l.closed)
+        .map(|l| l.points.iter().map(|p| to_sec(*p)).collect())
+        .collect();
+    for l in &paper {
+        let mut dpath = String::new();
+        for (i, p) in l.iter().enumerate() {
+            let _ = write!(
+                dpath,
+                "{}{:.2} {:.2}",
+                if i == 0 { "M" } else { "L" },
+                p[0],
+                p[1]
+            );
+        }
+        dpath.push('Z');
+        let _ = writeln!(
+            svg.s,
+            r#"<path d="{dpath}" fill="none" stroke="black" stroke-width="{WIDE}" stroke-linejoin="round"/>"#
+        );
+    }
+    let _ = writeln!(
+        svg.s,
+        r#"<path d="{}" fill="none" stroke="black" stroke-width="0.18"/>"#,
+        path(&hatch(&paper, 2.5))
+    );
+    if !paper.is_empty() {
+        svg.text(
+            [sec_at[0] + 0.5 * fw, sec_at[1] - 4.0],
+            5.0,
+            "A-A",
+            "middle",
+            false,
+        );
+        // The cutting plane on the top view: a chain line, wide at its ends, with arrows
+        // pointing the way the section is seen and its letters.
+        let y = above_at[1] + (mid - lo[2]) * 1e3 * k;
+        let (xa, xb) = (above_at[0] - 6.0, above_at[0] + fw + 6.0);
+        let _ = writeln!(
+            svg.s,
+            r#"<line x1="{xa:.2}" y1="{y:.2}" x2="{xb:.2}" y2="{y:.2}" stroke="black" stroke-width="{NARROW}" stroke-dasharray="8 1.5 1 1.5"/>"#
+        );
+        for (x, inward) in [(xa, 1.0), (xb, -1.0)] {
+            svg.line([x, y], [x + inward * 5.0, y], WIDE);
+            svg.line([x, y], [x, y - 6.0], NARROW);
+            svg.arrow([x, y - 6.0], [0.0, -1.0]);
+            svg.text([x - inward * 2.5, y - 4.0], 3.5, "A", "middle", false);
+        }
+    }
+    // Round holes in the section: centre lines, diameter, and where the centre is.
+    let mut holes = vec![];
+    for (n, (_, c, dia)) in round_holes(&cut).into_iter().take(4).enumerate() {
+        let at = to_sec(c);
+        let r = 0.5 * dia * 1e3 * k;
+        for (dx, dy) in [(1.0, 0.0), (0.0, 1.0)] {
+            let_line_chain(&mut svg, at, dx, dy, r + 2.0);
+        }
+        let lean = std::f64::consts::FRAC_1_SQRT_2;
+        let edge = [at[0] + r * lean, at[1] - r * lean];
+        let tip = [edge[0] + 6.0, edge[1] - 6.0];
+        svg.line(edge, tip, NARROW);
+        svg.arrow(edge, [-lean, lean]);
+        svg.line(tip, [tip[0] + 10.0, tip[1]], NARROW);
+        let dia_mm = dia * 1e3;
+        // Hatching stops behind the words (ISO 128-50): a white edge round the letters.
+        let _ = writeln!(
+            svg.s,
+            r#"<text x="{:.2}" y="{:.2}" font-family="Arial" font-size="3.5" stroke="white" stroke-width="1.2" paint-order="stroke">Ø{}</text>"#,
+            tip[0] + 1.0,
+            tip[1] - 1.0,
+            mm(dia_mm)
+        );
+        let off = 8.0 + 7.0 * n as f64;
+        let (left, bottom) = (sec_at[0], sec_at[1] + fh);
+        let from_left = (c[0] - lo[0]) * 1e3;
+        let from_bottom = (c[1] - lo[1]) * 1e3;
+        svg.dim_h(left, at[0], bottom, bottom + off, &mm(from_left));
+        svg.dim_v(
+            at[1],
+            bottom,
+            sec_at[0] + fw,
+            sec_at[0] + fw + off,
+            &mm(from_bottom),
+        );
+        holes.push(Hole {
+            centre: [from_left, from_bottom],
+            diameter: dia_mm,
+        });
+    }
     svg.text(
         [MARGIN_LEFT + 4.0, sheet[1] - MARGIN - BLOCK[1] - 4.0],
         3.5,
@@ -613,7 +806,20 @@ pub fn drawing(points: &[[f32; 3]], tris: &[[u32; 3]], info: &TitleBlock) -> Dra
         scale_text: scale_text.into(),
         visible_segments: nv,
         hidden_segments: nh,
+        holes,
     }
+}
+
+/// A centre line (narrow chain) through `at` along (dx, dy), `half` long each way.
+fn let_line_chain(svg: &mut Svg, at: [f64; 2], dx: f64, dy: f64, half: f64) {
+    let _ = writeln!(
+        svg.s,
+        r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="black" stroke-width="{NARROW}" stroke-dasharray="6 1 1 1"/>"#,
+        at[0] - dx * half,
+        at[1] - dy * half,
+        at[0] + dx * half,
+        at[1] + dy * half
+    );
 }
 
 #[cfg(test)]
@@ -637,7 +843,7 @@ mod tests {
         assert_eq!(choose([40.0, 20.0, 10.0]).3, "2:1");
         assert_eq!(choose([100.0, 60.0, 40.0]).3, "1:1");
         let (_, sheet, _, s) = choose([1000.0, 500.0, 300.0]);
-        assert_eq!((sheet, s), ("A3", "1:5"));
+        assert_eq!((sheet, s), ("A3", "1:10"));
         assert_eq!(mm(76.0), "76");
         assert_eq!(mm(16.04), "16");
         assert_eq!(mm(16.25), "16.3");
@@ -708,6 +914,67 @@ mod tests {
         assert!((a[0] - 0.01 * k).abs() < 1e-6 && (a[1] - 0.02 * k).abs() < 1e-6);
         let l = ext(&draw_view(&pts, &t, &lines, LEFT, d.scale, at, lo, hi));
         assert!((l[0] - 0.02 * k).abs() < 1e-6 && (l[1] - 0.04 * k).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod section {
+    use super::*;
+
+    fn circle(c: [f64; 2], r: f64, n: usize) -> Vec<[f64; 2]> {
+        (0..n)
+            .map(|k| {
+                let a = std::f64::consts::TAU * k as f64 / n as f64;
+                [c[0] + r * a.cos(), c[1] + r * a.sin()]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_round_hole_is_found_and_a_square_corner_is_not() {
+        let plate = Polyline {
+            points: vec![[0.0, 0.0], [0.06, 0.0], [0.06, 0.04], [0.0, 0.04]],
+            closed: true,
+        };
+        let hole = Polyline {
+            points: circle([0.02, 0.025], 0.005, 40),
+            closed: true,
+        };
+        let slot = Polyline {
+            points: vec![
+                [0.04, 0.01],
+                [0.05, 0.01],
+                [0.05, 0.03],
+                [0.04, 0.03],
+                [0.045, 0.031],
+                [0.042, 0.02],
+                [0.041, 0.015],
+                [0.04, 0.012],
+            ],
+            closed: true,
+        };
+        let found = round_holes(&[plate, hole, slot]);
+        assert_eq!(found.len(), 1);
+        let (i, c, d) = found[0];
+        assert_eq!(i, 1);
+        assert!((c[0] - 0.02).abs() < 1e-9 && (c[1] - 0.025).abs() < 1e-9);
+        assert!((d - 0.01).abs() < 1e-4, "{d}");
+    }
+
+    #[test]
+    fn hatching_covers_the_wall_and_leaves_the_hole_clear() {
+        let outer = vec![[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]];
+        let inner = vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]];
+        let lines = hatch(&[outer.clone(), inner.clone()], 2.5);
+        assert!(lines.len() > 30);
+        for l in &lines {
+            for t in [0.1, 0.5, 0.9] {
+                let p = [l[0] + t * (l[2] - l[0]), l[1] + t * (l[3] - l[1])];
+                assert!(inside(p, &outer) && !inside(p, &inner), "{p:?}");
+            }
+            // 45 degrees.
+            assert!(((l[2] - l[0]) + (l[3] - l[1])).abs() < 1e-9);
+        }
     }
 }
 
@@ -803,5 +1070,19 @@ mod ring {
         );
         assert!((long(&front.visible) - 377.0).abs() < 25.0);
         assert!(long(&front.hidden) < 10.0);
+        // The whole sheet: the section through the ring's middle shows its 44 mm hole,
+        // centred 38 mm from the left and bottom edges.
+        let d = drawing(&points, &shared, &TitleBlock::default());
+        assert_eq!(d.holes.len(), 1, "{:?}", d.holes);
+        let h = d.holes[0];
+        assert!((h.diameter - 44.0).abs() < 0.5, "{h:?}");
+        assert!(
+            (h.centre[0] - 38.0).abs() < 0.2 && (h.centre[1] - 38.0).abs() < 0.2,
+            "{h:?}"
+        );
+        assert!(d.svg.contains("Ø44") && d.svg.contains(">A-A<"));
+        if let Ok(path) = std::env::var("DUMP_SVG") {
+            std::fs::write(path, &d.svg).unwrap();
+        }
     }
 }
