@@ -69,6 +69,8 @@ pub enum Source {
     },
     /// The final shape on its own mesh.
     Final(Arc<Verified>),
+    /// A virtual test's part, coloured by one of its layers.
+    Test(Arc<topo_tests::View>, usize),
 }
 
 #[derive(Clone)]
@@ -96,6 +98,8 @@ pub struct Legend {
     pub peak: f64,
     pub signed: bool,
     pub present: bool,
+    /// Set for layers of a test, which have their own name and unit.
+    pub title: Option<(String, topo_core::Quantity)>,
 }
 
 pub struct Scene {
@@ -243,6 +247,7 @@ pub fn build(job: &Job) -> Scene {
     let o = &job.options;
     let (grid, density): (Grid, Vec<f32>) = match &job.source {
         Source::Final(v) => return build_final(job, v),
+        Source::Test(v, layer) => return build_test(job, v, *layer),
         Source::Preview(d) => {
             let Ok(grid) = d.grid() else {
                 return Scene {
@@ -430,6 +435,77 @@ fn build_final(job: &Job, v: &Verified) -> Scene {
     scene
 }
 
+fn build_test(job: &Job, v: &topo_tests::View, layer: usize) -> Scene {
+    let o = &job.options;
+    let m = &v.model;
+    let size = m.points.iter().fold([0.0f32; 3], |s, p| {
+        std::array::from_fn(|a| s[a].max(p[a] as f32))
+    });
+    let mut scene = Scene {
+        revision: job.revision,
+        version: job.serial,
+        mode: Mode::VonMises,
+        size,
+        ..Scene::empty()
+    };
+    let l = &v.layers[layer.min(v.layers.len() - 1)];
+    let values = &l.values;
+    scene.legend = spread(
+        if l.signed {
+            Mode::Principal
+        } else {
+            Mode::VonMises
+        },
+        values.clone(),
+    );
+    scene.legend.title = Some((l.name.clone(), l.quantity));
+    let top = (0..m.corners)
+        .map(|n| {
+            (0..3)
+                .map(|a| v.displacement[3 * n + a].powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+        .fold(0.0, f64::max);
+    if o.bend > 0.0 && top > 0.0 {
+        let big = size.iter().fold(0.0f32, |s, v| s.max(*v));
+        scene.bend_factor = (o.bend * big) as f64 / top;
+    }
+    let span = (scene.legend.high - scene.legend.low).max(1e-300);
+    let normals = v.surface.normals();
+    scene.vertices = v
+        .surface
+        .points
+        .iter()
+        .zip(&normals)
+        .zip(&v.from)
+        .map(|((p, n), c)| {
+            let c = *c as usize;
+            let t = ((values[c] - scene.legend.low) / span).clamp(0.0, 1.0) as f32;
+            let q: [f32; 3] = std::array::from_fn(|a| {
+                p[a] + (v.displacement[3 * c + a] * scene.bend_factor) as f32
+            });
+            [q[0], q[1], q[2], n[0], n[1], n[2], t]
+        })
+        .collect();
+    scene.indices = v.surface.triangles.iter().flatten().copied().collect();
+    let high = v
+        .paths
+        .iter()
+        .map(|p| p.value)
+        .fold(0.0, f64::max)
+        .max(1e-300);
+    for p in &v.paths {
+        for w in p.points.windows(2) {
+            let (a, b) = (w[0].map(|x| x as f32), w[1].map(|x| x as f32));
+            let t = (p.value / high) as f32;
+            scene.segments.push([a[0], a[1], a[2], b[0], b[1], b[2], t]);
+        }
+    }
+    scene.surface = v.surface.clone();
+    scene
+}
+
 /// Edges whose two faces meet at more than 30 degrees.
 fn sharp_edges(s: &Surface, depth: f32) -> Vec<[f32; 6]> {
     let normal = |t: &[u32; 3]| {
@@ -494,6 +570,7 @@ fn spread(mode: Mode, mut v: Vec<f64>) -> Legend {
         peak: highest,
         signed: false,
         present: true,
+        title: None,
     };
     match mode {
         Mode::Density => l.high = 1.0,
@@ -509,6 +586,7 @@ fn spread(mode: Mode, mut v: Vec<f64>) -> Legend {
                 },
                 signed: true,
                 present: true,
+                title: None,
             };
         }
         Mode::Safety => {

@@ -3,11 +3,13 @@
 mod actions;
 mod crt;
 mod panels;
+mod plot;
 mod scene;
 mod shots;
 mod sketch;
 mod state;
 mod task;
+mod testing;
 mod theme;
 mod view;
 
@@ -30,12 +32,13 @@ use topo_solver::optimize::{lower_priority, Optimizer, RunHandle, RunState, Sett
 use topo_solver::tet::shape::{verify, Verified, BUDGET};
 
 /// About 4 GB of graphics memory.
-const MAX_CELLS: u64 = 4_000_000;
+pub const MAX_CELLS: u64 = 4_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Sketch,
     Model,
+    Tests,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +82,7 @@ pub struct App {
     marks: bool,
     queue: Vec<Action>,
     run: Option<Run>,
+    bench: testing::Bench,
     final_run: Option<FinalRun>,
     /// Show the final shape rather than the cubes, once there is one.
     show_final: bool,
@@ -227,6 +231,7 @@ impl App {
             marks: true,
             queue: vec![],
             run: None,
+            bench: Default::default(),
             final_run: None,
             show_final: true,
             runs: 0,
@@ -350,6 +355,7 @@ impl App {
         match a {
             Action::Sketch => self.tab == Tab::Sketch,
             Action::Model => self.tab == Tab::Model,
+            Action::Tests => self.tab == Tab::Tests,
             Action::XRay => self.xray,
             Action::Section => self.section_on,
             Action::Bend => self.options.bend > 0.0,
@@ -375,8 +381,15 @@ impl App {
             }
             Action::Verify => has() && !self.busy() && !self.verifying(),
             Action::Pause => self.busy(),
-            Action::Stop => self.busy() || self.verifying(),
-            Action::Bend => has(),
+            Action::Stop => self.busy() || self.verifying() || self.bench.running(),
+            Action::Bend => has() || self.bench.outcome().is_some_and(|o| o.view.is_some()),
+            Action::RunTest => {
+                !self.bench.running()
+                    && matches!(*self.gpu.lock().unwrap(), Some(Ok(_)))
+                    && self.bench.tests[self.bench.pick]
+                        .missing(&self.doc.design)
+                        .is_none()
+            }
             Action::ExportStl => !self.scene.indices.is_empty() && !self.stale(),
             Action::Effects => self.theme().effects.any(),
             _ => true,
@@ -433,6 +446,8 @@ impl App {
             }
             Action::Sketch => self.tab = Tab::Sketch,
             Action::Model => self.tab = Tab::Model,
+            Action::Tests => self.tab = Tab::Tests,
+            Action::RunTest => self.start_test(ctx),
             Action::Analyze => self.start(true),
             Action::Optimize => self.start(false),
             Action::Verify => self.start_verify(ctx),
@@ -448,6 +463,9 @@ impl App {
                 }
                 if let Some(f) = &self.final_run {
                     f.task.cancel();
+                }
+                if let Some(t) = &self.bench.run {
+                    t.task.cancel();
                 }
             }
             Action::ExportStl => self.export_stl(ctx),
@@ -648,6 +666,24 @@ impl App {
                 None => {}
             }
         }
+        if let Some(r) = &mut self.bench.run {
+            let name = r.name;
+            match r.task.news() {
+                Some(Ok(o)) => {
+                    for w in &o.warnings {
+                        self.say(Level::Warn, format!("{name}: {w}"));
+                    }
+                    self.say(Level::Good, format!("{name}: done in {:.1} s.", o.seconds));
+                }
+                Some(Err(e)) => self.say(Level::Bad, format!("{name}: {e}")),
+                None => {}
+            }
+        }
+        let test_view = self
+            .bench
+            .outcome()
+            .and_then(|o| o.view.clone())
+            .filter(|_| self.tab == Tab::Tests);
         let run_number = self.run.as_ref().map_or(0, |r| r.number);
         let final_now = self
             .final_run
@@ -687,20 +723,36 @@ impl App {
                 (self.doc.revision, 0, 0, false, shown)
             }
         };
+        let key = match &test_view {
+            Some(_) => (
+                self.doc.revision,
+                u64::MAX,
+                self.bench.layer,
+                false,
+                Options {
+                    mode: Mode::VonMises,
+                    ..key.4
+                },
+            ),
+            None => key,
+        };
         if self.submitted != Some(key) {
             self.submitted = Some(key);
             self.serial += 1;
-            let (source, depth_scale) = match latest {
-                Some(_) if final_now.is_some() => (Source::Final(final_now.unwrap()), 1.0),
-                Some((_, snapshot, problem, k)) => (Source::Result { problem, snapshot }, k),
-                None => {
-                    let d = &self.doc.design;
-                    let k = match d.grid() {
-                        Ok(g) if d.two_d => d.size[2] / g.h,
-                        _ => 1.0,
-                    };
-                    (Source::Preview(Arc::new(d.clone())), k)
-                }
+            let (source, depth_scale) = match (test_view, latest) {
+                (Some(v), _) => (Source::Test(Arc::new(v), self.bench.layer), 1.0),
+                (None, latest) => match latest {
+                    Some(_) if final_now.is_some() => (Source::Final(final_now.unwrap()), 1.0),
+                    Some((_, snapshot, problem, k)) => (Source::Result { problem, snapshot }, k),
+                    None => {
+                        let d = &self.doc.design;
+                        let k = match d.grid() {
+                            Ok(g) if d.two_d => d.size[2] / g.h,
+                            _ => 1.0,
+                        };
+                        (Source::Preview(Arc::new(d.clone())), k)
+                    }
+                },
             };
             self.builder.submit(Job {
                 serial: self.serial,
@@ -819,7 +871,11 @@ impl App {
     }
 
     fn viewport(&mut self, ui: &mut Ui) {
-        self.model_bar(ui);
+        if self.tab == Tab::Tests {
+            self.test_bar(ui);
+        } else {
+            self.model_bar(ui);
+        }
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
         let d = resp.drag_delta();
         if resp.dragged_by(egui::PointerButton::Primary) {
@@ -940,11 +996,14 @@ impl App {
             return;
         }
         let u = self.doc.design.units;
-        let show = |v: f64| match self.scene.mode {
-            Mode::VonMises | Mode::Principal | Mode::LoadPaths => u.text(Quantity::Stress, v),
-            Mode::Displacement => u.text(Quantity::Length, v),
-            Mode::Strain => format!("{:.4} %", v * 100.0),
-            Mode::Density | Mode::Solid | Mode::Safety => format!("{v:.2}"),
+        let show = |v: f64| match (&l.title, self.scene.mode) {
+            (Some((_, q)), _) => u.text(*q, v),
+            (None, m) => match m {
+                Mode::VonMises | Mode::Principal | Mode::LoadPaths => u.text(Quantity::Stress, v),
+                Mode::Displacement => u.text(Quantity::Length, v),
+                Mode::Strain => format!("{:.4} %", v * 100.0),
+                Mode::Density | Mode::Solid | Mode::Safety => format!("{v:.2}"),
+            },
         };
         let bar = Rect::from_min_size(
             foot - Vec2::new(0.0, 14.0 + t.text_size * 1.4),
@@ -977,7 +1036,11 @@ impl App {
             Mode::Density => String::new(),
             _ => format!("peak {}", show(l.peak)),
         };
-        let title = format!("{}   {peak}", self.scene.mode.label());
+        let name = match &l.title {
+            Some((n, _)) => n.clone(),
+            None => self.scene.mode.label().to_owned(),
+        };
+        let title = format!("{name}   {peak}");
         p.text(
             bar.left_top() - Vec2::new(0.0, 4.0),
             Align2::LEFT_BOTTOM,
@@ -1255,6 +1318,7 @@ impl eframe::App for App {
                     self.sketch = s;
                 }
                 Tab::Model => self.viewport(ui),
+                Tab::Tests => self.tests_center(ui),
             });
         });
         if self.effects && self.theme().effects.over() {
@@ -1271,7 +1335,7 @@ impl eframe::App for App {
         let finished = self.run_shots(&ctx, dt * 1e3, frame.info().cpu_usage.unwrap_or(0.0) * 1e3);
         self.follow();
         self.autosave();
-        if (self.busy() && !self.paused) || self.verifying() {
+        if (self.busy() && !self.paused) || self.verifying() || self.bench.running() {
             ctx.request_repaint();
         }
         if finished {

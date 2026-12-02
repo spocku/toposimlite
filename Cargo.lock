@@ -2244,6 +2244,7 @@ dependencies = [
  "serde_json",
  "topo-core",
  "topo-solver",
+ "topo-tests",
 ]
 
 [[package]]

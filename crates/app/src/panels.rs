@@ -60,6 +60,14 @@ impl App {
         }
     }
 
+    pub fn title_text(&self, ui: &mut Ui, text: &str) {
+        self.title(ui, text);
+    }
+
+    pub fn dim_text(&self, ui: &mut Ui, text: impl Into<String>) {
+        self.dim(ui, text);
+    }
+
     fn title(&self, ui: &mut Ui, text: &str) {
         ui.add_space(4.0);
         let text = if self.theme().uppercase_titles {
@@ -87,6 +95,10 @@ impl App {
             if let Some(d) = self.restore.take() {
                 self.load(d);
             }
+        }
+        if self.tab == Tab::Tests {
+            self.tests_left(ui);
+            return;
         }
         self.title(ui, "1 Solid");
         let u = self.doc.design.units;
@@ -483,6 +495,10 @@ impl App {
     }
 
     pub fn right(&mut self, ui: &mut Ui) {
+        if self.tab == Tab::Tests {
+            self.tests_right(ui);
+            return;
+        }
         self.sketch.tidy(&self.doc.design);
         if let Some(pick) = self.sketch.selected {
             self.title(ui, "Selected");
@@ -1023,7 +1039,7 @@ impl App {
                 self.button(ui, a);
             }
             ui.separator();
-            for a in [Action::Sketch, Action::Model] {
+            for a in [Action::Sketch, Action::Model, Action::Tests] {
                 self.button(ui, a);
             }
             ui.separator();
