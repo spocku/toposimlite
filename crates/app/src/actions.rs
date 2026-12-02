@@ -38,6 +38,9 @@ pub enum Action {
     RightPanel,
     Effects,
     ImportPart,
+    ExportDxf,
+    ExportDrawing,
+    ExportPdf,
     LowPower,
 }
 
@@ -113,6 +116,9 @@ pub const ACTIONS: &[Info] = &[
     info(Action::RightPanel, "right-panel", "Right panel", "Show or hide the results on the right", CTRL, Key::K),
     info(Action::Effects, "effects", "Effects", "Turn screen effects on or off", NONE, Key::F10),
     info(Action::ImportPart, "import-part", "Import STL/OBJ...", "Bring in a part made elsewhere as the solid, a must-stay region or a hole", CTRL, Key::I),
+    info(Action::ExportDxf, "export-dxf", "Export DXF outline...", "Cut the shown solid at mid-depth and save the outline for CAD or laser cutting (mm)", CTRL_SHIFT, Key::D),
+    info(Action::ExportDrawing, "export-drawing", "Drawing (ISO 128, SVG)...", "Three first-angle views with hidden lines, overall dimensions and a title block", CTRL_SHIFT, Key::W),
+    info(Action::ExportPdf, "export-pdf", "Report (PDF)...", "The report as a PDF, with the picture and the drawing sheet", CTRL_SHIFT, Key::R),
     info(Action::LowPower, "low-power", "Low power", "For older or integrated-graphics computers: smaller models, slower redraws, no effects", CTRL_SHIFT, Key::P),
 ];
 

@@ -1165,8 +1165,11 @@ impl App {
             Action::ImportPart,
             Action::ExportStl,
             Action::ExportObj,
+            Action::ExportDxf,
+            Action::ExportDrawing,
             Action::ExportCsv,
             Action::ExportReport,
+            Action::ExportPdf,
         ] {
             self.button(ui, a);
         }

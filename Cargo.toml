@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/solver", "crates/bench", "crates/tests", "crates/app"]
+members = ["crates/core", "crates/solver", "crates/bench", "crates/tests", "crates/report", "crates/app"]
 
 [workspace.package]
 version = "1.0.0"
@@ -12,3 +12,34 @@ lto = "thin"
 
 [profile.dev]
 opt-level = 2
+
+# The download: whole-program optimisation and no symbols, for a smaller file.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true
+# Libraries are built for size (Typst for the PDF report is most of the file), except the
+# ones every frame and every solver step runs through.
+[profile.dist.package."*"]
+opt-level = "s"
+[profile.dist.package.wgpu]
+opt-level = 3
+[profile.dist.package.wgpu-core]
+opt-level = 3
+[profile.dist.package.wgpu-hal]
+opt-level = 3
+[profile.dist.package.naga]
+opt-level = 3
+[profile.dist.package.egui]
+opt-level = 3
+[profile.dist.package.epaint]
+opt-level = 3
+[profile.dist.package.egui-wgpu]
+opt-level = 3
+[profile.dist.package.eframe]
+opt-level = 3
+[profile.dist.package.rayon]
+opt-level = 3
+[profile.dist.package.rayon-core]
+opt-level = 3

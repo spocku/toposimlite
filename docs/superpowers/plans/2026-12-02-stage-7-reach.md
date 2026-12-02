@@ -35,7 +35,7 @@ The user asked (2 December 2026) for the remaining roadmap items, done without w
     size. Fills the design space by an inside test (ray parity with three directions voted) at the
     current fineness; scales to fit; units chosen on import.
   - Tests: cube and sphere fill fractions, a hole stays empty, broken files give a clear error.
-- [ ] 5 DXF, ISO 128 drawings, PDF
+- [x] 5 DXF, ISO 128 drawings, PDF
   - DXF R12 contours of the final shape cut at a height (and the outline of a 2D plate).
   - An ISO 128 drawing sheet: first-angle projection (ISO 5456-2) front, top and side views, visible
     lines continuous wide, hidden lines dashed narrow, title block (ISO 7200 fields), A4 or A3 frame,
@@ -70,3 +70,11 @@ The user asked (2 December 2026) for the remaining roadmap items, done without w
 - Supports and loads on an imported part use the same boxes as drawn parts, which reach
   through the whole depth unless their own depth is set. Placing them on a curved 3D face
   directly is not done.
+- First-angle symbol: the search for the ISO 5456-2 figure found two blogs that disagree. It
+  follows from the method: the view from the left is drawn on the right, and that view shows two
+  full circles only when the cone's small end faces left. So: cone narrow end left, circles right.
+- PDF fonts come from Windows (Arial, Consolas) rather than being built in, to keep the download
+  smaller. Typst still makes the download 45.8 MB (1.0 was 19.6 MB), with a `dist` build profile
+  that optimises libraries for size and keeps graphics, interface and threading at full speed.
+- Hidden lines ignore triangles within two steps of the edge itself; a faceted curved surface
+  otherwise hides its own outline. Checked on the sample ring: 377 mm of outline, none hidden.

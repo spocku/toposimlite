@@ -1,0 +1,15 @@
+[package]
+name = "topo-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+topo-core = { path = "../core" }
+typst = "0.15.1"
+typst-pdf = "0.15.1"
+typst-layout = "0.15.1"
+
+
+[dev-dependencies]
+png = "0.18.1"

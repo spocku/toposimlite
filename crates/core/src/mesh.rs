@@ -261,7 +261,7 @@ pub fn check(tris: &[Tri]) -> Check {
 
 /// Crossings of the line along axis `a` through (u, v) in the other two axes (in order).
 /// Returns the positions along `a`, sorted.
-fn crossings(tris: &[Tri], list: &[u32], a: usize, u: f64, v: f64) -> Vec<f64> {
+fn crossings(tris: &[Tri], list: &[u32], a: usize, u: f64, v: f64) -> Vec<(f64, u32)> {
     let (b, c) = ((a + 1) % 3, (a + 2) % 3);
     let (b, c) = (b.min(c), b.max(c));
     let mut out = vec![];
@@ -277,10 +277,10 @@ fn crossings(tris: &[Tri], list: &[u32], a: usize, u: f64, v: f64) -> Vec<f64> {
         let w2 = ((p1[b] - p0[b]) * (v - p0[c]) - (u - p0[b]) * (p1[c] - p0[c])) / d;
         let w0 = 1.0 - w1 - w2;
         if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-            out.push(w0 * p0[a] + w1 * p1[a] + w2 * p2[a]);
+            out.push((w0 * p0[a] + w1 * p1[a] + w2 * p2[a], i));
         }
     }
-    out.sort_by(f64::total_cmp);
+    out.sort_by(|x, y| x.0.total_cmp(&y.0));
     out
 }
 
@@ -346,6 +346,31 @@ impl Bins {
     }
 }
 
+/// Lines along the axes through a set of triangles, for repeated queries (hidden lines in
+/// drawings). Binned once per axis.
+pub struct Lines<'a> {
+    tris: &'a [Tri],
+    bins: [Bins; 3],
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(tris: &'a [Tri]) -> Self {
+        Self {
+            tris,
+            bins: [0, 1, 2].map(|a| Bins::new(tris, a)),
+        }
+    }
+    /// Where the line along `axis` through (u, v) in the other two axes (lower one first)
+    /// crosses the surface, sorted.
+    pub fn hits(&self, axis: usize, u: f64, v: f64) -> Vec<f64> {
+        self.hits_by(axis, u, v).into_iter().map(|h| h.0).collect()
+    }
+    /// The same crossings with the triangle crossed at each.
+    pub fn hits_by(&self, axis: usize, u: f64, v: f64) -> Vec<(f64, u32)> {
+        crossings(self.tris, self.bins[axis].list(u, v), axis, u, v)
+    }
+}
+
 /// Inside flags for every point of a box grid with coordinates `xs`, `ys`, `zs`
 /// (x fastest). Lines along each axis count crossings; the three directions vote.
 pub fn inside_grid(tris: &[Tri], axes: [&[f64]; 3]) -> Vec<bool> {
@@ -375,7 +400,7 @@ pub fn inside_grid(tris: &[Tri], axes: [&[f64]; 3]) -> Vec<bool> {
                     let mut row = Vec::with_capacity(n[a]);
                     let mut k = 0;
                     for (s, &x) in axes[a].iter().enumerate() {
-                        while k < hits.len() && hits[k] < x {
+                        while k < hits.len() && hits[k].0 < x {
                             k += 1;
                         }
                         // Inside when an odd number of crossings lies beyond the point.

@@ -5,6 +5,7 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::sync::Arc;
 use topo_core::Quantity;
+use topo_report::drawing::TitleBlock;
 use topo_solver::optimize::RunState;
 
 /// Rows of a report section: label, value, note.
@@ -39,6 +40,36 @@ pub fn base64(bytes: &[u8]) -> String {
         });
     }
     out
+}
+
+fn png_of(img: &egui::ColorImage) -> Vec<u8> {
+    let mut png = vec![];
+    {
+        let mut e = png::Encoder::new(&mut png, img.width() as u32, img.height() as u32);
+        e.set_color(png::ColorType::Rgba);
+        if let Ok(mut w) = e.write_header() {
+            let _ = w.write_image_data(img.as_raw());
+        }
+    }
+    png
+}
+
+/// Today's date as YYYY-MM-DD (UTC), for title blocks.
+pub fn today() -> String {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400) as i64;
+    // Civil date from days since 1970 (the algorithm by H. Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// A self-contained page: title, sections of rows, notes, and an optional PNG picture.
@@ -172,6 +203,15 @@ impl App {
                     if d.two_d { "2D plate" } else { "3D solid" },
                 ),
                 row("Shapes", d.shapes.len().to_string(), ""),
+                row(
+                    "Imported parts",
+                    d.solids.len().to_string(),
+                    &d.solids
+                        .iter()
+                        .map(|s| s.part.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
                 row("Supports", d.supports.len().to_string(), ""),
                 row("Loads", d.loads.len().to_string(), ""),
             ],
@@ -284,6 +324,101 @@ impl App {
         (sections, notes)
     }
 
+    pub fn title_block_for_walk(&self) -> TitleBlock {
+        self.title_block()
+    }
+
+    /// What the title block of a drawing says.
+    fn title_block(&self) -> TitleBlock {
+        let d = &self.doc.design;
+        TitleBlock {
+            title: d.name.clone(),
+            material: d.material.name.clone(),
+            number: file_name(&d.name).to_uppercase(),
+            date: today(),
+            created_by: format!("toposimlite {}", env!("CARGO_PKG_VERSION")),
+            owner: "-".into(),
+        }
+    }
+
+    /// The outline of the shown solid cut at mid-depth, as DXF in millimetres.
+    pub fn export_dxf(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.pick("DXF outline", "dxf") else {
+            return;
+        };
+        let surface = self.scene.surface.clone();
+        let at = self.doc.design.size[2] / 2.0;
+        self.write_later(ctx, path, move || {
+            let lines = topo_report::dxf::slice(&surface.points, &surface.triangles, 2, at);
+            if lines.is_empty() {
+                return Err("The solid does not reach the middle of the depth.".into());
+            }
+            Ok(topo_report::dxf::dxf(&lines).into_bytes())
+        });
+        self.say(
+            Level::Info,
+            "Cutting the solid at mid-depth for the DXF outline...",
+        );
+    }
+
+    /// A drawing sheet of the shown solid (ISO 128, first-angle), as SVG.
+    pub fn export_drawing(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.pick("Drawing (SVG)", "svg") else {
+            return;
+        };
+        let surface = self.scene.surface.clone();
+        let info = self.title_block();
+        self.write_later(ctx, path, move || {
+            let d = topo_report::drawing::drawing(&surface.points, &surface.triangles, &info);
+            Ok(d.svg.into_bytes())
+        });
+        self.say(Level::Info, "Drawing the views...");
+    }
+
+    /// The report as a PDF with the picture and, when there is a solid, its drawing sheet.
+    pub fn export_pdf(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.pick("Report (PDF)", "pdf") else {
+            return;
+        };
+        self.pdf_to(ctx, path);
+    }
+
+    pub fn pdf_to(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let (sections, notes) = self.report_sections();
+        let title = format!("toposimlite report: {}", self.doc.design.name);
+        let surface =
+            (!self.scene.indices.is_empty() && !self.stale()).then(|| self.scene.surface.clone());
+        let info = self.title_block();
+        let (mail, wake) = (self.mail.0.clone(), ctx.clone());
+        let shot = egui::ScreenshotCallback::new(move |img: Arc<egui::ColorImage>| {
+            let png = png_of(&img);
+            // Typesetting takes a moment; the window carries on meanwhile.
+            std::thread::spawn(move || {
+                let drawing = surface
+                    .filter(|s| !s.triangles.is_empty())
+                    .map(|s| topo_report::drawing::drawing(&s.points, &s.triangles, &info));
+                let r = topo_report::pdf::Report {
+                    title: &title,
+                    version: env!("CARGO_PKG_VERSION"),
+                    sections: &sections,
+                    notes: &notes,
+                    picture: (!png.is_empty()).then_some(&png[..]),
+                    drawing: drawing.as_ref().map(|d| (d.svg.as_str(), d.sheet)),
+                };
+                let m = match topo_report::pdf::report_pdf(&r)
+                    .and_then(|b| state::write_safely(&path, &b))
+                {
+                    Ok(()) => (Level::Good, format!("Saved {}", path.display())),
+                    Err(e) => (Level::Bad, format!("Not saved. {e}")),
+                };
+                let _ = mail.send(m);
+                wake.request_repaint();
+            });
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(shot));
+        self.say(Level::Info, "Making the PDF report...");
+    }
+
     /// Asks for a picture of the window; the page is written when it arrives.
     pub fn export_report(&mut self, ctx: &egui::Context) {
         let Some(path) = self.pick("Report (HTML)", "html") else {
@@ -298,14 +433,7 @@ impl App {
         let title = format!("toposimlite report: {}", self.doc.design.name);
         let (mail, wake) = (self.mail.0.clone(), ctx.clone());
         let shot = egui::ScreenshotCallback::new(move |img: Arc<egui::ColorImage>| {
-            let mut png = vec![];
-            {
-                let mut e = png::Encoder::new(&mut png, img.width() as u32, img.height() as u32);
-                e.set_color(png::ColorType::Rgba);
-                if let Ok(mut w) = e.write_header() {
-                    let _ = w.write_image_data(img.as_raw());
-                }
-            }
+            let png = png_of(&img);
             let page = report_html(
                 &title,
                 &sections,
@@ -327,6 +455,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn today_is_a_plain_date() {
+        let t = today();
+        assert_eq!(t.len(), 10);
+        assert!(t.starts_with("20") && &t[4..5] == "-" && &t[7..8] == "-");
+        let m: u32 = t[5..7].parse().unwrap();
+        let d: u32 = t[8..10].parse().unwrap();
+        assert!((1..=12).contains(&m) && (1..=31).contains(&d));
+    }
 
     #[test]
     fn base64_matches_the_standard_examples() {

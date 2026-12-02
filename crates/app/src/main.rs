@@ -513,7 +513,7 @@ impl App {
                         .missing(&self.doc.design)
                         .is_none()
             }
-            Action::ExportStl | Action::ExportObj => {
+            Action::ExportStl | Action::ExportObj | Action::ExportDxf | Action::ExportDrawing => {
                 !self.scene.indices.is_empty() && !self.stale()
             }
             Action::ExportCsv => self.run.is_some() || self.bench.outcome().is_some(),
@@ -620,6 +620,9 @@ impl App {
             }
             Action::LowPower => self.toggle_low_power(),
             Action::ImportPart => self.import_part(),
+            Action::ExportDxf => self.export_dxf(ctx),
+            Action::ExportDrawing => self.export_drawing(ctx),
+            Action::ExportPdf => self.export_pdf(ctx),
         }
     }
 

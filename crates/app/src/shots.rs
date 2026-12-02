@@ -86,6 +86,7 @@ const WALKS: [(&str, &[&str]); 8] = [
             "i-stress",
             "i-optimize",
             "i-verify",
+            "i-exports",
         ],
     ),
     (
@@ -402,6 +403,31 @@ impl App {
                     self.tab = Tab::Sketch;
                 }
                 "i-preview" => self.tab = Tab::Model,
+                "i-exports" => {
+                    let f = &self.scene.surface;
+                    let at = self.doc.design.size[2] / 2.0;
+                    let lines = topo_report::dxf::slice(&f.points, &f.triangles, 2, at);
+                    let _ =
+                        std::fs::write(s.folder.join("outline.dxf"), topo_report::dxf::dxf(&lines));
+                    let started = Instant::now();
+                    let d = topo_report::drawing::drawing(
+                        &f.points,
+                        &f.triangles,
+                        &self.title_block_for_walk(),
+                    );
+                    s.notes.push(format!(
+                        "drawing: {} {} {} visible, {} hidden pieces in {:.2} s; dxf {} outlines",
+                        d.sheet_name,
+                        d.scale_text,
+                        d.visible_segments,
+                        d.hidden_segments,
+                        started.elapsed().as_secs_f64(),
+                        lines.len()
+                    ));
+                    let _ = std::fs::write(s.folder.join("drawing.svg"), &d.svg);
+                    let path = s.folder.join("report.pdf");
+                    self.pdf_to(ctx, path);
+                }
                 "i-stress" => {
                     self.do_action(ctx, Action::Analyze);
                     self.options.mode = Mode::VonMises;
@@ -491,6 +517,7 @@ impl App {
             "8-optimize" | "s-model-800" | "i-stress" | "i-optimize" => !busy && self.run.is_some(),
             "1-tour" => !busy && self.run.is_some(),
             "4-report" => s.folder.join("report.html").exists(),
+            "i-exports" => s.folder.join("report.pdf").exists(),
             n if n.starts_with("test-") || n == "9-fatigue-optimized" => self.test_shown(),
             _ => true,
         };

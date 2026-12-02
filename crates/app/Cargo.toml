@@ -8,6 +8,7 @@ license.workspace = true
 topo-core = { path = "../core" }
 topo-solver = { path = "../solver" }
 topo-tests = { path = "../tests" }
+topo-report = { path = "../report" }
 bytemuck = "1"
 eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts"] }
 png = "0.18.1"
