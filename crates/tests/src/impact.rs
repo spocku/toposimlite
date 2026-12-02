@@ -590,6 +590,48 @@ impl Test for FreeFall {
     }
 }
 
+/// Runs a pendulum test on the drawn part, with the coarser check when asked, and reports it.
+fn drawn_report(
+    name: &str,
+    input: &Input,
+    v: &Values,
+    ctl: &Ctl,
+    one: impl Fn(usize, &Ctl) -> Result<Swing, String>,
+    budget: usize,
+) -> Result<Outcome, String> {
+    let _ = input;
+    let coarse = if v.get("compare") != 0.0 {
+        let quiet = |_: &str, _: f32| {};
+        let c = Ctl {
+            cancel: ctl.cancel,
+            progress: &quiet,
+            gpu: ctl.gpu.clone(),
+        };
+        (ctl.progress)("Coarser mesh first", 0.02);
+        // Elements 1.5 times larger: about a third as many.
+        Some(one(budget * 10 / 34, &c)?.absorbed)
+    } else {
+        None
+    };
+    let s = one(budget, ctl)?;
+    let mut o = Outcome::new(&format!("{name} (drawn part)"));
+    swing_report(&mut o, &s, coarse, v.get("energy"));
+    o.warnings.push(
+        "Your own part on the test machine: compare parts tested the same way. A standard value needs the standard bar."
+            .into(),
+    );
+    o.assumptions.push(if name == "Charpy" {
+        "The part rests on two anvils 40/55 of its length apart (the ISO 148 ratio) and is struck in the middle of its length, across the chosen direction.".to_string()
+    } else {
+        "The low half of the part's length is clamped; the striker hits 0.55 of the free length above the clamp (the ISO 180 ratio).".to_string()
+    });
+    o.assumptions
+        .push("Any notch is the one you drew; the part's own shape is tested as it is.".into());
+    let removed = removed_volume(&s.x);
+    finish(&mut o, &s.x, &s.begin, removed);
+    Ok(o)
+}
+
 pub struct Charpy;
 
 impl Charpy {
@@ -611,6 +653,162 @@ impl Charpy {
             ))
         })
     }
+}
+
+const DIRECTIONS: [&str; 6] = ["-x", "+x", "-y", "+y", "-z", "+z"];
+
+/// How a pendulum test meets the drawn part: the length axis, and the way the striker moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Setup {
+    pub along: usize,
+    /// Axis the striker moves along, and its sign.
+    pub strike: (usize, f64),
+}
+
+impl Setup {
+    fn from(v: &Values) -> Result<Self, String> {
+        let along = v.pick("along").min(2);
+        let d = v.pick("struck").min(5);
+        let strike = (d / 2, if d.is_multiple_of(2) { -1.0 } else { 1.0 });
+        if strike.0 == along {
+            return Err("The striker must move across the part's length, not along it.".into());
+        }
+        Ok(Self { along, strike })
+    }
+    /// The axis that is neither the length nor the strike direction: the cylinders' axis.
+    fn across(&self) -> usize {
+        3 - self.along - self.strike.0
+    }
+}
+
+/// Charpy on any part: two anvils under the ends, 40/55 of the length apart as in ISO 148,
+/// and the striker in the middle of the length on the face it meets first. Sizes in metres.
+pub fn charpy_bodies(lo: V3, hi: V3, s: Setup, radius: f64, speed: f64, mass: f64) -> Vec<Rigid> {
+    let (a, (b, sign), c) = (s.along, s.strike, s.across());
+    let length = hi[a] - lo[a];
+    let mid = 0.5 * (lo[a] + hi[a]);
+    let anvil = 0.001 * (length / 0.055).max(0.2);
+    let mut axis = [0.0; 3];
+    axis[c] = 1.0;
+    let at = |along: f64, across: f64| {
+        let mut p = [0.0; 3];
+        p[a] = along;
+        p[b] = across;
+        p[c] = 0.5 * (lo[c] + hi[c]);
+        p
+    };
+    // The striker moves along `sign`; the anvils hold the far face.
+    let (near, far) = if sign < 0.0 {
+        (hi[b], lo[b])
+    } else {
+        (lo[b], hi[b])
+    };
+    let back = -sign; // from the part towards the striker's start
+    let mut out = vec![];
+    for (name, k) in [("Left anvil", -1.0), ("Right anvil", 1.0)] {
+        out.push(rigid(
+            name,
+            Shape::Cylinder {
+                point: at(
+                    mid + k * 0.5 * length * 40.0 / 55.0,
+                    far - back * (anvil + 1e-6),
+                ),
+                axis,
+                radius: anvil,
+            },
+            [0.0; 3],
+            None,
+        ));
+    }
+    let mut v = [0.0; 3];
+    v[b] = sign * speed;
+    out.push(rigid(
+        "Striker",
+        Shape::Cylinder {
+            point: at(mid, near + back * (radius + 1e-6)),
+            axis,
+            radius,
+        },
+        v,
+        Some(mass),
+    ));
+    out
+}
+
+/// Izod on any part: the low half of its length clamped, the striker 0.55 of the free length
+/// above the clamp (22 mm of 40 in ISO 180), on the face it meets first.
+pub fn izod_setup(
+    points: &[V3],
+    lo: V3,
+    hi: V3,
+    s: Setup,
+    radius: f64,
+    speed: f64,
+    mass: f64,
+) -> (Vec<usize>, Rigid) {
+    let (a, (b, sign), c) = (s.along, s.strike, s.across());
+    let clamp = 0.5 * (lo[a] + hi[a]);
+    let held = (0..points.len())
+        .filter(|i| points[*i][a] < clamp - 1e-9)
+        .collect();
+    let mut p = [0.0; 3];
+    p[a] = clamp + 0.55 * (hi[a] - clamp);
+    let near = if sign < 0.0 { hi[b] } else { lo[b] };
+    p[b] = near - sign * (radius + 1e-6);
+    p[c] = 0.5 * (lo[c] + hi[c]);
+    let mut axis = [0.0; 3];
+    axis[c] = 1.0;
+    let mut v = [0.0; 3];
+    v[b] = sign * speed;
+    let striker = rigid(
+        "Striker",
+        Shape::Cylinder {
+            point: p,
+            axis,
+            radius,
+        },
+        v,
+        Some(mass),
+    );
+    (held, striker)
+}
+
+/// The specimen choice and, for the drawn part, how it is set up.
+fn specimen_params(design: &Design, upright: bool) -> Vec<Param> {
+    let long = (0..3)
+        .max_by(|a, b| design.size[*a].total_cmp(&design.size[*b]))
+        .unwrap_or(0);
+    vec![
+        choice(
+            "specimen",
+            "Specimen",
+            &["Standard ISO bar", "The drawn part"],
+            0,
+            "The standard notched bar, or your own part on the same machine",
+        ),
+        choice(
+            "along",
+            if upright {
+                "Drawn part: upright along"
+            } else {
+                "Drawn part: length along"
+            },
+            &AXES,
+            long,
+            if upright {
+                "The low half along this axis is clamped"
+            } else {
+                "The anvils hold the two ends along this axis"
+            },
+        ),
+        choice(
+            "struck",
+            "Drawn part: striker moves",
+            &DIRECTIONS,
+            if long == 1 { 0 } else { 2 },
+            "Which way the striker moves into the part",
+        ),
+    ]
 }
 
 fn pendulum_params(energy: f64, speed: f64, radii: &[&str], travel: f64) -> Vec<Param> {
@@ -652,8 +850,15 @@ impl Test for Charpy {
     fn hint(&self) -> &'static str {
         "Standard V-notched bar broken by a pendulum: absorbed energy, force-time, crack"
     }
-    fn params(&self, _: &Design) -> Vec<Param> {
-        pendulum_params(300.0, 5.25, &["2 mm (ISO)", "8 mm (ASTM)"], 0.016)
+    fn params(&self, design: &Design) -> Vec<Param> {
+        let mut p = specimen_params(design, false);
+        p.extend(pendulum_params(
+            300.0,
+            5.25,
+            &["2 mm (ISO)", "8 mm (ASTM)"],
+            0.016,
+        ));
+        p
     }
     fn missing(&self, d: &Design) -> Option<String> {
         needs_breaking(d)
@@ -665,6 +870,17 @@ impl Test for Charpy {
         let mass = 2.0 * v.get("energy").max(1.0) / (speed * speed);
         let travel = v.get("travel").max(1e-4);
         let stuff = stuff(input, true)?;
+        if v.pick("specimen") == 1 {
+            let setup = Setup::from(v)?;
+            let budget = [8_000, 25_000, 60_000][v.pick("detail").min(2)];
+            let one = |budget: usize, ctl: &Ctl| -> Result<Swing, String> {
+                let rig = Rig::new(input, budget, ctl)?;
+                let mut x = Explicit::new(&rig.mesh, stuff.clone());
+                x.rigid = charpy_bodies(rig.lo, rig.hi, setup, radius, speed, mass);
+                swing(x, 2, setup.strike.0, speed, mass, travel, ctl)
+            };
+            return drawn_report("Charpy", input, v, ctl, one, budget);
+        }
         let one = |h: f64, ctl: &Ctl| -> Result<Swing, String> {
             let mut x = Explicit::new(&Charpy::mesh(h), stuff.clone());
             // Anvils 40 mm apart under the notch face; radius 1 mm.
@@ -755,8 +971,10 @@ impl Test for Izod {
     fn hint(&self) -> &'static str {
         "Notched bar clamped upright and struck by a pendulum: absorbed energy, force-time"
     }
-    fn params(&self, _: &Design) -> Vec<Param> {
-        pendulum_params(5.5, 3.5, &["0.8 mm (ISO 180)"], 0.015)
+    fn params(&self, design: &Design) -> Vec<Param> {
+        let mut p = specimen_params(design, true);
+        p.extend(pendulum_params(5.5, 3.5, &["0.8 mm (ISO 180)"], 0.015));
+        p
     }
     fn missing(&self, d: &Design) -> Option<String> {
         needs_breaking(d)
@@ -767,6 +985,22 @@ impl Test for Izod {
         let mass = 2.0 * v.get("energy").max(0.1) / (speed * speed);
         let travel = v.get("travel").max(1e-4);
         let stuff = stuff(input, true)?;
+        if v.pick("specimen") == 1 {
+            let setup = Setup::from(v)?;
+            let budget = [8_000, 25_000, 60_000][v.pick("detail").min(2)];
+            let one = |budget: usize, ctl: &Ctl| -> Result<Swing, String> {
+                let rig = Rig::new(input, budget, ctl)?;
+                let mut x = Explicit::new(&rig.mesh, stuff.clone());
+                let (held, striker) = izod_setup(&x.x0, rig.lo, rig.hi, setup, 0.0008, speed, mass);
+                if held.is_empty() {
+                    return Err("Nothing of the part is in the clamp.".into());
+                }
+                x.held.extend(held.into_iter().map(|i| (i, [0.0; 3])));
+                x.rigid.push(striker);
+                swing(x, 0, setup.strike.0, speed, mass, travel, ctl)
+            };
+            return drawn_report("Izod", input, v, ctl, one, budget);
+        }
         let one = |h: f64, ctl: &Ctl| -> Result<Swing, String> {
             let mut x = Explicit::new(&Izod::mesh(h), stuff.clone());
             // The vice holds everything below the notch.
@@ -1072,5 +1306,78 @@ mod tests {
         .unwrap();
         assert!(o.value("Energy to break").is_some(), "{:?}", o.rows);
         assert!(o.valid, "{:?}", o.warnings);
+    }
+}
+
+#[cfg(test)]
+mod drawn {
+    use super::*;
+
+    fn cyl(r: &Rigid) -> (V3, V3, f64) {
+        match r.shape {
+            Shape::Cylinder {
+                point,
+                axis,
+                radius,
+            } => (point, axis, radius),
+            _ => panic!("a cylinder"),
+        }
+    }
+
+    #[test]
+    fn charpy_on_a_drawn_bar_matches_the_standard_layout() {
+        // The ISO bar: 55 x 10 x 10 mm along x, struck moving -y.
+        let s = Setup {
+            along: 0,
+            strike: (1, -1.0),
+        };
+        let b = charpy_bodies([0.0; 3], [0.055, 0.01, 0.01], s, 0.002, 5.25, 21.8);
+        let (left, right, striker) = (cyl(&b[0]), cyl(&b[1]), cyl(&b[2]));
+        assert!((left.0[0] - 0.0075).abs() < 1e-9 && (right.0[0] - 0.0475).abs() < 1e-9);
+        assert!((left.2 - 0.001).abs() < 1e-9, "anvil radius {}", left.2);
+        // Anvils just below the bar, striker just above it, all along z.
+        assert!((left.0[1] + left.2) < 1e-5 && left.0[1] + left.2 > -1e-5);
+        assert!((striker.0[1] - (0.01 + 0.002)).abs() < 1e-5);
+        assert_eq!(striker.1, [0.0, 0.0, 1.0]);
+        assert_eq!(b[2].velocity, [0.0, -5.25, 0.0]);
+        assert_eq!(b[2].mass, Some(21.8));
+    }
+
+    #[test]
+    fn charpy_follows_the_chosen_directions() {
+        // Length along z, striker moving +x: anvils on the high-x face, striker on the low.
+        let s = Setup {
+            along: 2,
+            strike: (0, 1.0),
+        };
+        let b = charpy_bodies([0.0; 3], [0.01, 0.02, 0.1], s, 0.002, 5.0, 1.0);
+        let (anvil, striker) = (cyl(&b[0]), cyl(&b[2]));
+        assert!(anvil.0[0] > 0.01 && striker.0[0] < 0.0);
+        assert_eq!(anvil.1, [0.0, 1.0, 0.0]);
+        assert!((striker.0[2] - 0.05).abs() < 1e-9);
+        assert_eq!(b[2].velocity, [5.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn izod_clamps_the_low_half_and_strikes_above_it() {
+        let pts = vec![[0.0, 0.01, 0.0], [0.0, 0.05, 0.0], [0.0, 0.079, 0.0]];
+        let s = Setup {
+            along: 1,
+            strike: (0, -1.0),
+        };
+        let (held, striker) = izod_setup(&pts, [0.0; 3], [0.01, 0.08, 0.004], s, 0.0008, 3.5, 0.9);
+        assert_eq!(held, vec![0]);
+        let (p, axis, _) = cyl(&striker);
+        // 22 mm above the clamp, as ISO 180 puts it on the 80 mm bar.
+        assert!((p[1] - 0.062).abs() < 1e-9, "{p:?}");
+        assert!(p[0] > 0.01 && axis == [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn striking_along_the_length_is_refused() {
+        let mut v = Values::default();
+        v.set("along", 1.0);
+        v.set("struck", 2.0);
+        assert!(Setup::from(&v).is_err());
     }
 }

@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 8] = [
+const WALKS: [(&str, &[&str]); 9] = [
     (
         "design",
         &[
@@ -75,6 +75,9 @@ const WALKS: [(&str, &[&str]); 8] = [
             "test-charpy",
             "test-izod",
             "test-failure",
+            "7-drawn-bar",
+            "test-charpy-drawn",
+            "test-izod-drawn",
         ],
     ),
     (
@@ -117,6 +120,10 @@ const WALKS: [(&str, &[&str]); 8] = [
             "8-optimize",
             "9-fatigue-optimized",
         ],
+    ),
+    (
+        "drawn",
+        &["7-drawn-bar", "test-charpy-drawn", "test-izod-drawn"],
     ),
 ];
 
@@ -181,7 +188,22 @@ impl App {
     }
 
     fn start_named_test(&mut self, ctx: &egui::Context, id: &str) {
+        // "charpy-drawn": the same test on the drawn part.
+        let (id, drawn) = match id.strip_suffix("-drawn") {
+            Some(base) => (base, true),
+            None => (id, false),
+        };
         if let Some(i) = self.bench.tests.iter().position(|t| t.id() == id) {
+            if drawn {
+                // A result left from the last test must not count as this one's.
+                self.bench.run = None;
+                let t = &self.bench.tests[i];
+                let mut v = topo_tests::Values::defaults(t.as_ref(), &self.doc.design);
+                v.set("specimen", 1.0);
+                v.set("along", 0.0);
+                v.set("struck", 2.0);
+                self.bench.values.insert(t.id(), v);
+            }
             self.bench.pick = i;
             self.start_test(ctx);
         }
@@ -470,6 +492,30 @@ impl App {
                         }
                         _ => {}
                     }
+                }
+                "7-drawn-bar" => {
+                    // The ISO 148 bar's size, drawn, without its notch.
+                    let mut d = Design::examples().remove(0);
+                    d.name = "Drawn bar".into();
+                    d.size = [0.055, 0.01, 0.01];
+                    d.cells = 55;
+                    d.shapes[0].geometry = topo_core::design::Geometry::Rect {
+                        min: [0.0, 0.0],
+                        max: [0.055, 0.01],
+                    };
+                    // The example's support and load, moved onto the bar's ends.
+                    d.supports[0].region.max = [0.0, 0.01, 0.01];
+                    d.loads[0].region.min = [0.055, 0.0, 0.0];
+                    d.loads[0].region.max = [0.055, 0.0, 0.01];
+                    if let Some(m) = topo_core::library()
+                        .into_iter()
+                        .find(|m| m.name.contains("6061"))
+                    {
+                        d.material = m;
+                    }
+                    self.load(d);
+                    self.bench.optimized = false;
+                    self.tab = Tab::Tests;
                 }
                 "0-part" => {
                     self.load(Design::examples().remove(0));
