@@ -71,6 +71,65 @@ pub fn rotation(f: &M3) -> M3 {
     r
 }
 
+/// Rotation matrix of a unit quaternion (w, x, y, z).
+fn quat_matrix(q: &[f64; 4]) -> M3 {
+    let [w, x, y, z] = *q;
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+        ],
+        [
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+        ],
+        [
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+/// The rotation part of `a`, refined from the last one (Mueller, Bender, Chentanez and
+/// Macklin 2016): turns `q` until each of its axes lines up with the matching column of `a`.
+pub fn refine_rotation(a: &M3, q: &mut [f64; 4], iterations: usize) {
+    for _ in 0..iterations {
+        let r = quat_matrix(q);
+        let (mut omega, mut d) = ([0.0; 3], 0.0);
+        for c in 0..3 {
+            let rc = [r[0][c], r[1][c], r[2][c]];
+            let ac = [a[0][c], a[1][c], a[2][c]];
+            let x = cross(rc, ac);
+            for k in 0..3 {
+                omega[k] += x[k];
+            }
+            d += dot(rc, ac);
+        }
+        let scale = 1.0 / (d.abs() + 1e-12);
+        let omega = omega.map(|v| v * scale);
+        let angle = norm(omega);
+        if angle < 1e-13 {
+            break;
+        }
+        let (s, c) = (0.5 * angle).sin_cos();
+        let axis = omega.map(|v| v / angle);
+        let dq = [c, s * axis[0], s * axis[1], s * axis[2]];
+        let p = *q;
+        let mut n = [
+            dq[0] * p[0] - dq[1] * p[1] - dq[2] * p[2] - dq[3] * p[3],
+            dq[0] * p[1] + dq[1] * p[0] + dq[2] * p[3] - dq[3] * p[2],
+            dq[0] * p[2] - dq[1] * p[3] + dq[2] * p[0] + dq[3] * p[1],
+            dq[0] * p[3] + dq[1] * p[2] - dq[2] * p[1] + dq[3] * p[0],
+        ];
+        let l = (n.iter().map(|v| v * v).sum::<f64>()).sqrt();
+        n.iter_mut().for_each(|v| *v /= l);
+        *q = n;
+    }
+}
+
 /// Fracture data: damage starts at `start` (equivalent plastic strain) and the element breaks
 /// after using `energy` per unit crack area.
 #[derive(Clone, Copy, Debug)]
@@ -229,9 +288,18 @@ pub struct Explicit {
     pub eroded: usize,
     /// A point moved faster than any real test could make it: the run went unstable.
     pub blew_up: bool,
+    /// Rotation of each element at the last step, as a unit quaternion.
+    turn: Vec<[f64; 4]>,
+    /// Buffers kept between steps: large new allocations every step cost page faults.
+    kin_buf: Vec<Kin>,
+    out_buf: Vec<Element>,
+    nodal_buf: Vec<(f64, f64)>,
 }
 
+type Kin = (f64, M3, Sym, [f64; 4]);
+
 /// What one element found in a step.
+#[derive(Clone, Copy, Default)]
 struct Element {
     stress: Sym,
     point: Point,
@@ -351,6 +419,10 @@ impl Explicit {
             last_elastic: vec![0.0; ne],
             eroded: 0,
             blew_up: false,
+            turn: vec![[1.0, 0.0, 0.0, 0.0]; ne],
+            kin_buf: vec![],
+            out_buf: vec![],
+            nodal_buf: vec![],
         }
     }
 
@@ -384,20 +456,22 @@ impl Explicit {
         let n = self.x0.len();
         let dt = self.dt;
         // Deformation, its rotation and the strain in the rotated frame, per element.
-        let kin: Vec<(M3, f64, M3, Sym)> = (0..ne)
-            .into_par_iter()
-            .map(|e| {
+        let mut kin = std::mem::take(&mut self.kin_buf);
+        kin.resize(ne, (0.0, [[0.0; 3]; 3], [0.0; 6], [1.0, 0.0, 0.0, 0.0]));
+        kin.par_iter_mut().enumerate().for_each(|(e, slot)| {
+            *slot = {
                 let t = self.tets[e];
                 let p = t.map(|i| self.position(i as usize));
                 let ds: M3 =
                     std::array::from_fn(|r| std::array::from_fn(|c| p[c + 1][r] - p[0][r]));
                 let f = mul(&ds, &self.inverse[e]);
                 let j = det(&f);
-                let r = if self.alive[e] && j > 0.0 {
-                    rotation(&f)
-                } else {
-                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-                };
+                let mut q = self.turn[e];
+                if self.alive[e] && j > 0.0 {
+                    // Three turns from the last step's rotation are plenty: it moved little.
+                    refine_rotation(&f, &mut q, 3);
+                }
+                let r = quat_matrix(&q);
                 let u = mul(&transpose(&r), &f);
                 let strain: Sym = [
                     u[0][0] - 1.0,
@@ -407,39 +481,49 @@ impl Explicit {
                     u[1][2] + u[2][1],
                     u[0][2] + u[2][0],
                 ];
-                (f, j, r, strain)
-            })
-            .collect();
+                (j, r, strain, q)
+            };
+        });
+        self.turn
+            .par_iter_mut()
+            .zip(kin.par_iter())
+            .for_each(|(q, k)| *q = k.3);
         // Average nodal pressure (Bonet and Burton 1998): each corner carries the mean volume
         // change of the living elements around it, weighted by volume, and each element takes
         // the mean pressure of its four corners. That keeps the forces the exact derivative of
         // the stored energy, so they cannot feed energy in, and stops the four-node elements
         // locking under volume-keeping plastic flow.
-        let (nodal, weight): (Vec<f64>, Vec<f64>) = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let (mut s, mut w) = (0.0, 0.0);
-                for (e, _) in &self.around[i] {
-                    let e = *e as usize;
-                    if self.alive[e] {
-                        let st = &kin[e].3;
-                        s += self.volume[e] * (st[0] + st[1] + st[2]);
-                        w += self.volume[e];
+        let mut nodal_weight = std::mem::take(&mut self.nodal_buf);
+        nodal_weight.resize(n, (0.0, 0.0));
+        nodal_weight
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, slot)| {
+                *slot = {
+                    let (mut s, mut w) = (0.0, 0.0);
+                    for (e, _) in &self.around[i] {
+                        let e = *e as usize;
+                        if self.alive[e] {
+                            let st = &kin[e].2;
+                            s += self.volume[e] * (st[0] + st[1] + st[2]);
+                            w += self.volume[e];
+                        }
                     }
-                }
-                if w > 0.0 {
-                    (s / w, 0.25 * w)
-                } else {
-                    (0.0, 0.0)
-                }
-            })
-            .unzip();
+                    if w > 0.0 {
+                        (s / w, 0.25 * w)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                };
+            });
+        let nodal_weight = &nodal_weight;
         let bulk = self.stuff.law.e / (3.0 * (1.0 - 2.0 * self.stuff.law.nu));
         let stuff = &self.stuff;
         let floor = 0.25 * self.dt0;
-        let out: Vec<Element> = (0..ne)
-            .into_par_iter()
-            .map(|e| {
+        let mut out = std::mem::take(&mut self.out_buf);
+        out.resize(ne, Element::default());
+        out.par_iter_mut().enumerate().for_each(|(e, slot)| {
+            *slot = (|| {
                 let t = self.tets[e];
                 let dead = Element {
                     stress: [0.0; 6],
@@ -458,7 +542,7 @@ impl Explicit {
                 if !self.alive[e] {
                     return dead;
                 }
-                let (_, j, r, strain) = kin[e];
+                let (j, r, strain, _) = kin[e];
                 // The current smallest height decides this element's stable step.
                 let p = t.map(|i| self.position(i as usize));
                 let faces = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
@@ -514,7 +598,8 @@ impl Explicit {
                     * vol;
                 let mut s = resp.stress;
                 let mean = (s[0] + s[1] + s[2]) / 3.0;
-                let shared = bulk * t.iter().map(|i| nodal[*i as usize]).sum::<f64>() / 4.0;
+                let shared =
+                    bulk * t.iter().map(|i| nodal_weight[*i as usize].0).sum::<f64>() / 4.0;
                 for v in s.iter_mut().take(3) {
                     *v += shared - mean;
                 }
@@ -545,67 +630,76 @@ impl Explicit {
                     crushed: false,
                     alive: d < 1.0,
                 }
+            })();
+        });
+        // Each element writes its own state; only the totals are gathered.
+        let (step, plastic, broke, eroded) = (
+            out.par_iter(),
+            self.stress.par_iter_mut(),
+            self.points.par_iter_mut(),
+            self.damage.par_iter_mut(),
+            self.rate.par_iter_mut(),
+            self.damage_stress.par_iter_mut(),
+            self.last_elastic.par_iter_mut(),
+            self.alive.par_iter_mut(),
+        )
+            .into_par_iter()
+            .map(|(o, st, pt, dm, rt, ds, le, al)| {
+                if !*al {
+                    return (f64::INFINITY, 0.0, 0.0, 0usize);
+                }
+                if o.crushed {
+                    // Removed for distortion: its stored energy leaves with it.
+                    let held = *le;
+                    *le = 0.0;
+                    *al = false;
+                    return (f64::INFINITY, 0.0, held, 1);
+                }
+                *st = o.stress;
+                *pt = o.point;
+                *dm = o.damage;
+                *rt = o.rate;
+                *ds = o.start;
+                *le = o.elastic;
+                if o.alive {
+                    (o.step, o.plastic, o.broke, 0)
+                } else {
+                    // Broken through: what it still held is spent in the break.
+                    *le = 0.0;
+                    *al = false;
+                    (f64::INFINITY, o.plastic, o.broke + o.elastic, 0)
+                }
             })
-            .collect();
-        let mut step = f64::INFINITY;
-        let (mut plastic, mut broke) = (0.0, 0.0);
-        let mut pushing = vec![true; ne];
-        for (e, o) in out.iter().enumerate() {
-            if !self.alive[e] {
-                pushing[e] = false;
-                continue;
-            }
-            if o.crushed {
-                // Removed for distortion: its stored energy leaves with it.
-                self.eroded += 1;
-                broke += self.last_elastic[e];
-                self.last_elastic[e] = 0.0;
-                self.alive[e] = false;
-                pushing[e] = false;
-                continue;
-            }
-            self.stress[e] = o.stress;
-            self.points[e] = o.point;
-            self.damage[e] = o.damage;
-            self.rate[e] = o.rate;
-            self.damage_stress[e] = o.start;
-            plastic += o.plastic;
-            broke += o.broke;
-            self.last_elastic[e] = o.elastic;
-            if o.alive {
-                step = step.min(o.step);
-            } else {
-                // Broken through: what it still held is spent in the break.
-                broke += o.elastic;
-                self.last_elastic[e] = 0.0;
-                self.alive[e] = false;
-            }
-        }
+            .reduce(
+                || (f64::INFINITY, 0.0, 0.0, 0),
+                |a, b| (a.0.min(b.0), a.1 + b.1, a.2 + b.2, a.3 + b.3),
+            );
+        self.eroded += eroded;
         self.energy.plastic += plastic;
         self.energy.damage += broke;
-        let volume_energy: f64 = nodal
-            .iter()
-            .zip(&weight)
+        let volume_energy: f64 = nodal_weight
+            .par_iter()
             .map(|(v, w)| 0.5 * bulk * v * v * w)
             .sum();
-        self.energy.elastic = self.last_elastic.iter().sum::<f64>() + volume_energy;
+        self.energy.elastic = self.last_elastic.par_iter().sum::<f64>() + volume_energy;
         let around = &self.around;
-        self.force = (0..n)
-            .into_par_iter()
-            .map(|i| {
+        let mut force = std::mem::take(&mut self.force);
+        force.resize(n, [0.0; 3]);
+        force.par_iter_mut().enumerate().for_each(|(i, slot)| {
+            *slot = {
                 let mut f = [0.0; 3];
                 for (e, k) in &around[i] {
-                    if !pushing[*e as usize] {
-                        continue;
-                    }
                     let g = out[*e as usize].forces[*k as usize];
                     for a in 0..3 {
                         f[a] += g[a];
                     }
                 }
                 f
-            })
-            .collect();
+            };
+        });
+        self.force = force;
+        self.kin_buf = kin;
+        self.out_buf = out;
         step
     }
 
@@ -864,6 +958,23 @@ mod tests {
     }
 
     #[test]
+    fn refined_rotation_matches_the_polar_rotation() {
+        let (c, s) = (0.6f64, 0.8f64);
+        let r: M3 = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+        let u: M3 = [[1.1, 0.05, 0.0], [0.05, 0.95, 0.02], [0.0, 0.02, 1.02]];
+        let f = mul(&r, &u);
+        let mut q = [1.0, 0.0, 0.0, 0.0];
+        refine_rotation(&f, &mut q, 50);
+        let got = quat_matrix(&q);
+        let want = rotation(&f);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((got[i][j] - want[i][j]).abs() < 1e-9, "{got:?}");
+            }
+        }
+    }
+
+    #[test]
     fn spinning_part_carries_no_stress() {
         // Half a radian at 100 rad/s; centripetal stress is only about 0.1 MPa.
         let m = block([0.1, 0.05, 0.05], 0.0125);
@@ -939,6 +1050,28 @@ mod tests {
         let p = x.points.iter().map(|p| p.p).sum::<f64>() / x.points.len() as f64;
         let want = flow.flow(p);
         assert!((stress / want - 1.0).abs() < 0.06, "{stress} {want} at {p}");
+    }
+
+    /// `cargo test --release bench_steps -- --ignored --nocapture`: speed of a Charpy-sized run.
+    #[test]
+    #[ignore]
+    fn bench_steps() {
+        let m = block([0.055, 0.01, 0.01], 0.001);
+        let mut x = Explicit::new(&m, steel(0.3, 250e6));
+        x.set_velocity([0.0, -5.0, 0.0]);
+        let t = std::time::Instant::now();
+        for _ in 0..300 {
+            x.step();
+        }
+        let s = t.elapsed().as_secs_f64();
+        eprintln!(
+            "BENCH {} tets, {} nodes, dt {:.2e}: {:.2} ms per step, {:.1} M element steps per second",
+            x.tets.len(),
+            x.x0.len(),
+            x.dt,
+            1e3 * s / 300.0,
+            x.tets.len() as f64 * 300.0 / s / 1e6
+        );
     }
 
     #[test]
