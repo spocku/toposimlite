@@ -1,9 +1,9 @@
 {
   "name": "Blueprint",
   "dark": true,
-  "fonts": [],
-  "text_size": 14,
-  "heading_size": 18,
+  "fonts": ["VCR_OSD_MONO_1.001.ttf", "VCR_OSD_MONO.ttf"],
+  "text_size": 16,
+  "heading_size": 20,
   "radius": 3,
   "background": "#0b2a4a",
   "phosphor": "#3f7fbf",

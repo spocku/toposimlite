@@ -899,6 +899,27 @@ mod tests {
     }
 
     #[test]
+    fn settled_but_over_a_limit_is_never_converged() {
+        // Any change counts as settled, so only the missed limit can stop "Converged".
+        let settings = Settings {
+            stress: Some(StressLimit {
+                limit: 1.0,
+                skip: 2.5,
+            }),
+            change_tolerance: 1.0,
+            max_iterations: 800,
+            ..sharp()
+        };
+        let (end, s) = end_of(plate(24, 12), settings);
+        // Infeasible is only decided at the last sharpening level, so the run got there.
+        assert!(matches!(end, RunState::Infeasible(_)), "{end:?}");
+        assert!(s
+            .limits
+            .iter()
+            .any(|l| l.kind == LimitKind::Stress && !l.met));
+    }
+
+    #[test]
     fn lightest_part_under_a_stress_limit() {
         let base = end_of(plate(40, 20), sharp()).1;
         let p = plate(40, 20);

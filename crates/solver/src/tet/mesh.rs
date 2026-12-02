@@ -585,6 +585,43 @@ mod tests {
         }
     }
 
+    /// The diagonal a set of tetrahedra puts across quad (a, b, c, d), as a sorted pair.
+    fn diagonal(tets: &[[u32; 4]], q: [u32; 4]) -> [u32; 2] {
+        let has = |x: u32, y: u32| tets.iter().any(|t| t.contains(&x) && t.contains(&y));
+        let (one, two) = (has(q[0], q[2]), has(q[1], q[3]));
+        assert!(one != two, "quad {q:?} must be cut once");
+        let d = if one { [q[0], q[2]] } else { [q[1], q[3]] };
+        [d[0].min(d[1]), d[0].max(d[1])]
+    }
+
+    #[test]
+    fn neighbours_cut_shared_quads_the_same_way() {
+        // A quad face is shared by two cut cells: a prism on one side, and another prism or a
+        // split pyramid on the other. Both must pick the diagonal from the numbers alone.
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for _ in 0..500 {
+            let p: [u32; 6] = std::array::from_fn(|_| next() % 1000);
+            if (0..6).any(|i| (i + 1..6).any(|j| p[i] == p[j])) {
+                continue;
+            }
+            let mut tets = vec![];
+            prism(p, &mut |t| tets.push(t));
+            assert_eq!(tets.len(), 3);
+            for q in [[0, 1, 4, 3], [1, 2, 5, 4], [2, 0, 3, 5]] {
+                let quad = q.map(|i| p[i]);
+                let s = split(quad);
+                let want = [s[0][0].min(s[0][2]), s[0][0].max(s[0][2])];
+                assert_eq!(diagonal(&tets, quad), want, "prism {p:?}");
+            }
+        }
+    }
+
     #[test]
     fn pieces_are_counted() {
         let f = |x: [f64; 3]| {

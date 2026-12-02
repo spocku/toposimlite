@@ -957,6 +957,25 @@ mod tests {
     }
 
     #[test]
+    fn only_inward_edges_count_as_sharp_corners() {
+        // The bracket's outer edges are just as sharp, but they point outwards.
+        let mut d = Design::examples().remove(1);
+        d.cells = 40;
+        let p = d.build(1_000_000).unwrap().problem;
+        let f = ShapeField::new(&d, &p, None);
+        let part = Part::new(&d, f.mesh(p.grid.h), &|x| f.value(x), p.grid.h).unwrap();
+        let groups = corners(&part.model);
+        assert_eq!(groups.len(), 1, "{} groups", groups.len());
+        for &n in &groups[0] {
+            let x = part.model.points[n as usize];
+            assert!(
+                (x[0] - 0.04).abs() < 1e-6 && (x[1] - 0.04).abs() < 1e-6,
+                "{x:?} is not on the inward edge"
+            );
+        }
+    }
+
+    #[test]
     fn volume_of_a_result_is_kept_by_smoothing() {
         let mut d = Design::examples().remove(0);
         d.cells = 32;

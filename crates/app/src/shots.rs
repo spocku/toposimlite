@@ -55,6 +55,7 @@ const WALKS: [(&str, &[&str]); 2] = [
             "1-verify",
             "2-corner",
             "3-bone",
+            "3b-bone-inside",
             "4-bone-final",
             "5-stress",
             "6-print",
@@ -229,10 +230,19 @@ impl App {
                     self.tab = Tab::Model;
                     self.do_action(ctx, Action::Optimize);
                 }
-                "4-bone-final" => self.do_action(ctx, Action::Verify),
+                "3b-bone-inside" => {
+                    // Cut half way through the thickness to show the pores behind the skin.
+                    self.section_on = true;
+                    self.section = (2, 0.5);
+                }
+                "4-bone-final" => {
+                    self.section_on = false;
+                    self.do_action(ctx, Action::Verify);
+                }
                 "5-stress" => {
                     let mut d = Design::examples().remove(1);
-                    d.cells = 48;
+                    d.cells = 40;
+                    d.optimize.max_iterations = 150;
                     d.optimize.goal = topo_core::design::Goal::Light;
                     d.optimize.stress = Some(topo_core::design::StressLimit {
                         limit: 120e6,
@@ -244,6 +254,8 @@ impl App {
                     self.options.mode = Mode::VonMises;
                 }
                 "6-print" => {
+                    // The run before may still be going; it is dropped, which cancels it.
+                    self.run = None;
                     let mut d = Design::examples().remove(4);
                     d.cells = 120;
                     d.optimize.overhang = Some(topo_core::design::BuildDir {

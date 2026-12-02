@@ -1,8 +1,7 @@
 {
   "name": "CRT Console",
   "dark": true,
-  "fonts": ["ShareTechMono-Regular.ttf"],
-  "heading_fonts": ["NotoSerifDisplay-CondensedExtraBold.ttf"],
+  "fonts": ["VCR_OSD_MONO_1.001.ttf", "VCR_OSD_MONO.ttf"],
   "text_size": 16,
   "heading_size": 20,
   "radius": 0,

@@ -389,6 +389,23 @@ mod tests {
     }
 
     #[test]
+    fn every_preset_uses_the_vcr_font_for_all_text() {
+        for t in &load().0 {
+            assert_eq!(
+                t.fonts.first().map(String::as_str),
+                Some("VCR_OSD_MONO_1.001.ttf"),
+                "{}",
+                t.name
+            );
+            assert!(
+                t.heading_fonts.is_empty(),
+                "{} titles use another font",
+                t.name
+            );
+        }
+    }
+
+    #[test]
     fn console_matches_the_webpmesim_crt_colours() {
         let t = load()
             .0
