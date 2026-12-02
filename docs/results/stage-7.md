@@ -95,9 +95,14 @@ was squeezed into one letter per line; buttons are now laid out by measured widt
 
 ## Checks
 
-- Tests: see the end of this stage's work in CHANGELOG; the automatic GitHub check runs fmt,
-  clippy and the tests that do not need a graphics card.
-- Deliberate bugs: see below.
+- 235 automatic tests pass on this laptop (37 core, 12 report, 110 solver, 23 tests, 53 app).
+  GitHub's check runs formatting, lints and the 125 that need no graphics card.
+- Deliberate bugs: 23 were put in one at a time (layout, power, import, mesh filling, DXF,
+  drawing, PDF, dispatch and the GPU engine). All 23 are caught. On the first pass 3 were not:
+  the memory cap (the test's memory was too large to make the cap bind), the rule that a
+  triangle's neighbours do not hide its edge (no test had such a fold), and the GPU contact
+  damping (the wall test's tolerances were loose). Each got a test that catches it. One planted
+  "bug" changed nothing and was replaced by a real one.
 
 ## Not done, plainly
 
