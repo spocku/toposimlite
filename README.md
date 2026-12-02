@@ -2,33 +2,48 @@
 
 A Windows app for mechanical engineering students: draw a solid, choose a material, apply loads, see where stress goes, remove excess material, and test the result.
 
-> **Status: stage 5 of 6 done.** You can draw, load, analyze and optimize a part, make it bone-like or keep it under a stress limit, check the smooth final shape, run virtual tests (tension, compression, hanging, spinning, buckling, fatigue, crack prediction, drops, Charpy, Izod, pulling to failure) and export STL. A download and finishing touches come next.
+> **Version 1.0: all six stages built.** What is not done yet is listed below, and every stage's measured results are linked.
 
 ![Final-shape check of an L-bracket](docs/images/stage-3-final-shape.png)
 
-## What it will do
+## Download and open
 
-- Normal and bone-like topology optimization in 2D and 3D
-- Stress, strain, deflection and load-path views
-- Stress-strain graphs, fatigue points and potential fracture paths
-- Virtual tension, compression, rotation, suspended, free-fall, Charpy and Izod tests
-- STL, OBJ, DXF, CSV, drawing and PDF exports
+1. Go to **[Releases](https://github.com/spocku/toposimlite/releases/latest)** and download `toposimlite.exe`.
+2. Double-click it. Nothing else to install; your settings go in `%APPDATA%\toposimlite`.
+3. Windows may say "Windows protected your PC" because the program is not signed (signing costs money). Check that the file came from this page, then choose **More info, Run anyway**. Do not turn Windows protection off.
 
-Results will be study-grade estimates. They are not certification for safety-critical parts.
+A short tour opens the first time; replay it from **Help** or with F11. The [getting-started guide](docs/getting-started.md) explains every step.
 
-## How to use it (once released)
+Needs Windows 10 or 11 and a dedicated graphics card; tested on an NVIDIA RTX 5050 laptop. Older and lower-power computers are planned (see the [roadmap](ROADMAP.md)).
 
-Download the portable `.exe` from **Releases** and open it. Nothing else to install.
+## What it does
 
-The first version targets an NVIDIA RTX 5050 laptop. Support for older systems is planned; see the [roadmap](ROADMAP.md).
+- Draw in 2D and extrude, or work on a plate; holes and must-stay regions; materials with their sources
+- Supports, forces, pressure, torque, gravity, spin; several load cases
+- Stress, strain, deflection, safety factor and load paths, live on the graphics card
+- Topology optimization: stiffest or lightest, stress limits, bone-like infill, printing without supports, with an honest converged / stopped / impossible verdict
+- Verify: the smooth final shape analysed on a curved tetrahedral mesh with an error estimate
+- Virtual tests: tension, compression, hanging, spinning, buckling, fatigue, crack prediction, drops onto a floor, Charpy, Izod and pulling to failure, each with its assumptions and warnings
+- Exports: STL, OBJ, CSV and a one-page HTML report (print it to PDF from a browser)
+- Four themes (CRT, CRT Console, Azure, White Paper); your own themes reload while the app runs; side panels hide and resize
+
+Results are study-grade estimates. They are not certification for safety-critical parts.
+
+## Not done yet
+
+- Importing STL or OBJ parts
+- PDF through an embedded typesetter, ISO 128 drawings and DXF contours
+- Docking and floating panels
+- A graphics-card version of the impact engine (impact tests run on the processor and take minutes)
+- Support for older and lower-power computers
 
 ## Find your way around
 
 | What | Where |
 |---|---|
-| Full design | [docs/superpowers/specs](docs/superpowers/specs/2026-12-01-toposimlite-design.md) |
 | How to use it | [docs/getting-started.md](docs/getting-started.md) |
-| Speed and accuracy measurements | [stage 1](docs/results/stage-1.md), [stage 2](docs/results/stage-2.md), [stage 3](docs/results/stage-3.md), [stage 4](docs/results/stage-4.md), [stage 5](docs/results/stage-5.md) |
+| Full design | [docs/superpowers/specs](docs/superpowers/specs/2026-12-01-toposimlite-design.md) |
+| Speed and accuracy measurements | [stage 1](docs/results/stage-1.md), [stage 2](docs/results/stage-2.md), [stage 3](docs/results/stage-3.md), [stage 4](docs/results/stage-4.md), [stage 5](docs/results/stage-5.md), [stage 6](docs/results/stage-6.md) |
 | What comes next | [ROADMAP.md](ROADMAP.md) |
 | What changed | [CHANGELOG.md](CHANGELOG.md) |
 | Suggest an idea or report a bug | Issues tab, New issue |
@@ -39,7 +54,7 @@ Needs Windows, a dedicated graphics card, [Rust](https://rustup.rs) and Microsof
 
 ```
 cargo run --release -p toposimlite
-cargo test --workspace
+cargo test --release --workspace
 ```
 
 ## License

@@ -870,6 +870,15 @@ impl App {
         if !self.marks {
             return vec![];
         }
+        // Standard specimens are not the drawn part: its supports and loads mean nothing there.
+        let specimen = self.tab == Tab::Tests
+            && self
+                .bench
+                .outcome()
+                .is_some_and(|o| o.test == "Charpy" || o.test == "Izod");
+        if specimen {
+            return vec![];
+        }
         let d = &self.doc.design;
         let t = self.theme();
         let size = d.size.map(|v| v as f32);

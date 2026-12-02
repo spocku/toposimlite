@@ -2,11 +2,16 @@
 
 ## First part in two minutes
 
+A short tour opens the first time; replay it from **Help > Show me around** or with F11.
+
 1. Open the app. Pick **Examples > 3D L-bracket**, or draw your own in **Sketch**.
 2. Press **Analyze** (F5). The colours show stress. Try **Load paths**, **Displacement** and **Bend**.
 3. Press **Optimize** (F6). Material that carries little load disappears.
 4. Press **Verify** (F4). The shape is smoothed and analysed again on a mesh that follows its surface. These stresses are not preliminary.
-5. **Export STL** (Ctrl+E) saves the shape in millimetres.
+5. **File** saves the project (Ctrl+S) and exports:
+   - **STL** (Ctrl+E) or **OBJ** (Ctrl+Shift+E): the shape in millimetres, checked to be closed first
+   - **Results (CSV)** (Ctrl+Shift+C): the last test's numbers and curves, or the optimization's history, in your units
+   - **Report (HTML)** (Ctrl+R): one page with a picture of the window, the part, the material and its sources, the results, warnings and assumptions. Open it in a browser and print to PDF.
 
 ## Kinds of optimization
 
@@ -64,9 +69,13 @@ Impact tests report an energy balance: **Unexplained energy** above 5 % means ro
 - **True error** is the solver's error, checked in 64-bit.
 - "Stopped before converging" means the shape might still change. Raise the step limit.
 
+## Layout
+
+**View** (or Ctrl+L and Ctrl+K) hides the left and right panels; drag a panel's edge to resize it. Sizes are remembered.
+
 ## Your own themes
 
-Copy a file from `assets/themes` into `%APPDATA%\toposimlite\themes`, change it, and pick the theme again. Fonts go in `%APPDATA%\toposimlite\fonts`.
+Copy a file from `assets/themes` into `%APPDATA%\toposimlite\themes` and change it; the app reloads it within a second of saving. Fonts go in `%APPDATA%\toposimlite\fonts`.
 
 Every built-in theme (CRT, CRT Console, Azure, White Paper) uses VCR OSD Mono if `VCR_OSD_MONO_1.001.ttf` is in that fonts folder. It is not included because its author published no licence text; without it the app uses VT323.
 
