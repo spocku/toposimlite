@@ -437,6 +437,13 @@ impl App {
                 role_color(self.theme(), s.role),
             ));
         }
+        for (i, s) in d.solids.iter().enumerate() {
+            rows.push((
+                Pick::Solid(i),
+                format!("{} part {}", d.shapes.len() + i + 1, s.part.name),
+                role_color(self.theme(), s.role),
+            ));
+        }
         for (i, s) in d.supports.iter().enumerate() {
             rows.push((Pick::Support(i), s.name.clone(), color(&self.theme().info)));
         }
@@ -623,6 +630,59 @@ impl App {
                     }
                 });
                 self.dim(ui, "Where shapes overlap, the later one wins.");
+            }
+            Pick::Solid(i) => {
+                let n = d.solids.len();
+                let s = &mut d.solids[i];
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut s.role, Role::Design, "Solid");
+                    ui.selectable_value(&mut s.role, Role::Keep, "Must stay");
+                    ui.selectable_value(&mut s.role, Role::Hole, "Hole");
+                });
+                let (lo, hi) = topo_core::mesh::bounds(s.part.triangles());
+                let size: Vec<String> = (0..3)
+                    .map(|a| u.text(Quantity::Length, hi[a] - lo[a]))
+                    .collect();
+                ui.label(
+                    RichText::new(format!(
+                        "{} triangles, {}",
+                        s.part.triangles().len(),
+                        size.join(" x ")
+                    ))
+                    .small()
+                    .weak(),
+                );
+                // Moving by a typed amount: the change applies when the field is left.
+                let mut shift = [0.0f64; 3];
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Move by");
+                    for v in &mut shift {
+                        any(ui, u, Quantity::Length, v);
+                    }
+                });
+                if shift != [0.0; 3] {
+                    s.part = s.part.moved(1.0, shift);
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("Earlier"))
+                        .clicked()
+                    {
+                        d.solids.swap(i, i - 1);
+                        self.sketch.selected = Some(Pick::Solid(i - 1));
+                    }
+                    if ui
+                        .add_enabled(i + 1 < n, egui::Button::new("Later"))
+                        .clicked()
+                    {
+                        d.solids.swap(i, i + 1);
+                        self.sketch.selected = Some(Pick::Solid(i + 1));
+                    }
+                });
+                self.dim(
+                    ui,
+                    "Imported parts apply after drawn shapes. Delete removes it.",
+                );
             }
             Pick::Support(i) => {
                 let s = &mut d.supports[i];
@@ -1102,6 +1162,7 @@ impl App {
             Action::Open,
             Action::Save,
             Action::SaveAs,
+            Action::ImportPart,
             Action::ExportStl,
             Action::ExportObj,
             Action::ExportCsv,

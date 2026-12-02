@@ -4,6 +4,7 @@ mod actions;
 mod crt;
 mod dock;
 mod export;
+mod import;
 mod layout;
 mod panels;
 mod plot;
@@ -130,6 +131,8 @@ pub struct App {
     drawer: Option<Pane>,
     /// The interface zoom this app last set; a different one came from Ctrl + / Ctrl -.
     applied_zoom: f32,
+    /// An STL or OBJ part waiting for the user's import choices.
+    importing: Option<import::Importing>,
     /// The area between the top and bottom bars, for floating panels and drawers.
     work: Rect,
     /// Step of the guided tour on screen, if any.
@@ -312,6 +315,7 @@ impl App {
             drawer: None,
             applied_zoom: 1.0,
             work: Rect::NOTHING,
+            importing: None,
             tour: (!toured).then_some(0),
             toured,
             tour_shown_in_walk: false,
@@ -615,6 +619,7 @@ impl App {
                 self.save_settings();
             }
             Action::LowPower => self.toggle_low_power(),
+            Action::ImportPart => self.import_part(),
         }
     }
 
@@ -1500,6 +1505,7 @@ impl eframe::App for App {
         });
         self.floating(&ctx);
         self.show_drawer(&ctx);
+        self.import_window(&ctx);
         if self.effects && self.theme().effects.over() {
             let top = egui::LayerId::new(egui::Order::Debug, egui::Id::unique("screen"));
             let whole = ctx.content_rect();

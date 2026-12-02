@@ -46,6 +46,8 @@ impl Tool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     Shape(usize),
+    /// An imported part: chosen from the list, not on the drawing.
+    Solid(usize),
     Support(usize),
     Load(usize),
 }
@@ -144,6 +146,9 @@ impl Sketch {
             Some(Pick::Shape(i)) if i < d.shapes.len() => {
                 d.shapes.remove(i);
             }
+            Some(Pick::Solid(i)) if i < d.solids.len() => {
+                d.solids.remove(i);
+            }
             Some(Pick::Support(i)) if i < d.supports.len() => {
                 d.supports.remove(i);
             }
@@ -158,6 +163,7 @@ impl Sketch {
     pub fn tidy(&mut self, d: &Design) {
         let ok = match self.selected {
             Some(Pick::Shape(i)) => i < d.shapes.len(),
+            Some(Pick::Solid(i)) => i < d.solids.len(),
             Some(Pick::Support(i)) => i < d.supports.len(),
             Some(Pick::Load(i)) => i < d.loads.len(),
             None => true,
@@ -273,6 +279,7 @@ impl Sketch {
                         };
                         match pick {
                             Pick::Shape(i) => d.shapes[i].geometry.translate(m),
+                            Pick::Solid(_) => {}
                             Pick::Support(i) => shift(&mut d.supports[i].region),
                             Pick::Load(i) => shift(&mut d.loads[i].region),
                         }
@@ -424,6 +431,30 @@ impl Sketch {
                 fill,
                 Stroke::new(if on { 3.0 } else { 1.5 }, c),
             );
+        }
+        // Imported parts, seen from the front: every triangle filled in one flat colour.
+        for (i, s) in d.solids.iter().enumerate() {
+            let c = role_color(t, s.role);
+            let on = self.selected == Some(Pick::Solid(i));
+            let fill = if s.role == Role::Hole {
+                color(&t.background)
+            } else {
+                blend(color(&t.background), c, if on { 0.45 } else { 0.28 })
+            };
+            let mut mesh = egui::Mesh::default();
+            for tri in s.part.triangles() {
+                let q = tri.map(|v| f.to([v[0], v[1]]));
+                let twice = (q[1] - q[0]).x * (q[2] - q[0]).y - (q[1] - q[0]).y * (q[2] - q[0]).x;
+                if twice.abs() < 0.02 {
+                    continue; // edge-on from the front
+                }
+                let k = mesh.vertices.len() as u32;
+                for v in q {
+                    mesh.colored_vertex(v, fill);
+                }
+                mesh.add_triangle(k, k + 1, k + 2);
+            }
+            p.add(mesh);
         }
         for (i, s) in d.supports.iter().enumerate() {
             let on = self.selected == Some(Pick::Support(i));
@@ -611,6 +642,12 @@ fn fill_polygon(p: &egui::Painter, g: &Geometry, q: &[Pos2], f: &Frame, fill: Co
         y += strip;
     }
     p.add(mesh);
+}
+
+/// `a` moved toward `b` by `k` (0 to 1), opaque.
+fn blend(a: Color32, b: Color32, k: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
 #[cfg(test)]

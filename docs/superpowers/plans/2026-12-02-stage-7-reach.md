@@ -30,7 +30,7 @@ The user asked (2 December 2026) for the remaining roadmap items, done without w
 - [x] 3 Docking and floating panels
   - Each side panel can be popped out to a floating window inside the app, moved, resized and docked
     back on the left or right edge. The arrangement is saved.
-- [ ] 4 STL and OBJ import
+- [x] 4 STL and OBJ import
   - Binary and text STL, OBJ (triangles and polygons, negative indices). Checks: closed, consistent,
     size. Fills the design space by an inside test (ray parity with three directions voted) at the
     current fineness; scales to fit; units chosen on import.
@@ -64,3 +64,9 @@ The user asked (2 December 2026) for the remaining roadmap items, done without w
 - A shader variant that read neighbours where used (instead of holding all 27) was slower on
   Intel and was not kept; dropping the mask read on inputs was 10 % faster but would weaken a
   guarantee the tests check, so it was not kept either.
+- Imported parts are stored in the project file as 32-bit numbers in base64 (a third of the
+  size of writing them out). The depth field Verify needs is built once per part, 160 samples
+  across, exact within three samples of the surface.
+- Supports and loads on an imported part use the same boxes as drawn parts, which reach
+  through the whole depth unless their own depth is set. Placing them on a curved 3D face
+  directly is not done.

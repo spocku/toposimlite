@@ -137,6 +137,14 @@ pub struct Shape {
     pub z: Option<[f64; 2]>,
 }
 
+/// An imported solid (STL or OBJ), placed in the design box. Applied after the drawn shapes,
+/// in list order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Solid {
+    pub part: crate::mesh::Part,
+    pub role: Role,
+}
+
 /// Box in metres. A box thinner than a cell picks the nearest layer of points.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Region {
@@ -251,6 +259,9 @@ pub struct Design {
     pub cells: usize,
     pub material: Material,
     pub shapes: Vec<Shape>,
+    /// Imported parts. Older files have none.
+    #[serde(default)]
+    pub solids: Vec<Solid>,
     pub supports: Vec<Support>,
     pub loads: Vec<Load>,
     pub cases: Vec<Case>,
@@ -337,6 +348,7 @@ impl Design {
             cells: 64,
             material: library().remove(0),
             shapes: vec![],
+            solids: vec![],
             supports: vec![],
             loads: vec![],
             cases: vec![Case {
@@ -394,7 +406,7 @@ impl Design {
 
     /// Cells from the sketch alone; also used for the preview.
     pub fn voxels(&self, g: &Grid) -> Vec<Cell> {
-        (0..g.elements())
+        let mut cells: Vec<Cell> = (0..g.elements())
             .map(|e| {
                 let p = g.elem_ijk(e);
                 let x = p.map(|v| (v as f64 + 0.5) * g.h);
@@ -413,7 +425,30 @@ impl Design {
                 }
                 c
             })
-            .collect()
+            .collect();
+        if self.solids.is_empty() {
+            return cells;
+        }
+        let axis = |n: usize| -> Vec<f64> { (0..n).map(|i| (i as f64 + 0.5) * g.h).collect() };
+        let (xs, ys, zs) = (axis(g.nx), axis(g.ny), axis(g.nz));
+        let zs = if self.two_d {
+            vec![self.size[2] / 2.0]
+        } else {
+            zs
+        };
+        for s in &self.solids {
+            let inside = crate::mesh::inside_grid(s.part.triangles(), [&xs, &ys, &zs]);
+            for (c, &i) in cells.iter_mut().zip(&inside) {
+                if i {
+                    *c = match s.role {
+                        Role::Design => Cell::Design,
+                        Role::Keep => Cell::Keep,
+                        Role::Hole => Cell::Void,
+                    };
+                }
+            }
+        }
+        cells
     }
 
     /// Depth below the surface of the drawn part, m: positive inside, negative outside.
@@ -425,6 +460,13 @@ impl Design {
             if let (Some([a, b]), false) = (s.z, self.two_d) {
                 v = v.min(x[2] - a.min(b)).min(a.max(b) - x[2]);
             }
+            d = match s.role {
+                Role::Hole => d.min(-v),
+                _ => d.max(v),
+            };
+        }
+        for s in &self.solids {
+            let v = s.part.field().depth(x);
             d = match s.role {
                 Role::Hole => d.min(-v),
                 _ => d.max(v),

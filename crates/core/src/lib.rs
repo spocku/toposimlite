@@ -2,6 +2,7 @@
 pub mod design;
 mod grid;
 pub mod material;
+pub mod mesh;
 mod problem;
 mod units;
 pub use design::Design;

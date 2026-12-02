@@ -37,6 +37,7 @@ pub enum Action {
     LeftPanel,
     RightPanel,
     Effects,
+    ImportPart,
     LowPower,
 }
 
@@ -111,6 +112,7 @@ pub const ACTIONS: &[Info] = &[
     info(Action::LeftPanel, "left-panel", "Left panel", "Show or hide the steps on the left", CTRL, Key::L),
     info(Action::RightPanel, "right-panel", "Right panel", "Show or hide the results on the right", CTRL, Key::K),
     info(Action::Effects, "effects", "Effects", "Turn screen effects on or off", NONE, Key::F10),
+    info(Action::ImportPart, "import-part", "Import STL/OBJ...", "Bring in a part made elsewhere as the solid, a must-stay region or a hole", CTRL, Key::I),
     info(Action::LowPower, "low-power", "Low power", "For older or integrated-graphics computers: smaller models, slower redraws, no effects", CTRL_SHIFT, Key::P),
 ];
 

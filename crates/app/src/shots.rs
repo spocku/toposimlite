@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 7] = [
+const WALKS: [(&str, &[&str]); 8] = [
     (
         "design",
         &[
@@ -75,6 +75,17 @@ const WALKS: [(&str, &[&str]); 7] = [
             "test-charpy",
             "test-izod",
             "test-failure",
+        ],
+    ),
+    (
+        "import",
+        &[
+            "i-dialog",
+            "i-sketch",
+            "i-preview",
+            "i-stress",
+            "i-optimize",
+            "i-verify",
         ],
     ),
     (
@@ -357,6 +368,49 @@ impl App {
                     let path = s.folder.join("report.html");
                     self.report_to(ctx, path);
                 }
+                "i-dialog" => {
+                    let path = std::path::Path::new("assets/examples/ring.stl");
+                    match crate::import::Importing::from_file(path) {
+                        Ok(i) => self.importing = Some(i),
+                        Err(e) => s.notes.push(format!("import failed: {e}")),
+                    }
+                }
+                "i-sketch" => {
+                    if let Some(i) = self.importing.take() {
+                        self.add_part(&i);
+                    }
+                    let d = &mut self.doc.design;
+                    let [w, h, t] = d.size;
+                    d.cells = 72;
+                    d.supports = vec![topo_core::design::Support {
+                        name: "Left".into(),
+                        region: topo_core::design::Region {
+                            min: [0.0, 0.0, 0.0],
+                            max: [0.0, h, t],
+                        },
+                        fix: [true; 3],
+                    }];
+                    d.loads = vec![topo_core::design::Load {
+                        name: "Right".into(),
+                        region: topo_core::design::Region {
+                            min: [w, 0.0, 0.0],
+                            max: [w, h, t],
+                        },
+                        kind: topo_core::design::LoadKind::Force([0.0, -800.0, 0.0]),
+                        case: 0,
+                    }];
+                    self.tab = Tab::Sketch;
+                }
+                "i-preview" => self.tab = Tab::Model,
+                "i-stress" => {
+                    self.do_action(ctx, Action::Analyze);
+                    self.options.mode = Mode::VonMises;
+                }
+                "i-optimize" => {
+                    self.doc.design.optimize.max_iterations = 40;
+                    self.do_action(ctx, Action::Optimize);
+                    self.options.mode = Mode::Density;
+                }
                 n if n.starts_with("s-") => {
                     let size = n.rsplit('-').next().unwrap_or("1366");
                     let (w, h) = match size {
@@ -426,7 +480,7 @@ impl App {
                 !busy && self.run.is_some()
             }
             "7-solving" => t > 8.0,
-            "1-verify" => {
+            "1-verify" | "i-verify" => {
                 if !busy && self.run.is_some() && self.final_run.is_none() {
                     self.do_action(ctx, Action::Verify);
                 }
@@ -434,7 +488,7 @@ impl App {
             }
             "4-bone-final" => !self.verifying() && self.final_requested(),
             "3-bone" | "5-stress" | "6-print" => !busy,
-            "8-optimize" | "s-model-800" => !busy && self.run.is_some(),
+            "8-optimize" | "s-model-800" | "i-stress" | "i-optimize" => !busy && self.run.is_some(),
             "1-tour" => !busy && self.run.is_some(),
             "4-report" => s.folder.join("report.html").exists(),
             n if n.starts_with("test-") || n == "9-fatigue-optimized" => self.test_shown(),
