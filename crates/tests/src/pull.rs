@@ -15,7 +15,7 @@ fn budget(v: &Values) -> usize {
     BUDGETS[v.pick("detail").min(2)]
 }
 
-fn law(input: &Input) -> Result<Law, String> {
+pub(crate) fn law(input: &Input) -> Result<Law, String> {
     let m = input.material();
     let flow = m
         .flow()

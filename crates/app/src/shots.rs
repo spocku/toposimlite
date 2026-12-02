@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 4] = [
+const WALKS: [(&str, &[&str]); 5] = [
     (
         "design",
         &[
@@ -62,6 +62,17 @@ const WALKS: [(&str, &[&str]); 4] = [
         ],
     ),
     ("verify", &["1-verify", "2-corner"]),
+    (
+        "impact",
+        &[
+            "0-part",
+            "6-aluminium",
+            "test-free-fall",
+            "test-charpy",
+            "test-izod",
+            "test-failure",
+        ],
+    ),
     (
         "tests",
         &[

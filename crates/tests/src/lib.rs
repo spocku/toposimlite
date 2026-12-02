@@ -4,6 +4,7 @@
 #![allow(clippy::needless_range_loop)]
 pub mod fatigue;
 pub mod fracture;
+pub mod impact;
 pub mod pull;
 pub mod rig;
 pub mod statics;
@@ -274,6 +275,10 @@ pub fn registry() -> Vec<Box<dyn Test>> {
         Box::new(statics::Buckling),
         Box::new(fatigue::Fatigue),
         Box::new(fracture::Fracture),
+        Box::new(impact::FreeFall),
+        Box::new(impact::Charpy),
+        Box::new(impact::Izod),
+        Box::new(impact::Failure),
     ]
 }
 
@@ -363,7 +368,17 @@ pub(crate) mod testing {
         i.design.material.yield_strength = None;
         i.design.material.hardening = None;
         for t in registry() {
-            let needs = ["fatigue", "fracture", "tension", "compression"].contains(&t.id());
+            let needs = [
+                "fatigue",
+                "fracture",
+                "tension",
+                "compression",
+                "free-fall",
+                "charpy",
+                "izod",
+                "failure",
+            ]
+            .contains(&t.id());
             assert_eq!(t.missing(&i.design).is_some(), needs, "{}", t.id());
             if needs {
                 assert!(go(t.as_ref(), &i, |_| {}).is_err());
