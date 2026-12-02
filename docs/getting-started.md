@@ -59,8 +59,8 @@ Open **Tests** (F3), pick a test, check its settings and press **Run test** (Ctr
 | Fatigue | Cycles to failure at the worst points, and a safety factor, for a chosen load cycle | minutes |
 | Fracture prediction | Where cracks would start, which way they run, the longest safe crack and cycles to grow it | minutes |
 | Free fall | Dropped onto a rigid floor: contact force, deceleration, stress, damage, rebound | seconds to minutes |
-| Charpy | The standard notched bar (ISO 148) broken by a pendulum: absorbed energy, force against time | a few minutes |
-| Izod | The standard plastics bar (ISO 180) clamped upright and struck: absorbed energy | a few minutes |
+| Charpy | The standard notched bar (ISO 148) broken by a pendulum: absorbed energy, force against time | about 20 s on a graphics card, minutes on the software renderer |
+| Izod | The standard plastics bar (ISO 180) clamped upright and struck: absorbed energy | about 25 s on a graphics card |
 | Test to Failure | Your part pulled apart until it breaks: load and movement, energy to break, where it broke | a minute or more |
 
 A test needing material data that is missing is greyed out and says what is missing. Charpy, Izod and Test to Failure need the material's elongation at break and fracture toughness; in the built-in library aluminium 6061-T6 and titanium Ti-6Al-4V have both. Warnings in yellow say where a result goes beyond what the model or the data can tell you; read them. Open **Assumptions** to see how each number was found.

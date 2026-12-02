@@ -712,6 +712,48 @@ mod tests {
 }
 
 #[cfg(test)]
+mod folds {
+    use super::*;
+
+    /// A faceted surface can fold a little in front of its own outline; a triangle next to
+    /// an edge does not hide that edge.
+    #[test]
+    fn a_neighbouring_triangle_does_not_hide_an_edge() {
+        // Edge A-B is an open edge of the first triangle; the second shares A and leans
+        // towards the viewer over part of A-B.
+        let points: Vec<[f64; 3]> = vec![
+            [0.0, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [0.005, -0.01, 0.0],
+            [0.01, 0.005, 0.003],
+            [0.005, -0.005, 0.003],
+        ];
+        let tris = vec![[0u32, 1, 2], [0, 3, 4]];
+        let t64: Vec<Tri> = tris.iter().map(|t| t.map(|i| points[i as usize])).collect();
+        let lines = Lines::new(&t64);
+        let out = draw_view(
+            &points, &tris, &lines, FRONT, 1.0, [0.0; 2], [-0.01; 3], [0.02; 3],
+        );
+        assert!(out.hidden.is_empty(), "{:?}", out.hidden);
+        // A far triangle that is not a neighbour still hides it.
+        let mut far = points.clone();
+        far.extend([
+            [0.002, 0.002, 0.005],
+            [0.008, 0.002, 0.005],
+            [0.005, -0.004, 0.005],
+        ]);
+        let mut ft = tris.clone();
+        ft.push([5, 6, 7]);
+        let f64t: Vec<Tri> = ft.iter().map(|t| t.map(|i| far[i as usize])).collect();
+        let lines = Lines::new(&f64t);
+        let out = draw_view(
+            &far, &ft, &lines, FRONT, 1.0, [0.0; 2], [-0.01; 3], [0.02; 3],
+        );
+        assert!(!out.hidden.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod ring {
     use super::*;
     use std::collections::HashMap;

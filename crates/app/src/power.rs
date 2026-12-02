@@ -94,8 +94,11 @@ mod tests {
 
     #[test]
     fn small_memory_and_small_blocks_cap_the_model() {
-        let p = fit(AdapterKind::Integrated, 2 * GB, Some(4 * GB), false);
-        assert!(p.max_cells * topo_core::design::BYTES_PER_CELL <= 4 * GB * 2 / 5);
+        // 2 GB of memory: the model may use 40 % of it, well under the 1.5 million cells
+        // integrated graphics get otherwise.
+        let p = fit(AdapterKind::Integrated, 2 * GB, Some(2 * GB), false);
+        assert!(p.max_cells * topo_core::design::BYTES_PER_CELL <= 2 * GB * 2 / 5);
+        assert!(p.max_cells < 1_000_000, "{}", p.max_cells);
         // A 128 MB block limit holds about 466,000 cells.
         let p = fit(AdapterKind::Dedicated, 128 << 20, None, false);
         assert_eq!(p.max_cells, (128 << 20) / BLOCK_BYTES_PER_CELL);

@@ -22,4 +22,4 @@ jobs:
       - name: Build the app
         run: cargo build --release -p toposimlite
       - name: Tests that need no graphics card
-        run: cargo test --release -p topo-core -p topo-tests -p toposimlite
+        run: cargo test --release -p topo-core -p topo-tests -p topo-report -p toposimlite
