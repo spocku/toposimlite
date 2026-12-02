@@ -17,10 +17,15 @@ The spec's stage 6 is larger than one pass. Done in this order, most useful firs
 
 ## Tasks
 
-- [ ] 1 Release build, version shown in the app, CI workflow, release workflow, getting-started download section
-- [ ] 2 OBJ, CSV and HTML report exports with tests
-- [ ] 3 STL import with tests
-- [ ] 4 Tutorial
-- [ ] 5 Panel hide/resize, remembered
-- [ ] 6 Theme hot reload
-- [ ] 7 Bug check, walk-through, results, merge, tag, release `v1.0.0`
+- [x] 1 Release build, version shown in the app, CI workflow, release workflow, getting-started download section
+- [x] 2 OBJ, CSV and HTML report exports with tests
+- [ ] 3 STL import with tests (not done in this pass)
+- [x] 4 Tutorial
+- [x] 5 Panel hide/resize, remembered
+- [x] 6 Theme hot reload
+- [x] 7 Bug check, walk-through, results, merge, tag, release `v1.0.0`
+
+## Execution notes
+
+- egui's resizable panels shrink to their content; the side panels use fixed widths from the saved layout with their own drag handle instead.
+- STL import, the PDF typesetter, ISO 128 drawings, DXF and docking are not done; they are on the roadmap.

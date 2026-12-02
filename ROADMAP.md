@@ -9,9 +9,14 @@ Nothing is finished until its checks pass.
 - [x] 3. Bone-like structures, real constraints, final-shape analysis
 - [x] 4. Tension, compression, suspended, rotation, fatigue, crack prediction
 - [x] 5. Free fall, Charpy, Izod, Test to Failure
-- [ ] 6. Themes, imports, exports, reports, tutorial, portable app
+- [x] 6. Themes, imports, exports, reports, tutorial, portable app
 
 ## Planned, not now
+
+- Importing STL and OBJ parts
+- PDF reports through an embedded typesetter, ISO 128 drawings, DXF contours
+- Docking and floating panels
+- A graphics-card impact engine; Charpy and Izod on the drawn part
 
 - Older and lower-power systems
 - Anisotropic PLA and bone
