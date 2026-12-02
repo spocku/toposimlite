@@ -71,6 +71,7 @@ const WALKS: [(&str, &[&str]); 4] = [
             "test-suspended",
             "test-rotation",
             "test-buckling",
+            "6-aluminium",
             "test-fatigue",
             "test-fracture",
             "8-optimize",
@@ -130,9 +131,11 @@ impl App {
     }
 
     /// The finished test's result is what the scene was last asked to draw.
+    /// Also true when the test ended with an error, so the walk-through goes on.
     fn test_shown(&self) -> bool {
         !self.bench.running()
-            && self.bench.outcome().is_some_and(|o| {
+            && self.bench.run.is_some()
+            && self.bench.outcome().is_none_or(|o| {
                 o.view.is_none() || self.submitted.is_some_and(|k| k.1 == self.bench.key())
             })
     }
@@ -308,6 +311,15 @@ impl App {
                     self.bench.optimized = false;
                     self.tab = Tab::Tests;
                 }
+                "6-aluminium" => {
+                    // Structural steel has no fatigue or toughness data; this alloy has both.
+                    if let Some(m) = topo_core::library()
+                        .into_iter()
+                        .find(|m| m.name.contains("6061"))
+                    {
+                        self.doc.design.material = m;
+                    }
+                }
                 "8-optimize" => {
                     self.tab = Tab::Model;
                     self.do_action(ctx, Action::Optimize);
@@ -374,7 +386,10 @@ impl App {
                             o.warnings.join(" / ")
                         ));
                     }
-                    _ => s.notes.push(format!("{name}: no result")),
+                    _ => {
+                        let why = self.log.last().map(|l| l.1.clone()).unwrap_or_default();
+                        s.notes.push(format!("{name}: no result: {why}"));
+                    }
                 }
             }
             if let Some(r) = &self.run {
@@ -393,7 +408,7 @@ impl App {
                         .push(format!("{name}: {state:?} {}", last.unwrap_or_default()));
                 }
             }
-            if t > 400.0 {
+            if t > patience {
                 s.notes.push(format!("{name}: TIMED OUT"));
             }
             let (file, done) = (s.folder.join(format!("{name}.png")), s.saved.clone());

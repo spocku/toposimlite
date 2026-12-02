@@ -25,7 +25,8 @@ fn short(v: f64) -> String {
     if a == 0.0 {
         "0".into()
     } else if !(1e-3..1e5).contains(&a) {
-        format!("{v:.0e}")
+        // One decimal, so 1.5e6 and 2e6 stay apart; a bare ".0" is dropped.
+        format!("{v:.1e}").replace(".0e", "e")
     } else if a >= 100.0 {
         format!("{v:.0}")
     } else if a >= 1.0 {
@@ -108,7 +109,7 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
         hi[a] += pad;
     }
     let area = Rect::from_min_max(
-        rect.left_top() + Vec2::new(54.0, 24.0),
+        rect.left_top() + Vec2::new(54.0, 42.0),
         rect.right_bottom() - Vec2::new(12.0, 34.0),
     );
     let to = |q: [f64; 2]| {
@@ -171,9 +172,10 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
         font.clone(),
         dim,
     );
+    // Under the title rather than beside it, so the two never run into each other.
     p.text(
-        Pos2::new(rect.right() - 8.0, rect.top() + 4.0),
-        Align2::RIGHT_TOP,
+        Pos2::new(rect.left() + 6.0, rect.top() + 22.0),
+        Align2::LEFT_TOP,
         axis(&c.y.label, uy),
         font.clone(),
         dim,
@@ -210,9 +212,15 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
     for (name, q) in &marks {
         let at = to(*q);
         p.circle_stroke(at, 4.0, Stroke::new(1.5, color(&t.danger)));
+        // Near the right edge the label goes on the left of its mark.
+        let left = at.x > area.right() - 70.0;
         p.text(
-            at + Vec2::new(6.0, -6.0),
-            Align2::LEFT_BOTTOM,
+            at + Vec2::new(if left { -6.0 } else { 6.0 }, -6.0),
+            if left {
+                Align2::RIGHT_BOTTOM
+            } else {
+                Align2::LEFT_BOTTOM
+            },
             name,
             font.clone(),
             ink,
@@ -231,5 +239,8 @@ mod tests {
         assert_eq!(step(1234.0), 200.0);
         assert_eq!(short(0.25), "0.250");
         assert_eq!(short(250.0), "250");
+        assert_eq!(short(1.5e6), "1.5e6");
+        assert_eq!(short(2e6), "2e6");
+        assert_eq!(short(2.5e6), "2.5e6");
     }
 }

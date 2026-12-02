@@ -406,6 +406,27 @@ mod tests {
     }
 
     #[test]
+    fn tension_and_compression_colours_stay_apart() {
+        // Compression is drawn in `info`, tension in the third ramp colour.
+        for t in &load().0 {
+            let (a, b) = (color(&t.info), color(&t.ramp[2]));
+            let d: f32 = [a.r(), a.g(), a.b()]
+                .iter()
+                .zip([b.r(), b.g(), b.b()])
+                .map(|(x, y)| (*x as f32 - y as f32).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            assert!(
+                d > 150.0,
+                "{}: {} and {} look alike ({d:.0})",
+                t.name,
+                t.info,
+                t.ramp[2]
+            );
+        }
+    }
+
+    #[test]
     fn azure_matches_the_azure_look() {
         let t = load().0.into_iter().find(|t| t.name == "Azure").unwrap();
         assert_eq!(t.background, "#02203c");

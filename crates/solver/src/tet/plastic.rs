@@ -3,7 +3,7 @@
 //! rigid flat platens with friction.
 use super::fem::{Dmat, Elastic, Model, Sym};
 use super::shape::ShapeError;
-use super::sparse::{add, conjugate_gradients, dot};
+use super::sparse::{add, conjugate_gradients, dot, Blocks, Multigrid};
 use crate::element::elasticity;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -164,6 +164,12 @@ pub struct Nonlinear<'a> {
     /// Displacements at the end of the last finished step.
     base: Vec<f64>,
     spring: f64,
+    /// Multigrid built from an earlier tangent, kept while it still works well: building it
+    /// costs far more than a few extra conjugate-gradient steps.
+    precond: Option<Multigrid>,
+    /// Conjugate-gradient steps the first solve with it took, and whether to rebuild it.
+    fresh_cost: usize,
+    stale: bool,
 }
 
 pub struct StepReport {
@@ -211,6 +217,9 @@ impl<'a> Nonlinear<'a> {
             points: vec![[Point::default(); 4]; model.tets.len()],
             touch: vec![vec![Touch::default(); outer.len()]; platens.len()],
             spring: 20.0 * law.e / model.spacing,
+            precond: None,
+            fresh_cost: 0,
+            stale: true,
             outer,
             platens,
             law,
@@ -225,6 +234,38 @@ impl<'a> Nonlinear<'a> {
     }
 
     /// Platen forces on the part, and their stiffness per point (diagonal per direction).
+    /// Multigrid for the current tangent `k` (contact springs included). The coarse levels see
+    /// each element as elastic material softened as a whole: the tangent's own
+    /// direction-dependent softening confuses them.
+    fn preconditioner(
+        &self,
+        tangents: &[[Dmat; 4]],
+        contact: &[(usize, [f64; 3], [f64; 3])],
+        k: Blocks,
+        fixed: &[bool],
+    ) -> Multigrid {
+        let elastic = self.elastic.d;
+        let full: f64 = (0..6).map(|i| elastic[i][i]).sum();
+        let mut vertex = self.model.vertex_stiffness_with(|t| {
+            let now: f64 = tangents[t]
+                .iter()
+                .map(|d| (0..6).map(|i| d[i][i]).sum::<f64>())
+                .sum::<f64>()
+                / 4.0;
+            let s = (now / full).clamp(1e-3, 1.0);
+            elastic.map(|r| r.map(|v| v * s))
+        });
+        for (n, _, s) in contact {
+            if *n < self.model.corners {
+                let d = vertex.find(*n, *n as u32);
+                for a in 0..3 {
+                    vertex.val[d][4 * a] += s[a];
+                }
+            }
+        }
+        self.model.multigrid(k, vertex, fixed)
+    }
+
     fn contact(&self, u: &[f64]) -> (Vec<(usize, [f64; 3], [f64; 3])>, Vec<Vec<Touch>>) {
         let mut out = vec![];
         let mut all = vec![];
@@ -368,45 +409,40 @@ impl<'a> Nonlinear<'a> {
                 })
                 .collect();
             let mut k = self.model.stiffness(|t, q| tangents[t][q]);
-            // The multigrid follows the material as it yields, or it would need many more
-            // steps of conjugate gradients.
-            // The coarse levels see each element as elastic material softened as a whole:
-            // the tangent's own direction-dependent softening confuses them.
-            let elastic = self.elastic.d;
-            let full: f64 = (0..6).map(|i| elastic[i][i]).sum();
-            let mut vertex = self.model.vertex_stiffness_with(|t| {
-                let now: f64 = tangents[t]
-                    .iter()
-                    .map(|d| (0..6).map(|i| d[i][i]).sum::<f64>())
-                    .sum::<f64>()
-                    / 4.0;
-                let s = (now / full).clamp(1e-3, 1.0);
-                elastic.map(|r| r.map(|v| v * s))
-            });
             for (n, _, s) in &contact {
                 let d = k.find(*n, *n as u32);
                 for a in 0..3 {
                     k.val[d][4 * a] += s[a];
                 }
-                if *n < self.model.corners {
-                    let d = vertex.find(*n, *n as u32);
-                    for a in 0..3 {
-                        vertex.val[d][4 * a] += s[a];
-                    }
-                }
             }
-            let mg = self.model.multigrid(k, vertex, fixed);
-            let k = mg.matrix();
+            let rebuild = self.stale || self.precond.is_none();
+            if rebuild {
+                self.precond = Some(self.preconditioner(&tangents, &contact, k.clone(), fixed));
+            }
+            k.hold(fixed);
+            let mg = self.precond.as_ref().expect("built above");
             let mut du = vec![0.0; u.len()];
             let cg = conjugate_gradients(
                 |x, y| k.multiply(x, y),
-                &mg,
+                mg,
                 &r,
                 &mut du,
-                (0.1 * rel).clamp(1e-7, 1e-2),
+                // Inexact Newton: each step solved to a tenth of its own size. Asking more
+                // (a tenth of the residual) took 93 s instead of 69 s on the compression test,
+                // with the same answers.
+                0.1,
                 80,
                 cancel,
             );
+            // Rebuild when the kept one has clearly fallen behind the material.
+            if rebuild {
+                self.fresh_cost = cg.iterations;
+                self.stale = false;
+            } else if cg.iterations > (2 * self.fresh_cost).max(self.fresh_cost + 12)
+                || !cg.converged
+            {
+                self.stale = true;
+            }
             if cg.cancelled {
                 return Err(ShapeError::Cancelled);
             }

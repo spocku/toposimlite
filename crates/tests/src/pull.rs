@@ -456,7 +456,7 @@ fn beyond_the_data(
         let carry = section * u.value;
         if peak > carry {
             out.push(format!(
-                "The highest load is {:.0} % of what the smallest section carries at the ultimate                  strength. A real part necks and loses load before that; this model cannot neck,                  so the curve past that point is too high.",
+                "The highest load is {:.0} % of what the smallest section carries at the ultimate strength. A real part necks and loses load before that; this model cannot neck, so the curve past that point is too high.",
                 100.0 * peak / carry
             ));
         }
@@ -470,7 +470,7 @@ fn beyond_the_data(
         let s = p[1] / section;
         if s > 1.25 * y.value {
             out.push(format!(
-                "The flow curve yields at about {:.0} MPa (0.2 % offset over the smallest                  section), above the listed yield strength of {:.0} MPa. The curve was fitted to                  tested material; the listed value is a minimum.",
+                "The flow curve yields at about {:.0} MPa (0.2 % offset over the smallest section), above the listed yield strength of {:.0} MPa. The curve was fitted to tested material; the listed value is a minimum.",
                 s / 1e6,
                 y.value / 1e6
             ));
@@ -737,6 +737,11 @@ mod tests {
         );
         assert!(
             o.warnings.iter().any(|w| w.contains("listed yield")),
+            "{:?}",
+            o.warnings
+        );
+        assert!(
+            o.warnings.iter().all(|w| !w.contains("  ")),
             "{:?}",
             o.warnings
         );

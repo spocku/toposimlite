@@ -33,6 +33,22 @@ The result card says **Converged**, **Stopped** (with what was missed) or **No d
 
 **Solid** may be removed by the optimizer, **Must stay** may not, **Hole** is empty. Where shapes overlap, the later one wins. Exact numbers are on the right.
 
+## Virtual tests
+
+Open **Tests** (F3), pick a test, check its settings and press **Run test** (Ctrl+T). **As drawn** tests the part you drew; **Optimized** tests the shape the last optimization left.
+
+| Test | What it tells you | Typical time |
+|---|---|---|
+| Tension | Load and movement, stiffness, yield (0.2 % offset), highest load, predicted break | 2-3 min |
+| Compression | The same between two platens with friction, plus the buckling load | can take 15 min |
+| Suspended | Hanging from its supports under its own weight and hung masses: reactions, sag, stress | seconds |
+| Rotation | Spinning at a set speed: stress, growth, the speed where it yields and an estimated burst speed | seconds |
+| Buckling | How many times the load it can take before it buckles sideways | seconds |
+| Fatigue | Cycles to failure at the worst points, and a safety factor, for a chosen load cycle | minutes |
+| Fracture prediction | Where cracks would start, which way they run, the longest safe crack and cycles to grow it | minutes |
+
+A test needing material data that is missing is greyed out and says what is missing. Warnings in yellow say where a result goes beyond what the model or the data can tell you; read them. Open **Assumptions** to see how each number was found.
+
 ## Reading results
 
 - Colours stop at the value 99 % of the part is below; the true peak is written next to the scale.
@@ -45,6 +61,8 @@ The result card says **Converged**, **Stopped** (with what was missed) or **No d
 ## Your own themes
 
 Copy a file from `assets/themes` into `%APPDATA%\toposimlite\themes`, change it, and pick the theme again. Fonts go in `%APPDATA%\toposimlite\fonts`.
+
+Every built-in theme (CRT, CRT Console, Azure, White Paper) uses VCR OSD Mono if `VCR_OSD_MONO_1.001.ttf` is in that fonts folder. It is not included because its author published no licence text; without it the app uses VT323.
 
 ## Trouble
 

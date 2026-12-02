@@ -22,6 +22,13 @@
 
 - [x] 1 `solver`: plasticity (return map, consistent tangent), buckling, rigid platens
 - [x] 2 `tests`: registry, rig, the seven tests, each checked against theory (plastic bar, thick spinning disk, hanging bar weight, Euler column, Goodman, Paris integral)
-- [ ] 3 `app`: Tests tab (list, form, run, progress, stop, rows, curves, coloured part, crack paths); each result gets its own picture
-- [ ] 4 Deliberate-bug check, full test run, walk-through of every test on screen 1
-- [ ] 5 Results, documents, merge, tag
+- [x] 3 `app`: Tests tab (list, form, run, progress, stop, rows, curves, coloured part, crack paths); each result gets its own picture
+- [x] 4 Deliberate-bug check, full test run, walk-through of every test on screen 1
+- [x] 5 Results, documents, merge, tag
+
+## Execution notes
+
+- Tests tab bug found in review: a second test kept the first test's picture (the scene key had no run number).
+- Walk-through first stalled on Fatigue: structural steel has no fatigue or toughness data, so the test was switched off and never ended. The walk now switches to aluminium for those tests and treats an error as an end.
+- Speed, measured with a temporary profile: about 90 % of a nonlinear step was the inner linear solve. Keeping the multigrid and solving each Newton step only to a tenth of its own size took the compression check from 121 s to 69 s.
+- On request during this stage: Verify stutter fixed (half the processors for background work), and the blue preset restyled after the user's Azure look (colours only, no water animation).

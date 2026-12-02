@@ -2,7 +2,7 @@
 
 A Windows app for mechanical engineering students: draw a solid, choose a material, apply loads, see where stress goes, remove excess material, and test the result.
 
-> **Status: stage 3 of 6 done.** You can draw, load, analyze and optimize a part, make it bone-like or keep it under a stress limit, check the smooth final shape and export STL. Virtual tests, fatigue and fracture come next.
+> **Status: stage 4 of 6 done.** You can draw, load, analyze and optimize a part, make it bone-like or keep it under a stress limit, check the smooth final shape, run virtual tests (tension, compression, hanging, spinning, buckling, fatigue, crack prediction) and export STL. Impact tests and a download come next.
 
 ![Final-shape check of an L-bracket](docs/images/stage-3-final-shape.png)
 
@@ -28,7 +28,7 @@ The first version targets an NVIDIA RTX 5050 laptop. Support for older systems i
 |---|---|
 | Full design | [docs/superpowers/specs](docs/superpowers/specs/2026-12-01-toposimlite-design.md) |
 | How to use it | [docs/getting-started.md](docs/getting-started.md) |
-| Speed and accuracy measurements | [stage 1](docs/results/stage-1.md), [stage 2](docs/results/stage-2.md), [stage 3](docs/results/stage-3.md) |
+| Speed and accuracy measurements | [stage 1](docs/results/stage-1.md), [stage 2](docs/results/stage-2.md), [stage 3](docs/results/stage-3.md), [stage 4](docs/results/stage-4.md) |
 | What comes next | [ROADMAP.md](ROADMAP.md) |
 | What changed | [CHANGELOG.md](CHANGELOG.md) |
 | Suggest an idea or report a bug | Issues tab, New issue |

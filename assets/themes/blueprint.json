@@ -21,6 +21,6 @@
   "warning": "#e8b92e",
   "danger": "#e8574a",
   "info": "#9fb6ff",
-  "ramp": ["#0b3256", "#2079c3", "#5cadee", "#f2f8ff"],
+  "ramp": ["#0b3256", "#2079c3", "#e8b92e", "#f2f8ff"],
   "effects": { "scanlines": 0, "mesh": 0, "glow": 0, "band": 0, "tube": 0.7 }
 }
