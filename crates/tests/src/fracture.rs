@@ -397,7 +397,7 @@ impl Test for Fracture {
             &crate::statics::names(&input.design),
         );
         let n = bodies.len();
-        ramp(&mut w, bodies, still(n));
+        ramp(&mut w, bodies, true, still(n));
         o.view = Some(w);
         Ok(o)
     }

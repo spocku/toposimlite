@@ -215,7 +215,8 @@ pub struct Body {
 /// One moment of a test, for playing it back.
 ///
 /// On a `Timeline::Ramp` the frames carry no copies: `displacement` is empty and `values` is
-/// none, and the player draws `View::displacement` (and `View::layers[0]`) scaled by `t`.
+/// none. The player draws `View::displacement` scaled by `t`; it scales `View::layers[0]` by `t`
+/// only when `View::linear_layer` is true, and otherwise shows the final layer throughout.
 #[derive(Clone)]
 pub struct Frame {
     /// Load share for a ramp; seconds, or share of the run, for a history.
@@ -253,6 +254,9 @@ pub struct View {
     /// Empty when the test has nothing to play back.
     pub frames: Arc<Vec<Frame>>,
     pub timeline: Timeline,
+    /// Whether `layers[0]` grows in step with the load, so a load ramp may scale it by `t`
+    /// (linear stress). False for safety factors, buckling and plastic results.
+    pub linear_layer: bool,
 }
 
 /// What a test found.

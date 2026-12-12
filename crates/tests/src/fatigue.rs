@@ -240,7 +240,7 @@ impl Test for Fatigue {
             &crate::statics::names(&input.design),
         );
         let n = bodies.len();
-        ramp(&mut w, bodies, still(n));
+        ramp(&mut w, bodies, false, still(n));
         o.view = Some(w);
         Ok(o)
     }
@@ -296,5 +296,9 @@ mod tests {
         let got = o.value("Life").unwrap();
         assert!((got / want).ln().abs() < 0.3, "{got} {want}");
         assert!((o.value("Stress amplitude").unwrap() / 75e6 - 1.0).abs() < 0.03);
+        // A safety factor does not grow with the load: the ramp shows it as it is.
+        let v = o.view.as_ref().unwrap();
+        assert_eq!(v.timeline, crate::Timeline::Ramp);
+        assert!(!v.linear_layer);
     }
 }

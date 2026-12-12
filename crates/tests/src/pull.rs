@@ -504,7 +504,7 @@ fn finish(
     }
     let l = layers(&n.corner_stress(), Some(n.corner_plastic()));
     let mut w = view(&rig.mesh, rig.model.clone(), n.u.clone(), l);
-    ramp(&mut w, bodies, poses);
+    ramp(&mut w, bodies, false, poses);
     o.view = Some(w);
 }
 
@@ -814,6 +814,8 @@ mod tests {
             .iter()
             .all(|f| f.displacement.is_empty() && f.values.is_none() && f.alive.is_none()));
         assert!(v.displacement.iter().any(|d| *d != 0.0));
+        // Plastic stress does not grow in step with the load: the final layer is shown.
+        assert!(!v.linear_layer);
         // Two grips; the far one moves along the bar with the ramp, the near one stays.
         assert_eq!(v.bodies.len(), 2);
         for f in v.frames.iter() {

@@ -198,7 +198,7 @@ impl Test for Suspended {
         let mut w = view(&p.mesh, Arc::new(p.model.clone()), r.displacement, l);
         let bodies = support_bodies(&p.model, &p.supports, &names(&input.design));
         let n = bodies.len();
-        ramp(&mut w, bodies, still(n));
+        ramp(&mut w, bodies, true, still(n));
         o.view = Some(w);
         Ok(o)
     }
@@ -451,7 +451,7 @@ impl Test for Rotation {
         let mut w = view(&mesh, model.clone(), u, l);
         let bodies = support_bodies(m, &holds, &names(&input.design));
         let n = bodies.len();
-        ramp(&mut w, bodies, still(n));
+        ramp(&mut w, bodies, true, still(n));
         o.view = Some(w);
         Ok(o)
     }
@@ -640,7 +640,7 @@ impl Test for Buckling {
         let mut w = view(&p.mesh, Arc::new(p.model.clone()), shown, l);
         let bodies = support_bodies(&p.model, &p.supports, &names(&input.design));
         let n = bodies.len();
-        ramp(&mut w, bodies, still(n));
+        ramp(&mut w, bodies, false, still(n));
         o.view = Some(w);
         Ok(o)
     }
@@ -670,6 +670,10 @@ mod tests {
         let weight = rho * g * l * 0.0025;
         assert!((o.value("Reaction at Wall").unwrap() / weight - 1.0).abs() < 1e-3);
         assert!(o.valid);
+        assert!(
+            o.view.as_ref().unwrap().linear_layer,
+            "linear stress ramps with the load"
+        );
     }
 
     #[test]

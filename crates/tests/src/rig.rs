@@ -222,6 +222,7 @@ pub fn view(
         bodies: Arc::new(vec![]),
         frames: Arc::new(vec![]),
         timeline: crate::Timeline::Ramp,
+        linear_layer: false,
     }
 }
 
@@ -361,9 +362,15 @@ pub fn grip_bodies(lo: [f64; 3], hi: [f64; 3], axis: usize, depth: f64) -> Vec<B
 }
 
 /// Plays a static answer as a load ramp: `RAMP_FRAMES` frames from no load (t = 0) to the full
-/// one (t = 1). The frames hold no copies; the player scales the answer by `t`. `poses` gives
-/// the bodies' poses at a load share.
-pub fn ramp(view: &mut View, bodies: Vec<Body>, poses: impl Fn(f64) -> Vec<[f64; 12]>) {
+/// one (t = 1). The frames hold no copies; the player scales the answer by `t`. `linear`: the
+/// first layer grows with the load, so the player may scale it too. `poses` gives the bodies'
+/// poses at a load share.
+pub fn ramp(
+    view: &mut View,
+    bodies: Vec<Body>,
+    linear: bool,
+    poses: impl Fn(f64) -> Vec<[f64; 12]>,
+) {
     view.frames = Arc::new(
         (0..RAMP_FRAMES)
             .map(|i| {
@@ -380,6 +387,7 @@ pub fn ramp(view: &mut View, bodies: Vec<Body>, poses: impl Fn(f64) -> Vec<[f64;
     );
     view.bodies = Arc::new(bodies);
     view.timeline = Timeline::Ramp;
+    view.linear_layer = linear;
 }
 
 /// Ramp for bodies that stay where they are.
