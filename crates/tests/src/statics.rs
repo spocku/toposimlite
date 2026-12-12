@@ -1,5 +1,5 @@
 //! Suspended, rotation and buckling: linear tests.
-use crate::rig::{layers, view, Rig, AXES};
+use crate::rig::{layers, ramp, still, support_bodies, view, Rig, AXES};
 use crate::{choice, number, Ctl, Input, Kind, Outcome, Param, Test, Values};
 use std::sync::Arc;
 use topo_core::design::LoadKind;
@@ -26,6 +26,11 @@ fn part(input: &Input, budget: usize, ctl: &Ctl) -> Result<Part, String> {
         input.cell(),
     )
     .map_err(|e| e.to_string())
+}
+
+/// Names of the design's supports, in order.
+pub(crate) fn names(design: &Design) -> Vec<String> {
+    design.supports.iter().map(|s| s.name.clone()).collect()
 }
 
 fn safety(o: &mut Outcome, input: &Input, peak: f64) {
@@ -190,7 +195,11 @@ impl Test for Suspended {
                 .push(format!("{} loose piece(s) were left out.", p.dropped));
         }
         let l = layers(&r.stress, None);
-        o.view = Some(view(&p.mesh, Arc::new(p.model.clone()), r.displacement, l));
+        let mut w = view(&p.mesh, Arc::new(p.model.clone()), r.displacement, l);
+        let bodies = support_bodies(&p.model, &p.supports, &names(&input.design));
+        let n = bodies.len();
+        ramp(&mut w, bodies, true, still(n));
+        o.view = Some(w);
         Ok(o)
     }
 }
@@ -292,7 +301,7 @@ impl Test for Rotation {
             point: centre,
             omega,
         };
-        let (mesh, model, fixed) = if held {
+        let (mesh, model, fixed, holds) = if held {
             let mut design = input.design.clone();
             design.loads.clear();
             let i = Input {
@@ -301,7 +310,7 @@ impl Test for Rotation {
                 density: input.density.clone(),
             };
             let p = part(&i, BUDGET, ctl)?;
-            (p.mesh, Arc::new(p.model), p.fixed)
+            (p.mesh, Arc::new(p.model), p.fixed, p.supports)
         } else {
             // Three points far apart stop the rigid motions without squeezing anything.
             let m = &rig.model;
@@ -341,7 +350,7 @@ impl Test for Rotation {
                 }
                 fixed[3 * c + k] = false;
             }
-            (rig.mesh.clone(), rig.model.clone(), fixed)
+            (rig.mesh.clone(), rig.model.clone(), fixed, vec![])
         };
         let m = &*model;
         if held_rank(&m.points, 0..m.points.len(), &fixed) < 6 {
@@ -439,7 +448,11 @@ impl Test for Rotation {
                 .push(format!("{} loose piece(s) were left out.", rig.dropped));
         }
         let l = layers(&r.stress, None);
-        o.view = Some(view(&mesh, model.clone(), u, l));
+        let mut w = view(&mesh, model.clone(), u, l);
+        let bodies = support_bodies(m, &holds, &names(&input.design));
+        let n = bodies.len();
+        ramp(&mut w, bodies, true, still(n));
+        o.view = Some(w);
         Ok(o)
     }
 }
@@ -624,7 +637,12 @@ impl Test for Buckling {
             "The view shows the buckled shape, not to scale.".into(),
         ];
         let l = layers(&r.stress, None);
-        o.view = Some(view(&p.mesh, Arc::new(p.model.clone()), shown, l));
+        let mut w = view(&p.mesh, Arc::new(p.model.clone()), shown, l);
+        let bodies = support_bodies(&p.model, &p.supports, &names(&input.design));
+        let n = bodies.len();
+        // The buckled shape grows; the stress layer is that of the given load, so it stays.
+        ramp(&mut w, bodies, false, still(n));
+        o.view = Some(w);
         Ok(o)
     }
 }

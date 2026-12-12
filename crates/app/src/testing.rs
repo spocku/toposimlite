@@ -112,6 +112,8 @@ impl App {
                     cancel: c.cancel,
                     progress: c.progress,
                     gpu,
+                    // Task 10 streams these to the live graphs.
+                    live: &|_, _| {},
                 };
                 topo_tests::run(t.as_ref(), &input, &values, &ctl)
             },

@@ -956,9 +956,36 @@ impl Explicit {
         gpu: &GpuContext,
         limit: f64,
         cancel: &AtomicBool,
+        each: impl FnMut(&Explicit) -> bool,
+    ) -> Result<bool, GpuError> {
+        self.run_on_snapping(gpu, limit, cancel, each, |_, _| {})
+    }
+
+    /// As `run_on`; after every batch the card finishes, `snap` sees the run with a way to read
+    /// the movement of every point at that moment. Reading costs a copy from the card, so
+    /// `snap` reads only when it keeps a snapshot.
+    #[allow(clippy::type_complexity)]
+    pub fn run_on_snapping(
+        &mut self,
+        gpu: &GpuContext,
+        limit: f64,
+        cancel: &AtomicBool,
         mut each: impl FnMut(&Explicit) -> bool,
+        mut snap: impl FnMut(&Explicit, &dyn Fn() -> Option<Vec<[f64; 3]>>),
     ) -> Result<bool, GpuError> {
         let g = GpuExplicit::new(gpu, self)?;
+        let n = self.x0.len();
+        let read = || -> Option<Vec<[f64; 3]>> {
+            let node: Vec<[f32; 4]> = gpu.read(&g.nodes).ok()?;
+            Some(
+                (0..n)
+                    .map(|i| {
+                        let v = node[i * NODE_VEC4 + 1];
+                        [v[0] as f64, v[1] as f64, v[2] as f64]
+                    })
+                    .collect(),
+            )
+        };
         let start = self.energy;
         let mut finished = true;
         'outer: while self.time < limit {
@@ -995,6 +1022,8 @@ impl Explicit {
                     break 'outer;
                 }
             }
+            // The card's state is that of the batch's last line, which `self` now holds.
+            snap(self, &read);
         }
         self.download(gpu, &g, start)?;
         Ok(finished)

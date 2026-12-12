@@ -12,6 +12,7 @@ pub mod statics;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use topo_core::mesh::Tri;
 use topo_core::{Design, Material, Problem, Quantity, Units};
 use topo_solver::tet::fem::Model;
 use topo_solver::tet::shape::ShapeField;
@@ -41,6 +42,9 @@ pub struct Ctl<'a> {
     pub progress: &'a (dyn Fn(&str, f32) + Sync),
     /// The graphics card, for the tests that can run on it (impacts).
     pub gpu: Option<std::sync::Arc<topo_solver::gpu::GpuContext>>,
+    /// Curve index and point, called as each point of a curve is worked out, so the curves
+    /// can be drawn while the test runs.
+    pub live: &'a (dyn Fn(usize, [f64; 2]) + Sync),
 }
 
 impl Ctl<'_> {
@@ -187,6 +191,46 @@ pub struct Path {
     pub value: f64,
 }
 
+/// What the times of a test's frames mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Timeline {
+    /// A static answer shown growing from no load (t = 0) to the full load (t = 1): a load
+    /// ramp, not a history in time.
+    #[default]
+    Ramp,
+    /// Snapshots of a run in time: seconds for impacts and drops; for Test to Failure the share
+    /// of the pull done, from 0 to 1.
+    Time,
+}
+
+/// A rigid part of the test machine (grip, anvil, hammer, floor) in its rest pose.
+#[derive(Clone)]
+pub struct Body {
+    pub name: String,
+    pub tris: Arc<Vec<Tri>>,
+}
+
+/// One moment of a test, for playing it back.
+#[derive(Clone)]
+pub struct Frame {
+    /// Load share for a ramp; seconds, or share of the pull, for a history.
+    pub t: f64,
+    /// Same layout as `View::displacement`.
+    pub displacement: Vec<f64>,
+    /// Values for `View::layers[0]` at this moment, when known.
+    pub values: Option<Vec<f64>>,
+    /// Per body: 3 x 3 rotation (row by row), then translation. A body point `x` is drawn at
+    /// `R x + t`.
+    pub poses: Vec<[f64; 12]>,
+}
+
+/// The pose of a body that has not moved.
+pub const REST: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+/// Frames of a load ramp.
+pub const RAMP_FRAMES: usize = 24;
+/// Most snapshots a run keeps.
+pub const MAX_FRAMES: usize = 120;
+
 #[derive(Clone)]
 pub struct View {
     pub model: Arc<Model>,
@@ -197,6 +241,10 @@ pub struct View {
     pub displacement: Vec<f64>,
     pub layers: Vec<Layer>,
     pub paths: Vec<Path>,
+    pub bodies: Vec<Body>,
+    /// Empty when the test has nothing to play back.
+    pub frames: Vec<Frame>,
+    pub timeline: Timeline,
 }
 
 /// What a test found.
@@ -406,8 +454,37 @@ pub(crate) mod testing {
                 cancel: &cancel,
                 progress: &|_, _| {},
                 gpu: None,
+                live: &|_, _| {},
             },
         )
+    }
+
+    /// Live samples with their curve index.
+    pub type Samples = Vec<(usize, [f64; 2])>;
+
+    /// As `go`, and every live sample with its curve index.
+    pub fn go_live(
+        t: &dyn Test,
+        i: &Input,
+        f: impl Fn(&mut Values),
+    ) -> (Result<Outcome, String>, Samples) {
+        let mut v = Values::defaults(t, &i.design);
+        f(&mut v);
+        let cancel = AtomicBool::new(false);
+        let seen = std::sync::Mutex::new(vec![]);
+        let live = |c: usize, p: [f64; 2]| seen.lock().unwrap().push((c, p));
+        let o = run(
+            t,
+            i,
+            &v,
+            &Ctl {
+                cancel: &cancel,
+                progress: &|_, _| {},
+                gpu: None,
+                live: &live,
+            },
+        );
+        (o, seen.into_inner().unwrap())
     }
 
     #[test]

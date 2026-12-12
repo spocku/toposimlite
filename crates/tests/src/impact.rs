@@ -1,6 +1,9 @@
 //! Impact and breaking on the explicit engine: free fall, Charpy, Izod and Test to Failure.
-use crate::rig::{layers, view, Rig, AXES};
-use crate::{choice, number, Ctl, Curve, Input, Kind, Outcome, Param, Test, Values, View};
+use crate::rig::{body, box_tris, grip_bodies, layers, rod_tris, shifted, turned, view, Rig, AXES};
+use crate::{
+    choice, number, Body, Ctl, Curve, Frame, Input, Kind, Outcome, Param, Test, Timeline, Values,
+    View, MAX_FRAMES, REST,
+};
 use std::sync::Arc;
 use topo_core::{Design, Quantity};
 use topo_solver::tet::explicit::{Energy, Explicit, Fracture, Rigid, Shape, Stuff};
@@ -84,6 +87,296 @@ fn corner_average<T: Copy + Default>(
         .collect()
 }
 
+/// Movement of every mesh point (edge middles too) from the movement of the corners.
+fn spread(model: &Model, u: impl Fn(usize) -> V3) -> Vec<f64> {
+    let mut d = vec![0.0; 3 * model.points.len()];
+    for i in 0..model.corners {
+        d[3 * i..3 * i + 3].copy_from_slice(&u(i));
+    }
+    for t in &model.tets {
+        for (k, [a, b]) in EDGES.iter().enumerate() {
+            let (m, i, j) = (t[4 + k] as usize, t[*a] as usize, t[*b] as usize);
+            for c in 0..3 {
+                d[3 * m + c] = 0.5 * (d[3 * i + c] + d[3 * j + c]);
+            }
+        }
+    }
+    d
+}
+
+/// Most memory the played-back frames of one run may take, bytes.
+const FRAME_BYTES: usize = 256 << 20;
+
+/// One kept moment of a run: corner movements, in single precision to keep it small.
+struct Shot {
+    t: f64,
+    u: Vec<[f32; 3]>,
+    poses: Vec<[f64; 12]>,
+}
+
+/// Snapshots of a run, evenly spaced on its clock. When more than `MAX_FRAMES` are kept, every
+/// other one goes and the spacing doubles, so a run of any length ends with a bounded number.
+struct Recorder {
+    every: f64,
+    next: f64,
+    shots: Vec<Shot>,
+}
+
+impl Recorder {
+    fn new(every: f64) -> Self {
+        Self {
+            every: every.max(1e-12),
+            next: 0.0,
+            shots: vec![],
+        }
+    }
+
+    fn shot(t: f64, u: &[V3], poses: Vec<[f64; 12]>) -> Shot {
+        Shot {
+            t,
+            u: u.iter().map(|v| v.map(|x| x as f32)).collect(),
+            poses,
+        }
+    }
+
+    /// Keeps a snapshot at `t` if one is due; `get` reads the movement only then.
+    fn offer(
+        &mut self,
+        t: f64,
+        get: &dyn Fn() -> Option<Vec<V3>>,
+        poses: impl FnOnce() -> Vec<[f64; 12]>,
+    ) {
+        if t < self.next {
+            return;
+        }
+        if let Some(u) = get() {
+            self.keep(t, &u, poses());
+        }
+    }
+
+    fn keep(&mut self, t: f64, u: &[V3], poses: Vec<[f64; 12]>) {
+        self.shots.push(Self::shot(t, u, poses));
+        if self.shots.len() > MAX_FRAMES {
+            let mut i = 0;
+            self.shots.retain(|_| {
+                i += 1;
+                i % 2 == 1
+            });
+            self.every *= 2.0;
+        }
+        self.next = t + self.every;
+    }
+
+    /// The end of the run, always kept.
+    fn last(&mut self, t: f64, u: &[V3], poses: Vec<[f64; 12]>) {
+        if self.shots.len() > 1 && self.shots.last().is_some_and(|s| s.t >= t) {
+            self.shots.pop();
+        }
+        self.shots.push(Self::shot(t, u, poses));
+        while self.shots.len() > MAX_FRAMES {
+            let k = self.shots.len() - 2;
+            self.shots.remove(k);
+        }
+    }
+}
+
+/// How a rig body moves during a run.
+#[derive(Clone, Copy)]
+enum Motion {
+    Still,
+    /// Along with a rigid body of the run.
+    Slide(usize),
+    /// A pendulum hammer about its pivot, by the distance its striker has gone along `strike`.
+    Swing {
+        rigid: usize,
+        pivot: V3,
+        axis: V3,
+        strike: V3,
+        reach: f64,
+    },
+    /// A grip that follows the watched points along an axis.
+    Pull(usize),
+}
+
+fn poses(m: &[Motion], x: &Explicit) -> Vec<[f64; 12]> {
+    m.iter()
+        .map(|m| match *m {
+            Motion::Still => REST,
+            Motion::Slide(r) => shifted(x.rigid[r].moved),
+            Motion::Swing {
+                rigid,
+                pivot,
+                axis,
+                strike,
+                reach,
+            } => {
+                let gone: f64 = (0..3).map(|k| x.rigid[rigid].moved[k] * strike[k]).sum();
+                turned(axis, gone / reach, pivot)
+            }
+            Motion::Pull(a) => {
+                let mut t = [0.0; 3];
+                t[a] = x.watched.1;
+                shifted(t)
+            }
+        })
+        .collect()
+}
+
+/// Bounds of the part at rest.
+fn bounds(x: &Explicit) -> (V3, V3) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &x.x0 {
+        for a in 0..3 {
+            lo[a] = lo[a].min(p[a]);
+            hi[a] = hi[a].max(p[a]);
+        }
+    }
+    (lo, hi)
+}
+
+fn index(v: V3) -> usize {
+    (0..3)
+        .max_by(|a, b| v[*a].abs().total_cmp(&v[*b].abs()))
+        .unwrap()
+}
+
+/// The machine of a pendulum test: anvils as round bars, vice jaws around the held points, and
+/// the hammer (striker edge, head and arm) swinging about a pivot above the striker. `upright`:
+/// the hammer hangs along the part's length (Izod), else along the striker edge (Charpy).
+fn pendulum_bodies(x: &Explicit, striker: usize, upright: bool) -> (Vec<Body>, Vec<Motion>) {
+    let (lo, hi) = bounds(x);
+    let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
+    let (mut bodies, mut motion) = (vec![], vec![]);
+    for (i, r) in x.rigid.iter().enumerate() {
+        let Shape::Cylinder {
+            point,
+            axis,
+            radius,
+        } = r.shape
+        else {
+            continue;
+        };
+        let c = index(axis);
+        let half = 0.6 * (hi[c] - lo[c]);
+        if i != striker {
+            bodies.push(body(&r.name, rod_tris(point, c, radius, half)));
+            motion.push(if r.mass.is_some() {
+                Motion::Slide(i)
+            } else {
+                Motion::Still
+            });
+            continue;
+        }
+        let strike: V3 = {
+            let n = norm(r.velocity).max(1e-300);
+            r.velocity.map(|v| v / n)
+        };
+        let b = index(strike);
+        let sign = strike[b].signum();
+        let third = 3 - b - c;
+        let up = if upright { third } else { c };
+        let depth = (4.0 * radius).max(0.25 * size);
+        let wide = (2.0 * radius).max(0.15 * size);
+        let mut tris = rod_tris(point, c, radius, half);
+        // From the edge's centre back, away from the way it strikes.
+        let (mut a0, mut a1) = (point, point);
+        a1[b] = point[b] - sign * (radius + depth);
+        a0[c] -= half;
+        a1[c] += half;
+        a0[third] -= wide;
+        a1[third] += wide;
+        let head: (V3, V3) = (
+            std::array::from_fn(|k| a0[k].min(a1[k])),
+            std::array::from_fn(|k| a0[k].max(a1[k])),
+        );
+        tris.extend(box_tris(head.0, head.1));
+        let mid: V3 = std::array::from_fn(|k| 0.5 * (head.0[k] + head.1[k]));
+        let mut arm = (mid, mid);
+        for k in 0..3 {
+            let h = 0.15 * (head.1[k] - head.0[k]);
+            arm.0[k] -= h;
+            arm.1[k] += h;
+        }
+        arm.0[up] = head.1[up];
+        arm.1[up] = head.1[up] + 1.5 * size;
+        tris.extend(box_tris(arm.0, arm.1));
+        // A real pendulum is about as long as a big Charpy machine's; the striker barely
+        // rises over the few millimetres it travels.
+        let reach = 0.8f64.max(15.0 * size);
+        let mut e_up = [0.0; 3];
+        e_up[up] = 1.0;
+        let mut pivot = point;
+        pivot[up] += reach;
+        let axis = [
+            strike[1] * e_up[2] - strike[2] * e_up[1],
+            strike[2] * e_up[0] - strike[0] * e_up[2],
+            strike[0] * e_up[1] - strike[1] * e_up[0],
+        ];
+        bodies.push(body("Hammer", tris));
+        motion.push(Motion::Swing {
+            rigid: i,
+            pivot,
+            axis,
+            strike,
+            reach,
+        });
+        if !x.held.is_empty() {
+            let held: Vec<usize> = x.held.iter().map(|h| h.0).collect();
+            if let Some((v0, v1)) = crate::rig::around(&x.x0, &held, 0.0) {
+                let jaw = 0.2 * size;
+                for (name, from, to) in [
+                    ("Vice jaw", v0[b] - jaw, v0[b]),
+                    ("Vice jaw", v1[b], v1[b] + jaw),
+                ] {
+                    let (mut j0, mut j1) = (v0, v1);
+                    j0[b] = from;
+                    j1[b] = to;
+                    j0[c] -= 0.1 * jaw;
+                    j1[c] += 0.1 * jaw;
+                    j0[up] -= jaw;
+                    bodies.push(body(name, box_tris(j0, j1)));
+                    motion.push(Motion::Still);
+                }
+            }
+        }
+    }
+    (bodies, motion)
+}
+
+/// Snapshots as frames on the final picture's mesh, within the memory allowed.
+fn play(view: &mut View, rec: Recorder, bodies: Vec<Body>) {
+    let model = view.model.clone();
+    let per = 24 * model.points.len().max(1);
+    let cap = (FRAME_BYTES / per).clamp(24, MAX_FRAMES);
+    let mut shots = rec.shots;
+    if shots.len() > cap {
+        let n = shots.len();
+        let keep: Vec<usize> = (0..cap)
+            .map(|i| (i as f64 * (n - 1) as f64 / (cap - 1) as f64).round() as usize)
+            .collect();
+        let mut i = 0;
+        shots.retain(|_| {
+            i += 1;
+            keep.contains(&(i - 1))
+        });
+    }
+    view.frames = shots
+        .into_iter()
+        .map(|s| Frame {
+            t: s.t,
+            displacement: spread(&model, |i| s.u[i].map(|v| v as f64)),
+            values: None,
+            poses: s.poses,
+        })
+        .collect();
+    if let Some(f) = view.frames.last_mut() {
+        f.displacement.clone_from(&view.displacement);
+    }
+    view.bodies = bodies;
+    view.timeline = Timeline::Time;
+}
+
 /// The living elements drawn with their movement, stress and plastic strain.
 fn view_of(x: &Explicit) -> View {
     let mesh = TetMesh {
@@ -98,18 +391,7 @@ fn view_of(x: &Explicit) -> View {
         spacing: 0.0,
     };
     let model = Model::new(&mesh);
-    let mut d = vec![0.0; 3 * model.points.len()];
-    for (i, u) in x.u.iter().enumerate() {
-        d[3 * i..3 * i + 3].copy_from_slice(u);
-    }
-    for t in &model.tets {
-        for (k, [a, b]) in EDGES.iter().enumerate() {
-            let (m, i, j) = (t[4 + k] as usize, t[*a] as usize, t[*b] as usize);
-            for c in 0..3 {
-                d[3 * m + c] = 0.5 * (x.u[i][c] + x.u[j][c]);
-            }
-        }
-    }
+    let d = spread(&model, |i| x.u[i]);
     let stress: Vec<Sym> = corner_average(
         x,
         |e| x.stress[e],
@@ -121,7 +403,14 @@ fn view_of(x: &Explicit) -> View {
 }
 
 /// Energy rows, checks every impact result carries, and the picture.
-fn finish(o: &mut Outcome, x: &Explicit, begin: &Energy, removed_volume: f64) {
+fn finish(
+    o: &mut Outcome,
+    x: &Explicit,
+    begin: &Energy,
+    removed_volume: f64,
+    rec: Recorder,
+    bodies: Vec<Body>,
+) {
     let e = &x.energy;
     o.row(
         "Work by contacts on the part",
@@ -214,7 +503,9 @@ fn finish(o: &mut Outcome, x: &Explicit, begin: &Energy, removed_volume: f64) {
         o.assumptions
             .push("No strain-rate data: strength is the same at any speed.".into());
     }
-    o.view = Some(view_of(x));
+    let mut w = view_of(x);
+    play(&mut w, rec, bodies);
+    o.view = Some(w);
 }
 
 fn removed_volume(x: &Explicit) -> f64 {
@@ -297,15 +588,19 @@ struct Swing {
     x: Explicit,
     begin: Energy,
     speed_after: f64,
+    rec: Recorder,
+    bodies: Vec<Body>,
 }
 
 /// Runs the engine on the graphics card when there is one worth using (a software renderer
 /// is slower than the processor), otherwise on the processor.
+/// `snap` sees the run now and then with a way to read every point's movement.
 fn engine(
     x: &mut Explicit,
     limit: f64,
     ctl: &Ctl,
     mut each: impl FnMut(&Explicit) -> bool,
+    mut snap: impl FnMut(&Explicit, &dyn Fn() -> Option<Vec<V3>>),
 ) -> Result<bool, String> {
     use topo_solver::gpu::AdapterKind;
     if let Some(g) = ctl
@@ -314,12 +609,19 @@ fn engine(
         .filter(|g| g.kind() != AdapterKind::Software)
     {
         return x
-            .run_on(g, limit, ctl.cancel, &mut each)
+            .run_on_snapping(g, limit, ctl.cancel, &mut each, &mut snap)
             .map_err(|e| format!("The graphics card stopped during the impact: {e}"));
     }
-    Ok(x.run(limit, ctl.cancel, each))
+    Ok(x.run(limit, ctl.cancel, |x| {
+        if each(x) {
+            return true;
+        }
+        snap(x, &|| Some(x.u.clone()));
+        false
+    }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn swing(
     mut x: Explicit,
     striker: usize,
@@ -328,35 +630,50 @@ fn swing(
     mass: f64,
     travel: f64,
     ctl: &Ctl,
+    upright: bool,
 ) -> Result<Swing, String> {
     let begin = x.energy;
+    let (bodies, motion) = pendulum_bodies(&x, striker, upright);
+    let mut rec = Recorder::new(travel / v0 / 100.0);
+    rec.keep(0.0, &x.u, poses(&motion, &x));
+    (ctl.live)(0, [0.0, 0.0]);
+    (ctl.live)(1, [0.0, 0.0]);
     let mut peak = 0.0f64;
     let (mut time_force, mut move_force) = (vec![[0.0, 0.0]], vec![[0.0, 0.0]]);
     let mut count = 0usize;
     let mut quiet = 0usize;
     let limit = 3.0 * travel / v0;
-    let ok = engine(&mut x, limit, ctl, |x| {
-        count += 1;
-        let f = norm(x.rigid[striker].force);
-        peak = peak.max(f);
-        if count.is_multiple_of(40) {
-            let moved = x.rigid[striker].moved[axis].abs();
-            time_force.push([x.time, f]);
-            move_force.push([moved, f]);
-            (ctl.progress)("Swinging", 0.1 + 0.85 * (moved / travel).min(1.0) as f32);
-        }
-        // Done when the striker has gone its distance, or has met nothing for a while after
-        // the part broke.
-        quiet = if peak > 0.0 && f < 0.01 * peak {
-            quiet + 1
-        } else {
-            0
-        };
-        x.rigid[striker].moved[axis].abs() >= travel || (x.broken() > 0 && quiet > 4000)
-    })?;
+    let ok = engine(
+        &mut x,
+        limit,
+        ctl,
+        |x| {
+            count += 1;
+            let f = norm(x.rigid[striker].force);
+            peak = peak.max(f);
+            if count.is_multiple_of(40) {
+                let moved = x.rigid[striker].moved[axis].abs();
+                time_force.push([x.time, f]);
+                move_force.push([moved, f]);
+                (ctl.live)(0, [x.time, f]);
+                (ctl.live)(1, [moved, f]);
+                (ctl.progress)("Swinging", 0.1 + 0.85 * (moved / travel).min(1.0) as f32);
+            }
+            // Done when the striker has gone its distance, or has met nothing for a while after
+            // the part broke.
+            quiet = if peak > 0.0 && f < 0.01 * peak {
+                quiet + 1
+            } else {
+                0
+            };
+            x.rigid[striker].moved[axis].abs() >= travel || (x.broken() > 0 && quiet > 4000)
+        },
+        |x, get| rec.offer(x.time, get, || poses(&motion, x)),
+    )?;
     if !ok {
         return Err("Cancelled.".into());
     }
+    rec.last(x.time, &x.u, poses(&motion, &x));
     let v = norm(x.rigid[striker].velocity);
     Ok(Swing {
         absorbed: 0.5 * mass * (v0 * v0 - v * v),
@@ -366,6 +683,8 @@ fn swing(
         speed_after: v,
         begin,
         x,
+        rec,
+        bodies,
     })
 }
 
@@ -505,24 +824,46 @@ impl Test for FreeFall {
         let mut count = 0usize;
         // Contact, then free flight for twenty trips of a wave across the part.
         let settle = 20.0 * size / wave;
-        let ok = engine(&mut x, 0.01, ctl, |x| {
-            count += 1;
-            let f = norm(x.rigid[0].force);
-            if f > 0.0 {
-                first.get_or_insert(x.time);
-                last = x.time;
-            }
-            peak = peak.max(f);
-            if count.is_multiple_of(20) {
-                top_stress = top_stress.max(x.peak_von_mises());
-                curve.push([x.time, f]);
-                (ctl.progress)("Falling", (0.1 + 0.85 * x.time / 0.01) as f32);
-            }
-            first.is_some() && x.time - last > settle
-        })?;
+        // A slab under the floor plane, wider than the part.
+        let (mut f0, mut f1) = (rig.lo, rig.hi);
+        for k in (0..3).filter(|k| *k != a) {
+            f0[k] -= 0.25 * size;
+            f1[k] += 0.25 * size;
+        }
+        if sign < 0.0 {
+            (f0[a], f1[a]) = (point[a] - 0.1 * size, point[a]);
+        } else {
+            (f0[a], f1[a]) = (point[a], point[a] + 0.1 * size);
+        }
+        let bodies = vec![body("Floor", box_tris(f0, f1))];
+        let mut rec = Recorder::new(settle / 40.0);
+        rec.keep(0.0, &x.u, vec![REST]);
+        let ok = engine(
+            &mut x,
+            0.01,
+            ctl,
+            |x| {
+                count += 1;
+                let f = norm(x.rigid[0].force);
+                if f > 0.0 {
+                    first.get_or_insert(x.time);
+                    last = x.time;
+                }
+                peak = peak.max(f);
+                if count.is_multiple_of(20) {
+                    top_stress = top_stress.max(x.peak_von_mises());
+                    curve.push([x.time, f]);
+                    (ctl.live)(0, [x.time, f]);
+                    (ctl.progress)("Falling", (0.1 + 0.85 * x.time / 0.01) as f32);
+                }
+                first.is_some() && x.time - last > settle
+            },
+            |x, get| rec.offer(x.time, get, || vec![REST]),
+        )?;
         if !ok {
             return Err("Cancelled.".into());
         }
+        rec.last(x.time, &x.u, vec![REST]);
         let up: f64 = (0..x.x0.len())
             .map(|i| -x.mass[i] * (0..3).map(|k| x.v[i][k] * down[k]).sum::<f64>())
             .sum::<f64>()
@@ -585,7 +926,7 @@ impl Test for FreeFall {
                 .push(format!("{} loose piece(s) were left out.", rig.dropped));
         }
         let removed = removed_volume(&x);
-        finish(&mut o, &x, &begin, removed);
+        finish(&mut o, &x, &begin, removed, rec, bodies);
         Ok(o)
     }
 }
@@ -606,6 +947,7 @@ fn drawn_report(
             cancel: ctl.cancel,
             progress: &quiet,
             gpu: ctl.gpu.clone(),
+            live: &|_, _| {},
         };
         (ctl.progress)("Coarser mesh first", 0.02);
         // Elements 1.5 times larger: about a third as many.
@@ -628,7 +970,7 @@ fn drawn_report(
     o.assumptions
         .push("Any notch is the one you drew; the part's own shape is tested as it is.".into());
     let removed = removed_volume(&s.x);
-    finish(&mut o, &s.x, &s.begin, removed);
+    finish(&mut o, &s.x, &s.begin, removed, s.rec, s.bodies);
     Ok(o)
 }
 
@@ -877,7 +1219,7 @@ impl Test for Charpy {
                 let rig = Rig::new(input, budget, ctl)?;
                 let mut x = Explicit::new(&rig.mesh, stuff.clone());
                 x.rigid = charpy_bodies(rig.lo, rig.hi, setup, radius, speed, mass);
-                swing(x, 2, setup.strike.0, speed, mass, travel, ctl)
+                swing(x, 2, setup.strike.0, speed, mass, travel, ctl, false)
             };
             return drawn_report("Charpy", input, v, ctl, one, budget);
         }
@@ -906,7 +1248,7 @@ impl Test for Charpy {
                 [0.0, -speed, 0.0],
                 Some(mass),
             ));
-            swing(x, 2, 1, speed, mass, travel, ctl)
+            swing(x, 2, 1, speed, mass, travel, ctl, false)
         };
         let coarse = if v.get("compare") != 0.0 {
             let quiet = |_: &str, _: f32| {};
@@ -914,6 +1256,7 @@ impl Test for Charpy {
                 cancel: ctl.cancel,
                 progress: &quiet,
                 gpu: ctl.gpu.clone(),
+                live: &|_, _| {},
             };
             (ctl.progress)("Coarser mesh first", 0.02);
             Some(one(1.5 * h, &c)?.absorbed)
@@ -932,7 +1275,7 @@ impl Test for Charpy {
             "The pendulum is a striker of mass 2E / v^2 moving in a straight line.".to_string(),
         ]);
         let removed = removed_volume(&s.x);
-        finish(&mut o, &s.x, &s.begin, removed);
+        finish(&mut o, &s.x, &s.begin, removed, s.rec, s.bodies);
         Ok(o)
     }
 }
@@ -997,7 +1340,7 @@ impl Test for Izod {
                 }
                 x.held.extend(held.into_iter().map(|i| (i, [0.0; 3])));
                 x.rigid.push(striker);
-                swing(x, 0, setup.strike.0, speed, mass, travel, ctl)
+                swing(x, 0, setup.strike.0, speed, mass, travel, ctl, true)
             };
             return drawn_report("Izod", input, v, ctl, one, budget);
         }
@@ -1020,7 +1363,7 @@ impl Test for Izod {
                 [-speed, 0.0, 0.0],
                 Some(mass),
             ));
-            swing(x, 0, 0, speed, mass, travel, ctl)
+            swing(x, 0, 0, speed, mass, travel, ctl, true)
         };
         let coarse = if v.get("compare") != 0.0 {
             let quiet = |_: &str, _: f32| {};
@@ -1028,6 +1371,7 @@ impl Test for Izod {
                 cancel: ctl.cancel,
                 progress: &quiet,
                 gpu: ctl.gpu.clone(),
+                live: &|_, _| {},
             };
             (ctl.progress)("Coarser mesh first", 0.02);
             Some(one(1.5 * h, &c)?.absorbed)
@@ -1046,7 +1390,7 @@ impl Test for Izod {
             "The vice holds the lower half rigidly.".to_string(),
         ]);
         let removed = removed_volume(&s.x);
-        finish(&mut o, &s.x, &s.begin, removed);
+        finish(&mut o, &s.x, &s.begin, removed, s.rec, s.bodies);
         Ok(o)
     }
 }
@@ -1126,32 +1470,47 @@ impl Test for Failure {
         x.ramp = Some(0.1 * duration);
         x.watch = Some((right.clone(), axis));
         x.log_energy = true;
-        let ok = engine(&mut x, duration, ctl, |x| {
-            count += 1;
-            let (f, moved) = x.watched;
-            work += 0.5 * (f + last[1]) * (moved - last[0]);
-            last = [moved, f];
-            if f > peak {
-                peak = f;
-                at_peak = moved;
-            }
-            // Measured once the starting ramp is over and until the first break.
-            if x.broken() == 0 && x.time > 0.1 * duration {
-                let inner = x.energy.elastic + x.energy.plastic;
-                if inner > 0.0 {
-                    kinetic_share = kinetic_share.max(x.energy.kinetic / inner);
+        let bodies = grip_bodies(rig.lo, rig.hi, axis, grip);
+        let motion = [Motion::Still, Motion::Pull(axis)];
+        // Played back on the share of the pull, 0 to 1.
+        let mut rec = Recorder::new(1.0 / 100.0);
+        rec.keep(0.0, &x.u, poses(&motion, &x));
+        (ctl.live)(0, [0.0, 0.0]);
+        let ok = engine(
+            &mut x,
+            duration,
+            ctl,
+            |x| {
+                count += 1;
+                let (f, moved) = x.watched;
+                work += 0.5 * (f + last[1]) * (moved - last[0]);
+                last = [moved, f];
+                if f > peak {
+                    peak = f;
+                    at_peak = moved;
                 }
-            }
-            if count.is_multiple_of(50) {
-                curve.push(last);
-                (ctl.progress)("Pulling", (0.1 + 0.85 * x.time / duration) as f32);
-            }
-            x.broken() > 0 && f < 0.02 * peak
-        })?;
+                // Measured once the starting ramp is over and until the first break.
+                if x.broken() == 0 && x.time > 0.1 * duration {
+                    let inner = x.energy.elastic + x.energy.plastic;
+                    if inner > 0.0 {
+                        kinetic_share = kinetic_share.max(x.energy.kinetic / inner);
+                    }
+                }
+                if count.is_multiple_of(50) {
+                    curve.push(last);
+                    (ctl.live)(0, last);
+                    (ctl.progress)("Pulling", (0.1 + 0.85 * x.time / duration) as f32);
+                }
+                x.broken() > 0 && f < 0.02 * peak
+            },
+            |x, get| rec.offer(x.time / duration, get, || poses(&motion, x)),
+        )?;
         if !ok {
             return Err("Cancelled.".into());
         }
+        rec.last(x.time / duration, &x.u, poses(&motion, &x));
         curve.push(last);
+        (ctl.live)(0, last);
         let broke = x.broken() > 0 && last[1] < 0.02 * peak;
         let mut o = Outcome::new("Test to Failure");
         o.row("Highest load", peak, Quantity::Force, "");
@@ -1223,12 +1582,16 @@ impl Test for Failure {
             "Pulled at {:.3} m/s after a ramp, over about two hundred trips of a stress wave along the part, so it counts as slow.",
             speed
         ));
+        o.assumptions.push(
+            "The playback runs over the share of the pull done, from 0 to 1, not in seconds."
+                .into(),
+        );
         if rig.dropped > 0 {
             o.warnings
                 .push(format!("{} loose piece(s) were left out.", rig.dropped));
         }
         let removed = removed_volume(&x);
-        finish(&mut o, &x, &begin, removed);
+        finish(&mut o, &x, &begin, removed, rec, bodies);
         Ok(o)
     }
 }
@@ -1295,6 +1658,60 @@ mod tests {
         let e = o.value("Absorbed energy (estimate)").unwrap();
         assert!(e > 0.01 && e < 5.5, "{e}");
         assert!(o.valid, "{:?}", o.warnings);
+    }
+
+    #[test]
+    fn charpy_hammer_moves() {
+        let i = aluminium(block([0.1, 0.02, 0.02], 10));
+        let o = go(&Charpy, &i, |v| {
+            v.set("detail", 0.0);
+            v.set("compare", 0.0);
+            v.set("travel", 0.003);
+        })
+        .unwrap();
+        let v = o.view.unwrap();
+        assert_eq!(v.timeline, crate::Timeline::Time);
+        assert!(v.frames.len() >= 2 && v.frames.len() <= crate::MAX_FRAMES);
+        let hammer = v
+            .bodies
+            .iter()
+            .position(|b| b.name == "Hammer")
+            .expect("a hammer");
+        assert!(v.bodies.iter().filter(|b| b.name.contains("anvil")).count() == 2);
+        let (a, b) = (&v.frames[0], v.frames.last().unwrap());
+        assert_eq!(a.t, 0.0);
+        let d: f64 = (9..12)
+            .map(|k| (b.poses[hammer][k] - a.poses[hammer][k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        assert!(d > 1e-3, "{d}");
+        // The striker edge has moved about as far as the run says.
+        let n = v.model.points.len();
+        assert!(v.frames.iter().all(|f| f.displacement.len() == 3 * n));
+        assert_eq!(b.displacement, v.displacement);
+    }
+
+    #[test]
+    fn pull_frames_are_bounded_and_ordered() {
+        let i = aluminium(block([0.06, 0.01, 0.01], 30));
+        let o = go(&Failure, &i, |v| {
+            v.set("detail", 0.0);
+        })
+        .unwrap();
+        let v = o.view.unwrap();
+        assert_eq!(v.timeline, crate::Timeline::Time);
+        assert!(
+            v.frames.len() > 10 && v.frames.len() <= crate::MAX_FRAMES,
+            "{}",
+            v.frames.len()
+        );
+        assert!(v.frames.windows(2).all(|w| w[1].t > w[0].t));
+        assert_eq!(v.frames[0].t, 0.0);
+        assert!(v.frames.last().unwrap().t <= 1.0 + 1e-9);
+        // The far grip follows the pull.
+        assert_eq!(v.bodies.len(), 2);
+        let last = v.frames.last().unwrap();
+        assert!(last.poses[1][9] > 0.0 && last.poses[0] == crate::REST);
     }
 
     #[test]
