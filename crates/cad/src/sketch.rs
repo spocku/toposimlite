@@ -858,37 +858,124 @@ pub fn sketch_fillet(s: &mut Sketch, point: usize, radius: f64) -> Result<(), St
     Ok(())
 }
 
-/// Copies of `entities` moved `d` sideways: to the right of each line's direction (outward
-/// for a counter-clockwise loop) and away from arc and circle centres. Lines that shared a
-/// corner meet at the new corner. New points are appended to the sketch; the new entities
-/// are returned for the caller to add.
+/// Copies of `entities` moved `d` sideways. Selected entities that join end to end (same
+/// point or same place, e.g. held by Coincident) are walked as chains; a closed chain is
+/// taken counter-clockwise, so positive `d` moves it outward (concave arcs shrink, convex
+/// ones grow). An open chain moves to the right of its first entity's direction. A lone
+/// circle grows by `d`. Lines meeting at a corner meet at the new corner. New points are
+/// appended to the sketch; the new entities are returned for the caller to add.
 pub fn offset(s: &mut Sketch, entities: &[usize], d: f64) -> Vec<Entity> {
+    if !d.is_finite() {
+        return vec![];
+    }
     let tol = 1e-9 * sketch_size(s);
-    // Requests for points: (old point, position, direction of the line it comes from).
+    let sel: Vec<Entity> = entities
+        .iter()
+        .filter_map(|&e| s.entities.get(e))
+        .filter(|e| valid(s, e) && !matches!(e, Entity::Point { .. }))
+        .cloned()
+        .collect();
+    // Points grouped by place.
+    let mut reps: Vec<[f64; 2]> = Vec::new();
+    let mut cluster = |p: [f64; 2]| -> usize {
+        match reps.iter().position(|r| len(sub(*r, p)) <= tol) {
+            Some(i) => i,
+            None => {
+                reps.push(p);
+                reps.len() - 1
+            }
+        }
+    };
+    let pt = |i: usize| s.points[i];
+    // (start, end) places of open entities, in their own direction.
+    let ends: Vec<Option<(usize, usize)>> = sel
+        .iter()
+        .map(|e| match e {
+            Entity::Line { a, b, .. } => Some((*a, *b)),
+            Entity::Arc { a, b, .. } if a != b => Some((*a, *b)),
+            Entity::Spline { pts, .. } if pts.len() >= 2 && pts.first() != pts.last() => {
+                Some((pts[0], *pts.last().unwrap()))
+            }
+            _ => None,
+        })
+        .map(|o| o.map(|(a, b)| (cluster(pt(a)), cluster(pt(b)))))
+        .collect();
+    // Walk chains and choose each entity's direction along them.
+    let n = sel.len();
+    let mut rev = vec![false; n];
+    let mut seen = vec![false; n];
+    for i in 0..n {
+        let Some((h0, t0)) = ends[i] else { continue };
+        if seen[i] {
+            continue;
+        }
+        seen[i] = true;
+        let mut chain = vec![i];
+        let (mut head, mut tail) = (h0, t0);
+        while tail != head {
+            let Some(j) =
+                (0..n).find(|&j| !seen[j] && ends[j].is_some_and(|(a, b)| a == tail || b == tail))
+            else {
+                break;
+            };
+            let (a, b) = ends[j].unwrap();
+            seen[j] = true;
+            rev[j] = a != tail;
+            tail = if rev[j] { a } else { b };
+            chain.push(j);
+        }
+        while tail != head {
+            let Some(j) =
+                (0..n).find(|&j| !seen[j] && ends[j].is_some_and(|(a, b)| a == head || b == head))
+            else {
+                break;
+            };
+            let (a, b) = ends[j].unwrap();
+            seen[j] = true;
+            rev[j] = b != head;
+            head = if rev[j] { b } else { a };
+            chain.insert(0, j);
+        }
+        if tail == head {
+            let mut ring = Vec::new();
+            for &j in &chain {
+                if let Ok(Some((mut l, _))) = polyline(s, &sel[j]) {
+                    if rev[j] {
+                        l.reverse();
+                    }
+                    ring.extend(l);
+                }
+            }
+            let twice_area: f64 = (0..ring.len())
+                .map(|k| cross(ring[k], ring[(k + 1) % ring.len()]))
+                .sum();
+            if twice_area < 0.0 {
+                for &j in &chain {
+                    rev[j] = !rev[j];
+                }
+            }
+        }
+    }
+    // Requests for points: (place, position, direction of the line it comes from).
     let mut req: Vec<(usize, [f64; 2], Option<[f64; 2]>)> = Vec::new();
     // Entities whose point fields are request ids (`usize::MAX - old` keeps an old point).
     let mut out = Vec::new();
-    let ask = |req: &mut Vec<_>, old: usize, pos: [f64; 2], dir: Option<[f64; 2]>| {
-        req.push((old, pos, dir));
+    let mut ask = |old: usize, pos: [f64; 2], dir: Option<[f64; 2]>| {
+        req.push((cluster(pt(old)), pos, dir));
         req.len() - 1
     };
-    for &e in entities {
-        let Some(ent) = s.entities.get(e) else {
-            continue;
-        };
-        if !valid(s, ent) {
-            continue;
-        }
-        let pt = |i: usize| s.points[i];
+    for (j, ent) in sel.iter().enumerate() {
+        let sign = if rev[j] { -1.0 } else { 1.0 };
         match ent.clone() {
             Entity::Line { a, b, construction } => {
-                let u = unit(sub(pt(b), pt(a)));
+                // Direction of travel; the right of it is outward.
+                let u = scale(unit(sub(pt(b), pt(a))), sign);
                 if u == [0.0, 0.0] {
                     continue;
                 }
-                let n = scale([u[1], -u[0]], d);
-                let a = ask(&mut req, a, add(pt(a), n), Some(u));
-                let b = ask(&mut req, b, add(pt(b), n), Some(u));
+                let nrm = scale([u[1], -u[0]], d);
+                let a = ask(a, add(pt(a), nrm), Some(u));
+                let b = ask(b, add(pt(b), nrm), Some(u));
                 out.push(Entity::Line { a, b, construction });
             }
             Entity::Circle { c, r, construction } => {
@@ -906,14 +993,17 @@ pub fn offset(s: &mut Sketch, entities: &[usize], d: f64) -> Vec<Entity> {
                 b,
                 construction,
             } => {
+                // Travelled counter-clockwise the centre is on the left, so outward is away
+                // from it; travelled clockwise, outward is towards it.
                 let r = len(sub(pt(a), pt(c)));
-                if r + d <= 0.0 || r == 0.0 {
+                let r2 = r + sign * d;
+                if r2 <= 0.0 || r == 0.0 {
                     continue;
                 }
-                let at = |q: usize| add(pt(c), scale(unit(sub(pt(q), pt(c))), r + d));
+                let at = |q: usize| add(pt(c), scale(unit(sub(pt(q), pt(c))), r2));
                 let (pa, pb) = (at(a), at(b));
-                let a = ask(&mut req, a, pa, None);
-                let b = ask(&mut req, b, pb, None);
+                let a = ask(a, pa, None);
+                let b = ask(b, pb, None);
                 out.push(Entity::Arc {
                     c: usize::MAX - c,
                     a,
@@ -925,18 +1015,13 @@ pub fn offset(s: &mut Sketch, entities: &[usize], d: f64) -> Vec<Entity> {
                 if pts.len() < 2 {
                     continue;
                 }
-                let n = pts.len();
-                let ids = (0..n)
+                let m = pts.len();
+                let ids = (0..m)
                     .map(|i| {
                         let prev = pt(pts[i.saturating_sub(1)]);
-                        let next = pt(pts[(i + 1).min(n - 1)]);
-                        let u = unit(sub(next, prev));
-                        ask(
-                            &mut req,
-                            pts[i],
-                            add(pt(pts[i]), scale([u[1], -u[0]], d)),
-                            None,
-                        )
+                        let next = pt(pts[(i + 1).min(m - 1)]);
+                        let u = scale(unit(sub(next, prev)), sign);
+                        ask(pts[i], add(pt(pts[i]), scale([u[1], -u[0]], d)), None)
                     })
                     .collect();
                 out.push(Entity::Spline {
@@ -947,16 +1032,16 @@ pub fn offset(s: &mut Sketch, entities: &[usize], d: f64) -> Vec<Entity> {
             Entity::Point { .. } => {}
         }
     }
-    // Resolve requests into new points.
+    // Resolve requests into new points, place by place.
     let mut final_index = vec![0; req.len()];
     let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, r) in req.iter().enumerate() {
         groups.entry(r.0).or_default().push(i);
     }
-    let mut olds: Vec<usize> = groups.keys().copied().collect();
-    olds.sort_unstable();
-    for old in olds {
-        let g = &groups[&old];
+    let mut places: Vec<usize> = groups.keys().copied().collect();
+    places.sort_unstable();
+    for place in places {
+        let g = &groups[&place];
         if let [i, j] = g[..] {
             if let (Some(u1), Some(u2)) = (req[i].2, req[j].2) {
                 let den = cross(u1, u2);
@@ -1189,6 +1274,9 @@ fn drop_length(s: &mut Sketch, e: usize) {
 /// Removes the piece of a line, arc or circle around `at` between the nearest crossings
 /// with other entities. With no crossing the whole entity is deleted.
 pub fn trim(s: &mut Sketch, entity: usize, at: [f64; 2]) {
+    if !(at[0].is_finite() && at[1].is_finite()) {
+        return;
+    }
     let Some(target) = s.entities.get(entity).cloned() else {
         return;
     };
@@ -1339,6 +1427,9 @@ pub fn trim(s: &mut Sketch, entity: usize, at: [f64; 2]) {
                         b,
                         construction,
                     });
+                    // Both pieces keep one radius.
+                    s.constraints
+                        .push(Constraint::Equal(entity, s.entities.len() - 1));
                 }
             }
             drop_length(s, entity);
@@ -1499,7 +1590,7 @@ pub fn pattern_circular(
     count: usize,
     degrees: f64,
 ) {
-    if count < 2 || !degrees.is_finite() {
+    if count < 2 || !degrees.is_finite() || !(centre[0].is_finite() && centre[1].is_finite()) {
         return;
     }
     let step = if (degrees.abs() - 360.0).abs() < 1e-9 {
@@ -1722,6 +1813,123 @@ mod tests {
         s.entities = new;
         let area = profile(&s).unwrap().area();
         assert!((area - 0.042 * 0.022).abs() < 1e-12, "{area}");
+    }
+
+    fn offset_area(mut s: Sketch, list: &[usize], d: f64) -> f64 {
+        let new = offset(&mut s, list, d);
+        assert_eq!(new.len(), list.len());
+        s.entities = new;
+        s.constraints.clear();
+        profile(&s).unwrap().area()
+    }
+
+    #[test]
+    fn offset_joins_corners_held_by_coincident() {
+        let mut s = loose_rectangle(vec![
+            Length { e: 0, value: 0.04 },
+            Length { e: 1, value: 0.02 },
+        ]);
+        assert_eq!(solve(&mut s), Status::Full);
+        let area = offset_area(s, &[0, 1, 2, 3], 0.001);
+        assert!((area - 0.042 * 0.022).abs() < 1e-12, "{area}");
+    }
+
+    #[test]
+    fn offset_follows_the_loop_not_each_line() {
+        // Two lines drawn against the loop's direction.
+        let mut s = rectangle();
+        s.entities[1] = line(2, 1);
+        s.entities[3] = line(0, 3);
+        let area = offset_area(s.clone(), &[0, 1, 2, 3], 0.001);
+        assert!((area - 0.042 * 0.022).abs() < 1e-12, "{area}");
+        // A clockwise loop still grows outward.
+        for e in &mut s.entities {
+            if let Entity::Line { a, b, .. } = e {
+                std::mem::swap(a, b);
+            }
+        }
+        let area = offset_area(s, &[0, 1, 2, 3], 0.001);
+        assert!((area - 0.042 * 0.022).abs() < 1e-12, "{area}");
+    }
+
+    #[test]
+    fn offset_shrinks_a_concave_fillet() {
+        // An L with its inside corner rounded: that arc is concave.
+        let mut s = sketch(
+            vec![
+                [0.0, 0.0],
+                [0.04, 0.0],
+                [0.04, 0.01],
+                [0.01, 0.01],
+                [0.01, 0.04],
+                [0.0, 0.04],
+            ],
+            vec![
+                line(0, 1),
+                line(1, 2),
+                line(2, 3),
+                line(3, 4),
+                line(4, 5),
+                line(5, 0),
+            ],
+            vec![],
+        );
+        let r = 0.005;
+        sketch_fillet(&mut s, 3, r).unwrap();
+        let k = 1.0 - std::f64::consts::PI / 4.0;
+        let base = profile(&s).unwrap().area();
+        assert!(
+            ((base - (0.0007 + r * r * k)) / base).abs() < 1e-5,
+            "{base}"
+        );
+        let d = 0.001;
+        let area = offset_area(s, &[0, 1, 2, 3, 4, 5, 6], d);
+        let expected =
+            (0.04 + 2.0 * d) * (0.01 + 2.0 * d) + (0.01 + 2.0 * d) * 0.03 + (r - d).powi(2) * k;
+        assert!(
+            ((area - expected) / expected).abs() < 1e-3,
+            "{area} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn tools_ignore_non_finite_input() {
+        let s0 = rectangle();
+        let mut s = s0.clone();
+        assert!(offset(&mut s, &[0, 1, 2, 3], f64::NAN).is_empty());
+        trim(&mut s, 0, [f64::NAN, 0.0]);
+        pattern_circular(&mut s, &[0], [f64::INFINITY, 0.0], 3, 360.0);
+        assert_eq!(s, s0);
+    }
+
+    #[test]
+    fn splitting_an_arc_keeps_one_radius() {
+        // Two upright lines cross the arc; trimming between them splits it.
+        let mut s2 = sketch(
+            vec![
+                [0.0, 0.0],
+                [0.01, 0.0],
+                [-0.01, 0.0],
+                [0.005, -0.02],
+                [0.005, 0.02],
+                [-0.005, -0.02],
+                [-0.005, 0.02],
+            ],
+            vec![
+                Entity::Arc {
+                    c: 0,
+                    a: 1,
+                    b: 2,
+                    construction: false,
+                },
+                line(3, 4),
+                line(5, 6),
+            ],
+            vec![],
+        );
+        trim(&mut s2, 0, [0.0, 0.01]);
+        assert_eq!(s2.entities.len(), 4);
+        assert!(s2.constraints.contains(&Equal(0, 3)));
     }
 
     #[test]
