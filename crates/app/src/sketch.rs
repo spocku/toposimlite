@@ -199,6 +199,7 @@ impl Sketch {
                 fix: [true; 3],
                 kind: topo_core::design::SupportKind::Fixed,
                 faces: None,
+                picks: vec![],
             });
             self.selected = Some(Pick::Support(d.supports.len() - 1));
         } else {
@@ -208,6 +209,7 @@ impl Sketch {
                 kind: LoadKind::Force([0.0, -1000.0, 0.0]),
                 case: 0,
                 faces: None,
+                picks: vec![],
             });
             self.selected = Some(Pick::Load(d.loads.len() - 1));
         }

@@ -930,6 +930,7 @@ mod tests {
             fix: [true; 3],
             kind: topo_core::design::SupportKind::Fixed,
             faces: None,
+            picks: vec![],
         }];
         d.loads = vec![Load {
             name: "Pull".into(),
@@ -940,6 +941,7 @@ mod tests {
             kind: LoadKind::Force([10_000.0, 0.0, 0.0]),
             case: 0,
             faces: None,
+            picks: vec![],
         }];
         let p = d.build(1_000_000).unwrap().problem;
         let (c, q) = quiet();

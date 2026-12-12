@@ -3,7 +3,7 @@ use crate::field::{add, dot, norm, scale, sub, V3};
 use crate::sketch::Status;
 use crate::{features, mesh};
 use topo_core::cad::Model;
-use topo_core::design::{Faces, Region, Role, Solid};
+use topo_core::design::{Faces, Place, Region, Role, Solid};
 use topo_core::mesh::{Part, Tri};
 use topo_core::Design;
 
@@ -166,11 +166,36 @@ pub fn apply(design: &mut Design, built: &Built) {
             region.max = add(region.max, delta);
         }
     };
+    // Places picked in the 3D view: faces follow their part; boxes were picked on the model.
+    let fix_picks = |picks: &mut Vec<Place>| {
+        picks.retain_mut(|p| match p {
+            Place::Faces(f) => match map.get(f.solid) {
+                Some(Some(j)) => {
+                    if was_model[f.solid] {
+                        f.seed = add(f.seed, delta);
+                    }
+                    f.solid = *j;
+                    true
+                }
+                Some(None) => false,
+                None => true,
+            },
+            Place::Region(r) => {
+                if keep {
+                    r.min = add(r.min, delta);
+                    r.max = add(r.max, delta);
+                }
+                true
+            }
+        });
+    };
     for s in &mut design.supports {
         fix(&mut s.faces, &mut s.region);
+        fix_picks(&mut s.picks);
     }
     for l in &mut design.loads {
         fix(&mut l.faces, &mut l.region);
+        fix_picks(&mut l.picks);
     }
 }
 
@@ -845,7 +870,7 @@ mod tests {
 
     #[test]
     fn picked_faces_follow_the_model_when_it_changes_size() {
-        use topo_core::design::{Faces, Load, LoadKind, Region, Support, SupportKind};
+        use topo_core::design::{Faces, Load, LoadKind, Place, Region, Support, SupportKind};
         let mut d = applied();
         let (lo, hi) = topo_core::mesh::bounds(d.solids[0].part.triangles());
         let none = Region {
@@ -869,14 +894,25 @@ mod tests {
             fix: [true; 3],
             kind: SupportKind::Fixed,
             faces: face(bottom),
+            picks: vec![],
         });
+        // The load is picked in the 3D view: a face and a small box on the model.
+        let corner = Region {
+            min: [lo[0], lo[1], lo[2]],
+            max: [lo[0] + 0.001, lo[1] + 0.001, lo[2] + 0.001],
+        };
         d.loads.push(Load {
             name: "End".into(),
             region: none,
             kind: LoadKind::Force([0.0, 0.0, -100.0]),
             case: 0,
-            faces: face(end),
+            faces: None,
+            picks: vec![Place::Faces(face(end).unwrap()), Place::Region(corner)],
         });
+        let picked = |d: &Design| match d.loads[0].picks[0] {
+            Place::Faces(f) => f,
+            Place::Region(_) => unreachable!(),
+        };
         // Taller and longer: the box and the margins change.
         let f = vec![
             rect_on(Plane::front(), [0.0, 0.0], [0.06, 0.02]),
@@ -885,7 +921,7 @@ mod tests {
         apply(&mut d, &rebuild(&model(f)));
         let h = d.size.iter().fold(0.0f64, |m, v| m.max(*v)) / d.cells as f64;
         let sp = d.supports[0].faces.unwrap();
-        let ld = d.loads[0].faces.unwrap();
+        let ld = picked(&d);
         assert!(
             face_distance(&d, sp.seed) < h,
             "{}",
@@ -899,6 +935,12 @@ mod tests {
         let (lo2, _) = topo_core::mesh::bounds(d.solids[0].part.triangles());
         assert!((sp.seed[2] - lo2[2]).abs() < h);
         assert!((ld.seed[0] - lo2[0]).abs() < h);
+        match d.loads[0].picks[1] {
+            Place::Region(r) => {
+                assert!((r.min[0] - lo2[0]).abs() < h && (r.min[2] - lo2[2]).abs() < h)
+            }
+            Place::Faces(_) => unreachable!(),
+        }
         assert!(d.build(5_000_000).is_ok());
 
         // An imported solid ahead of it keeps its faces; the model's index moves.
@@ -912,17 +954,20 @@ mod tests {
             },
         );
         d2.supports[0].faces.as_mut().unwrap().solid = 1;
-        d2.loads[0].faces.as_mut().unwrap().solid = 0;
+        d2.loads[0].picks[0] = Place::Faces(Faces {
+            solid: 0,
+            ..picked(&d2)
+        });
         apply(&mut d2, &rebuild(&model(box_model())));
         assert_eq!(d2.solids.len(), 2);
         assert!(d2.solids[1].from_model);
         assert_eq!(d2.supports[0].faces.unwrap().solid, 1);
-        assert_eq!(d2.loads[0].faces.unwrap().solid, 0);
+        assert_eq!(picked(&d2).solid, 0);
         // Removing the model forgets faces picked on it and keeps the others.
         apply(&mut d2, &Built::default());
         assert_eq!(d2.solids.len(), 1);
         assert!(d2.supports[0].faces.is_none());
-        assert_eq!(d2.loads[0].faces.unwrap().solid, 0);
+        assert_eq!(picked(&d2).solid, 0);
     }
 
     fn applied() -> Design {
@@ -984,6 +1029,7 @@ mod tests {
                 angle: 30.0,
                 spread: 180.0,
             }),
+            picks: vec![],
         });
         d.loads.push(Load {
             name: "Top".into(),
@@ -996,6 +1042,7 @@ mod tests {
                 angle: 30.0,
                 spread: 180.0,
             }),
+            picks: vec![],
         });
         let built = d.build(5_000_000);
         assert!(built.is_ok(), "{:?}", built.err());

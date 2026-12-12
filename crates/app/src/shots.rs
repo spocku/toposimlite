@@ -451,6 +451,7 @@ impl App {
                         fix: [true; 3],
                         kind: topo_core::design::SupportKind::Fixed,
                         faces: None,
+                        picks: vec![],
                     }];
                     d.loads = vec![topo_core::design::Load {
                         name: "Right".into(),
@@ -461,6 +462,7 @@ impl App {
                         kind: topo_core::design::LoadKind::Force([0.0, -800.0, 0.0]),
                         case: 0,
                         faces: None,
+                        picks: vec![],
                     }];
                     self.show_tab(Tab::Sketch);
                 }
@@ -500,6 +502,7 @@ impl App {
                         fix: [true; 3],
                         kind: topo_core::design::SupportKind::Fixed,
                         faces: face(0.0),
+                        picks: vec![],
                     }];
                     d.loads = vec![topo_core::design::Load {
                         name: "Right rim".into(),
@@ -507,6 +510,7 @@ impl App {
                         kind: topo_core::design::LoadKind::Force([0.0, -800.0, 0.0]),
                         case: 0,
                         faces: face(0.076),
+                        picks: vec![],
                     }];
                     self.show_tab(Tab::Sketch);
                 }

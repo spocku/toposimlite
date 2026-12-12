@@ -175,6 +175,17 @@ pub struct Support {
     /// On an imported part: the smooth face around a picked point instead of the box.
     #[serde(default)]
     pub faces: Option<Faces>,
+    /// Places picked in the 3D view. When there are any they replace `faces` and `region`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<Place>,
+}
+
+/// One place a support or load acts on, picked in the 3D view: a face of a part, or a small
+/// box (around a picked edge or point, or a face of a drawn part).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Place {
+    Faces(Faces),
+    Region(Region),
 }
 
 /// A face of an imported part, found from a picked point: every triangle reached from the one
@@ -223,6 +234,10 @@ pub struct Load {
     /// On an imported part: the smooth face around a picked point instead of the box.
     #[serde(default)]
     pub faces: Option<Faces>,
+    /// Places picked in the 3D view. When there are any they replace `faces` and `region`,
+    /// and the load's total is shared over all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<Place>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -609,10 +624,7 @@ impl Design {
             {
                 return Err(BuildError::BadNumber(s.name.clone()));
             }
-            let nodes = match &s.faces {
-                Some(f) => self.pick_faces(&p, f),
-                None => self.pick(&p, &s.region),
-            };
+            let nodes = self.nodes(&p, &s.faces, &s.region, &s.picks);
             if nodes.is_empty() {
                 return Err(BuildError::SupportMisses(s.name.clone()));
             }
@@ -690,10 +702,7 @@ impl Design {
                 });
                 continue;
             }
-            let nodes = match &l.faces {
-                Some(f) => self.pick_faces(&p, f),
-                None => self.pick(&p, &l.region),
-            };
+            let nodes = self.nodes(&p, &l.faces, &l.region, &l.picks);
             if nodes.is_empty() {
                 return Err(BuildError::LoadMisses(l.name.clone()));
             }
@@ -777,12 +786,69 @@ impl Design {
         })
     }
 
+    /// Points a support or load acts on: its picked places together (a point in two of them
+    /// counts once), or else its face or box.
+    fn nodes(
+        &self,
+        p: &Problem,
+        faces: &Option<Faces>,
+        region: &Region,
+        picks: &[Place],
+    ) -> Vec<(usize, f64)> {
+        if picks.is_empty() {
+            return match faces {
+                Some(f) => self.pick_faces(p, f),
+                None => self.pick(p, region),
+            };
+        }
+        let mut at = std::collections::HashMap::new();
+        let mut out: Vec<(usize, f64)> = vec![];
+        for place in picks {
+            let found = match place {
+                Place::Faces(f) => self.pick_faces(p, f),
+                Place::Region(r) => self.pick(p, r),
+            };
+            for (n, w) in found {
+                match at.get(&n) {
+                    Some(&k) => {
+                        let old: &mut (usize, f64) = &mut out[k];
+                        old.1 = old.1.max(w);
+                    }
+                    None => {
+                        at.insert(n, out.len());
+                        out.push((n, w));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The box around a picked place, for drawing it.
+    pub fn place_box(&self, p: &Place) -> Option<Region> {
+        match p {
+            Place::Faces(f) => self.faces_box(f),
+            Place::Region(r) => Some(*r),
+        }
+    }
+
     /// The axis a roller holds: the one nearest the average normal of its face. For a picked
     /// face that is the mean of the triangle normals; for a box, its thinnest direction.
     fn face_axis(&self, s: &Support) -> usize {
         let used = if self.two_d { 2 } else { 3 };
         let mut n = [0.0f64; 3];
-        if let Some(f) = &s.faces {
+        let faces: Vec<Faces> = if s.picks.is_empty() {
+            s.faces.into_iter().collect()
+        } else {
+            s.picks
+                .iter()
+                .filter_map(|p| match p {
+                    Place::Faces(f) => Some(*f),
+                    Place::Region(_) => None,
+                })
+                .collect()
+        };
+        for f in &faces {
             if let Some(solid) = self.solids.get(f.solid) {
                 let tris = solid.part.triangles();
                 for i in crate::mesh::patch(tris, f.seed, f.angle, f.spread) {
@@ -808,7 +874,14 @@ impl Design {
                 }
             }
         }
-        let r = &s.region;
+        let r = s
+            .picks
+            .iter()
+            .find_map(|p| match p {
+                Place::Region(r) => Some(r),
+                Place::Faces(_) => None,
+            })
+            .unwrap_or(&s.region);
         (0..used)
             .min_by(|&a, &b| {
                 (r.max[a] - r.min[a])
@@ -957,6 +1030,7 @@ impl Design {
             fix,
             kind: SupportKind::Fixed,
             faces: None,
+            picks: vec![],
         };
         let force = |name: &str, r: Region, f, case| Load {
             name: name.into(),
@@ -964,6 +1038,7 @@ impl Design {
             kind: LoadKind::Force(f),
             case,
             faces: None,
+            picks: vec![],
         };
         let base = Design::empty();
 
@@ -1086,6 +1161,7 @@ impl Design {
                     kind: LoadKind::Torque([60.0, 0.0, 0.0]),
                     case: 0,
                     faces: None,
+                    picks: vec![],
                 },
                 force(
                     "Bend",
@@ -1541,6 +1617,7 @@ mod tests {
             fix: [true; 3],
             kind: SupportKind::Fixed,
             faces: Some(faces),
+            picks: vec![],
         });
         d.loads.push(Load {
             name: "Top".into(),
@@ -1551,6 +1628,7 @@ mod tests {
             kind: LoadKind::Force([0.0, 0.0, 100.0]),
             case: 0,
             faces: None,
+            picks: vec![],
         });
         let b = d.build(1_000_000).unwrap();
         let g = b.problem.grid;
@@ -1620,6 +1698,7 @@ mod tests {
             kind: LoadKind::Gravity([0.0, -9.81, 0.0]),
             case: 0,
             faces: None,
+            picks: vec![],
         });
         let before = total(&d.build(LIMIT).unwrap().problem, 0);
         d.loads.push(Load {
@@ -1631,6 +1710,7 @@ mod tests {
             kind: LoadKind::Mass { kg: 2.0 },
             case: 0,
             faces: None,
+            picks: vec![],
         });
         let b = d.build(LIMIT).unwrap();
         let after = total(&b.problem, 0);
@@ -1655,6 +1735,42 @@ mod tests {
     }
 
     #[test]
+    fn picked_places_share_the_load_total() {
+        let mut d = block();
+        let edge = |y: f64| {
+            Place::Region(Region {
+                min: [0.2, y, 0.0],
+                max: [0.2, y, 0.05],
+            })
+        };
+        // Two edges of the end face, one picked twice: its points count once.
+        d.loads[0].picks = vec![edge(0.0), edge(0.1), edge(0.0)];
+        d.supports[0].picks = vec![Place::Region(d.supports[0].region)];
+        d.supports[0].region = Region {
+            min: [0.1, 0.05, 0.02],
+            max: [0.1, 0.05, 0.02],
+        };
+        let b = d.build(LIMIT).unwrap();
+        let p = &b.problem;
+        close(total(p, 0), [0.0, -2500.0, 0.0], 1e-9);
+        let g = p.grid;
+        let on = |y: usize| {
+            (0..g.nodes())
+                .filter(|&n| {
+                    let [i, j, _] = g.node_ijk(n);
+                    i == g.nx && j == y
+                })
+                .map(|n| p.cases[0].force[3 * n + 1])
+                .sum::<f64>()
+        };
+        close([on(0), on(g.ny), 0.0], [-1250.0, -1250.0, 0.0], 1e-9);
+        // The wall is held through its pick; the box left in `region` is not used.
+        assert!((0..g.nodes()).any(|n| g.node_ijk(n)[0] == 0 && p.fixed[3 * n]));
+        let mid = g.node(10, 5, 2);
+        assert!(!p.fixed[3 * mid]);
+    }
+
+    #[test]
     fn roller_holds_only_the_face_normal() {
         let mut d = block();
         d.supports[0].kind = SupportKind::Roller;
@@ -1669,6 +1785,7 @@ mod tests {
             fix: [true; 3],
             kind: SupportKind::Pin,
             faces: None,
+            picks: vec![],
         });
         let b = d.build(LIMIT).unwrap();
         let g = b.problem.grid;

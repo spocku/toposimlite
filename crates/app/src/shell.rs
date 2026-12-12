@@ -532,6 +532,7 @@ impl App {
             kind,
             case: 0,
             faces: None,
+            picks: vec![],
         };
         let n = d.loads.len() + 1;
         let new = match k {
@@ -543,6 +544,7 @@ impl App {
                     fix: [true; 3],
                     kind: SupportKind::Fixed,
                     faces: None,
+                    picks: vec![],
                 });
                 Some(Editing::Fixture(d.supports.len() - 1))
             }
