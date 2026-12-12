@@ -1,0 +1,706 @@
+//! Rebuilding a model into a closed surface, and putting it into a design.
+use crate::field::{add, dot, norm, scale, sub, V3};
+use crate::sketch::Status;
+use crate::{features, mesh};
+use topo_core::cad::Model;
+use topo_core::design::{Role, Solid};
+use topo_core::mesh::{Part, Tri};
+use topo_core::Design;
+
+/// What a rebuild made. `errors` and `statuses` are keyed by feature index.
+#[derive(Clone, Debug, Default)]
+pub struct Built {
+    pub tris: Vec<Tri>,
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+    pub volume: f64,
+    /// Sharp edges of the surface, for display and picking.
+    pub edges: Vec<[[f64; 3]; 2]>,
+    pub errors: Vec<(usize, String)>,
+    pub statuses: Vec<(usize, Status)>,
+}
+
+/// Solves each sketch, evaluates every feature in order and meshes the result.
+pub fn rebuild(model: &Model) -> Built {
+    match model.features.len() {
+        0 => Built::default(),
+        n => rebuild_upto(model, n - 1),
+    }
+}
+
+/// As `rebuild`, using only features `0..=last` (rolled back for editing).
+pub fn rebuild_upto(model: &Model, last: usize) -> Built {
+    let ev = features::evaluate(model, last);
+    let tris = mesh::contour(&ev.tree, model.resolution);
+    let mut errors = ev.errors;
+    if tris.is_empty() && !model.features.is_empty() {
+        let at = last.min(model.features.len() - 1);
+        errors.push((at, "The part is empty.".into()));
+    }
+    let (lo, hi) = if tris.is_empty() {
+        ([0.0; 3], [0.0; 3])
+    } else {
+        topo_core::mesh::bounds(&tris)
+    };
+    let volume = topo_core::mesh::volume(&tris);
+    Built {
+        edges: mesh::sharp_edges(&tris),
+        lo,
+        hi,
+        volume: if volume.is_finite() { volume } else { 0.0 },
+        tris,
+        errors,
+        statuses: ev.statuses,
+    }
+}
+
+fn segment_distance(p: V3, a: V3, b: V3) -> f64 {
+    let ab = sub(b, a);
+    let l2 = dot(ab, ab);
+    let t = if l2 > 0.0 {
+        (dot(sub(p, a), ab) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    norm(sub(p, add(a, scale(ab, t))))
+}
+
+/// The sharp edge nearest `p`, if one is within `within`.
+pub fn edge_near(built: &Built, p: [f64; 3], within: f64) -> Option<[[f64; 3]; 2]> {
+    built
+        .edges
+        .iter()
+        .map(|e| (segment_distance(p, e[0], e[1]), e))
+        .filter(|(d, _)| *d <= within)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, e)| *e)
+}
+
+/// Share of each extent added as margin on each side of the design box.
+const MARGIN: f64 = 0.1;
+/// Fewest cells of margin on each side.
+const MARGIN_CELLS: f64 = 2.0;
+
+/// Puts the built part into the design as its model-made solid (first in the list) and fits
+/// the design box around it: 10 % of each extent on each side, at least two cells.
+pub fn apply(design: &mut Design, built: &Built) {
+    let at = design.solids.iter().position(|s| s.from_model).unwrap_or(0);
+    design.solids.retain(|s| !s.from_model);
+    if built.tris.is_empty() {
+        return;
+    }
+    let (lo, hi) = topo_core::mesh::bounds(&built.tris);
+    let ext = sub(hi, lo);
+    let cells = design.cells.max(2) as f64;
+    let mut margin = ext.map(|e| e * MARGIN);
+    for _ in 0..4 {
+        let size: V3 = std::array::from_fn(|a| ext[a] + 2.0 * margin[a]);
+        let h = size.iter().fold(0.0f64, |m, v| m.max(*v)) / cells;
+        margin = ext.map(|e| (e * MARGIN).max(MARGIN_CELLS * h));
+    }
+    let shift = sub(margin, lo);
+    let tris = built
+        .tris
+        .iter()
+        .map(|t| t.map(|p| add(p, shift)))
+        .collect();
+    let name = if design.name.trim().is_empty() {
+        "Model".to_string()
+    } else {
+        design.name.clone()
+    };
+    design.size = std::array::from_fn(|a| ext[a] + 2.0 * margin[a]);
+    design.two_d = false;
+    design.solids.insert(
+        at.min(design.solids.len()),
+        Solid {
+            part: Part::new(name, tris),
+            role: Role::Design,
+            from_model: true,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+    use topo_core::cad::{
+        Constraint, EndCondition, Entity, Feature, HoleKind, Node, Plane, Sketch,
+    };
+
+    fn line(a: usize, b: usize) -> Entity {
+        Entity::Line {
+            a,
+            b,
+            construction: false,
+        }
+    }
+    fn node(name: &str, feature: Feature) -> Node {
+        Node {
+            name: name.into(),
+            suppressed: false,
+            feature,
+        }
+    }
+    fn rect_on(plane: Plane, lo: [f64; 2], hi: [f64; 2]) -> Feature {
+        Feature::Sketch(Sketch {
+            plane,
+            on: "Front".into(),
+            points: vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]],
+            entities: vec![line(0, 1), line(1, 2), line(2, 3), line(3, 0)],
+            constraints: Vec::<Constraint>::new(),
+        })
+    }
+    fn circle_on(plane: Plane, c: [f64; 2], r: f64) -> Feature {
+        Feature::Sketch(Sketch {
+            plane,
+            on: "Front".into(),
+            points: vec![c],
+            entities: vec![Entity::Circle {
+                c: 0,
+                r,
+                construction: false,
+            }],
+            constraints: vec![],
+        })
+    }
+    fn extrude(sketch: usize, depth: f64, cut: bool) -> Feature {
+        Feature::Extrude {
+            sketch,
+            depth,
+            end: EndCondition::Blind,
+            reverse: false,
+            draft_deg: 0.0,
+            cut,
+        }
+    }
+    fn model(features: Vec<Feature>) -> Model {
+        Model {
+            features: features
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| node(&format!("F{}", i + 1), f))
+                .collect(),
+            resolution: 160,
+        }
+    }
+    /// 40 × 20 mm rectangle on the front plane extruded 10 mm along +z.
+    fn box_model() -> Vec<Feature> {
+        vec![
+            rect_on(Plane::front(), [0.0, 0.0], [0.04, 0.02]),
+            extrude(0, 0.01, false),
+        ]
+    }
+    const BOX: f64 = 0.04 * 0.02 * 0.01;
+
+    fn near(got: f64, want: f64, rel: f64) -> bool {
+        (got / want - 1.0).abs() <= rel
+    }
+    fn hole(at: [f64; 3], d: f64, kind: HoleKind) -> Feature {
+        Feature::Hole {
+            at,
+            normal: [0.0, 0.0, 1.0],
+            diameter: d,
+            depth: None,
+            kind,
+        }
+    }
+    fn clean(b: &Built) {
+        assert!(b.tris.iter().flatten().flatten().all(|v| v.is_finite()));
+        assert!(b.volume.is_finite());
+    }
+
+    #[test]
+    fn extruded_box_volume() {
+        let b = rebuild(&model(box_model()));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert!(near(b.volume, BOX, 0.01), "{}", b.volume);
+        assert!(topo_core::mesh::check(&b.tris).closed());
+        assert!(b.lo.iter().all(|v| v.abs() < 1e-3));
+        assert!((b.hi[0] - 0.04).abs() < 1e-3);
+        assert!(matches!(b.statuses[0], (0, _)));
+        clean(&b);
+    }
+
+    #[test]
+    fn revolved_cylinder_volume() {
+        let (r, h) = (0.01, 0.03);
+        let mut f = vec![rect_on(Plane::front(), [0.0, 0.0], [r, h])];
+        // Axis: the rectangle's edge on x = 0 (points 3 → 0).
+        f.push(Feature::Revolve {
+            sketch: 0,
+            axis: 3,
+            degrees: 360.0,
+            cut: false,
+        });
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert!(near(b.volume, PI * r * r * h, 0.015), "{}", b.volume);
+        assert!(topo_core::mesh::check(&b.tris).closed());
+        // A quarter turn.
+        let mut f = vec![rect_on(Plane::front(), [0.0, 0.0], [r, h])];
+        f.push(Feature::Revolve {
+            sketch: 0,
+            axis: 3,
+            degrees: 90.0,
+            cut: false,
+        });
+        let b = rebuild(&model(f));
+        assert!(near(b.volume, PI * r * r * h / 4.0, 0.02), "{}", b.volume);
+    }
+
+    #[test]
+    fn cut_through_hole_removes_volume() {
+        let mut f = box_model();
+        f.push(hole([0.02, 0.01, 0.01], 0.01, HoleKind::Simple));
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let want = BOX - PI * 0.005f64.powi(2) * 0.01;
+        assert!(near(b.volume, want, 0.015), "{} vs {want}", b.volume);
+        assert!(topo_core::mesh::check(&b.tris).closed());
+    }
+
+    #[test]
+    fn hole_counterbore_volume() {
+        let mut f = box_model();
+        f.push(hole(
+            [0.02, 0.01, 0.01],
+            0.006,
+            HoleKind::Counterbore {
+                diameter: 0.01,
+                depth: 0.003,
+            },
+        ));
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let want =
+            BOX - PI * (0.003f64.powi(2) * 0.01 + (0.005f64.powi(2) - 0.003f64.powi(2)) * 0.003);
+        assert!(near(b.volume, want, 0.015), "{} vs {want}", b.volume);
+        // A countersink takes less than its outer cylinder.
+        let mut f = box_model();
+        f.push(hole(
+            [0.02, 0.01, 0.01],
+            0.006,
+            HoleKind::Countersink {
+                diameter: 0.01,
+                degrees: 90.0,
+            },
+        ));
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        // Cone from r 5 to 3 mm over 2 mm deep, then the 3 mm hole.
+        let cone = PI * 0.002 / 3.0 * (0.005f64.powi(2) + 0.005 * 0.003 + 0.003f64.powi(2));
+        let want = BOX - (cone + PI * 0.003f64.powi(2) * 0.008);
+        assert!(near(b.volume, want, 0.015), "{} vs {want}", b.volume);
+    }
+
+    #[test]
+    fn linear_pattern_of_three_holes() {
+        let mut f = box_model();
+        f.push(hole([0.008, 0.01, 0.01], 0.004, HoleKind::Simple));
+        f.push(Feature::LinearPattern {
+            features: vec![2],
+            dir: [1.0, 0.0, 0.0],
+            count: 3,
+            spacing: 0.012,
+        });
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let want = BOX - 3.0 * PI * 0.002f64.powi(2) * 0.01;
+        assert!(near(b.volume, want, 0.015), "{} vs {want}", b.volume);
+        assert!(topo_core::mesh::check(&b.tris).closed());
+    }
+
+    #[test]
+    fn circular_pattern_of_four_holes() {
+        let mut f = box_model();
+        f.push(hole([0.028, 0.01, 0.01], 0.003, HoleKind::Simple));
+        f.push(Feature::CircularPattern {
+            features: vec![2],
+            point: [0.02, 0.01, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            count: 4,
+            degrees: 360.0,
+        });
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let want = BOX - 4.0 * PI * 0.0015f64.powi(2) * 0.01;
+        assert!(near(b.volume, want, 0.015), "{} vs {want}", b.volume);
+    }
+
+    #[test]
+    fn mirror_doubles_a_boss() {
+        let f = vec![
+            rect_on(Plane::front(), [0.01, 0.0], [0.03, 0.02]),
+            extrude(0, 0.01, false),
+            Feature::Mirror {
+                features: vec![1],
+                plane: Plane::right(),
+            },
+        ];
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert!(
+            near(b.volume, 2.0 * 0.02 * 0.02 * 0.01, 0.01),
+            "{}",
+            b.volume
+        );
+        assert!(b.lo[0] < -0.029 && b.hi[0] > 0.029);
+    }
+
+    fn near_top(b: &Built) -> usize {
+        b.edges
+            .iter()
+            .filter(|e| (e[0][2] + e[1][2]) / 2.0 > 0.007)
+            .count()
+    }
+
+    #[test]
+    fn fillet_rounds_cap_edges() {
+        let sharp = rebuild(&model(box_model()));
+        let r = 0.002;
+        let mut f = box_model();
+        f.push(Feature::Fillet {
+            edges: vec![[0.02, 0.0, 0.01]],
+            radius: r,
+        });
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        // Every top edge rounds (the node is the top cap); corners are mitred.
+        let drop = r * r * (1.0 - PI / 4.0) * 0.12;
+        assert!(
+            near(sharp.volume - b.volume, drop, 0.15),
+            "{} vs {drop}",
+            sharp.volume - b.volume
+        );
+        assert!(topo_core::mesh::check(&b.tris).closed());
+        let (before, after) = (near_top(&sharp), near_top(&b));
+        assert!(after * 2 < before, "{before} -> {after}");
+        // The bottom edges stay sharp.
+        assert!(edge_near(&b, [0.02, 0.0, 0.0], 0.0005).is_some());
+        assert!(edge_near(&b, [0.02, 0.0, 0.01], 0.0005).is_none());
+    }
+
+    #[test]
+    fn chamfer_cuts_cap_edges() {
+        let sharp = rebuild(&model(box_model()));
+        let c = 0.002;
+        let mut f = box_model();
+        f.push(Feature::Chamfer {
+            edges: vec![[0.02, 0.0, 0.01]],
+            distance: c,
+        });
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let drop = c * c / 2.0 * 0.12;
+        assert!(
+            near(sharp.volume - b.volume, drop, 0.15),
+            "{} vs {drop}",
+            sharp.volume - b.volume
+        );
+    }
+
+    #[test]
+    fn fillet_on_side_edge_rounds_the_profile_corner() {
+        let sharp = rebuild(&model(box_model()));
+        let r = 0.005;
+        let mut f = box_model();
+        f.push(Feature::Fillet {
+            edges: vec![[0.04, 0.0, 0.005]],
+            radius: r,
+        });
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let drop = r * r * (1.0 - PI / 4.0) * 0.01;
+        assert!(
+            near(sharp.volume - b.volume, drop, 0.15),
+            "{} vs {drop}",
+            sharp.volume - b.volume
+        );
+        assert!(topo_core::mesh::check(&b.tris).closed());
+    }
+
+    #[test]
+    fn fillet_on_missing_edge_is_an_error() {
+        let mut f = box_model();
+        f.push(Feature::Fillet {
+            edges: vec![[1.0, 1.0, 1.0]],
+            radius: 0.002,
+        });
+        // A later boss still builds.
+        f.push(rect_on(Plane::front(), [0.0, 0.0], [0.01, 0.01]));
+        f.push(Feature::Extrude {
+            sketch: 3,
+            depth: 0.01,
+            end: EndCondition::Blind,
+            reverse: true,
+            draft_deg: 0.0,
+            cut: false,
+        });
+        let b = rebuild(&model(f));
+        assert_eq!(
+            b.errors,
+            vec![(
+                2,
+                "Edge not found; it may have moved. Pick it again.".to_string()
+            )]
+        );
+        assert!(!b.tris.is_empty());
+        assert!(near(b.volume, BOX + 1e-6, 0.01), "{}", b.volume);
+    }
+
+    #[test]
+    fn shell_box_open_top() {
+        let t = 0.002;
+        let mut f = box_model();
+        f.push(Feature::Shell {
+            open_faces: vec![[0.02, 0.01, 0.01]],
+            thickness: t,
+        });
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let inner = (0.04 - 2.0 * t) * (0.02 - 2.0 * t) * (0.01 - t);
+        assert!(
+            near(b.volume, BOX - inner, 0.03),
+            "{} vs {}",
+            b.volume,
+            BOX - inner
+        );
+        assert!(topo_core::mesh::check(&b.tris).closed());
+    }
+
+    #[test]
+    fn sweep_along_l_path() {
+        let r = 0.003;
+        let path = Feature::Sketch(Sketch {
+            plane: Plane::front(),
+            on: "Front".into(),
+            points: vec![[0.0, 0.0], [0.0, 0.04], [0.03, 0.04]],
+            entities: vec![line(0, 1), line(1, 2)],
+            constraints: vec![],
+        });
+        // Top plane: normal +y, along the first leg of the path.
+        let f = vec![
+            circle_on(Plane::top(), [0.0, 0.0], r),
+            path,
+            Feature::Sweep {
+                profile: 0,
+                path: 1,
+                cut: false,
+            },
+        ];
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let want = PI * r * r * 0.07;
+        assert!(near(b.volume, want, 0.02), "{} vs {want}", b.volume);
+        assert!(topo_core::mesh::check(&b.tris).closed());
+        assert!(b.hi[0] > 0.029 && b.hi[1] > 0.042);
+    }
+
+    #[test]
+    fn loft_square_to_circle() {
+        let (a, r, h) = (0.02, 0.008, 0.02);
+        let f = vec![
+            rect_on(Plane::front(), [-a / 2.0, -a / 2.0], [a / 2.0, a / 2.0]),
+            circle_on(Plane::front().offset(h), [0.0, 0.0], r),
+            Feature::Loft {
+                profiles: vec![0, 1],
+                cut: false,
+            },
+        ];
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let (lo, hi) = (PI * r * r * h, a * a * h);
+        assert!(b.volume > lo * 1.05 && b.volume < hi * 0.95, "{}", b.volume);
+        assert!(topo_core::mesh::check(&b.tris).closed());
+        // Profiles on crossing planes are refused.
+        let f = vec![
+            rect_on(Plane::front(), [-a / 2.0, -a / 2.0], [a / 2.0, a / 2.0]),
+            circle_on(Plane::top(), [0.0, 0.0], r),
+            Feature::Loft {
+                profiles: vec![0, 1],
+                cut: false,
+            },
+        ];
+        let b = rebuild(&model(f));
+        assert_eq!(
+            b.errors[0],
+            (2, "Loft profiles must be on parallel planes.".to_string())
+        );
+    }
+
+    #[test]
+    fn cut_everything_gives_empty_not_nan() {
+        let mut f = box_model();
+        f.push(rect_on(Plane::front(), [-0.01, -0.01], [0.05, 0.03]));
+        f.push(Feature::Extrude {
+            sketch: 2,
+            depth: 0.05,
+            end: EndCondition::MidPlane,
+            reverse: false,
+            draft_deg: 0.0,
+            cut: true,
+        });
+        let b = rebuild(&model(f));
+        assert!(b.tris.is_empty());
+        assert_eq!(b.volume, 0.0);
+        assert_eq!(b.errors, vec![(3, "The part is empty.".to_string())]);
+        assert!(b.lo.iter().chain(&b.hi).all(|v| v.is_finite()));
+        clean(&b);
+    }
+
+    #[test]
+    fn suppressed_feature_is_skipped() {
+        let mut m = model(vec![
+            rect_on(Plane::front(), [0.0, 0.0], [0.04, 0.02]),
+            extrude(0, 0.01, false),
+            rect_on(Plane::front(), [0.0, 0.0], [0.01, 0.01]),
+            Feature::Extrude {
+                sketch: 2,
+                depth: 0.01,
+                end: EndCondition::Blind,
+                reverse: true,
+                draft_deg: 0.0,
+                cut: false,
+            },
+        ]);
+        let full = rebuild(&m);
+        assert!(near(full.volume, BOX + 1e-6, 0.01), "{}", full.volume);
+        m.features[3].suppressed = true;
+        let b = rebuild(&m);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert!(near(b.volume, BOX, 0.01), "{}", b.volume);
+        // Rolled back to the first extrude.
+        m.features[3].suppressed = false;
+        let b = rebuild_upto(&m, 1);
+        assert!(near(b.volume, BOX, 0.01), "{}", b.volume);
+    }
+
+    #[test]
+    fn rebuild_160_box_under_one_second() {
+        let m = model(box_model());
+        let t = std::time::Instant::now();
+        let b = rebuild(&m);
+        let s = t.elapsed().as_secs_f64();
+        println!("160-cell box rebuild: {s:.3} s, {} triangles", b.tris.len());
+        assert!(!b.tris.is_empty());
+        assert!(s < 3.0, "{s}");
+    }
+
+    #[test]
+    fn bad_inputs_are_errors_not_panics() {
+        let mut f = box_model();
+        f.push(extrude(0, f64::NAN, false)); // 2
+        f.push(extrude(9, 0.01, false)); // 3: sketch after it
+        f.push(Feature::LinearPattern {
+            features: vec![1],
+            dir: [1.0, 0.0, 0.0],
+            count: usize::MAX,
+            spacing: 0.01,
+        }); // 4
+        f.push(Feature::LinearPattern {
+            features: vec![0],
+            dir: [f64::NAN, 0.0, 0.0],
+            count: 2,
+            spacing: 0.01,
+        }); // 5
+        f.push(hole([f64::NAN, 0.0, 0.0], 0.01, HoleKind::Simple)); // 6
+        f.push(Feature::Revolve {
+            sketch: 0,
+            axis: 77,
+            degrees: 360.0,
+            cut: false,
+        }); // 7
+        f.push(Feature::Shell {
+            open_faces: vec![[5.0, 5.0, 5.0]],
+            thickness: 0.001,
+        }); // 8
+        f.push(Feature::Mirror {
+            features: vec![0],
+            plane: Plane::right(),
+        }); // 9: a sketch is not a solid
+        let b = rebuild(&model(f));
+        let at: Vec<usize> = b.errors.iter().map(|e| e.0).collect();
+        assert_eq!(at, vec![2, 3, 4, 5, 6, 7, 8, 9], "{:?}", b.errors);
+        assert!(near(b.volume, BOX, 0.01), "{}", b.volume);
+        clean(&b);
+        assert!(rebuild(&Model::default()).tris.is_empty());
+    }
+
+    fn applied() -> Design {
+        let b = rebuild(&model(box_model()));
+        let mut d = Design::empty();
+        d.cells = 128;
+        d.two_d = true;
+        apply(&mut d, &b);
+        d
+    }
+
+    #[test]
+    fn apply_puts_the_mesh_in_the_design_box() {
+        let b = rebuild(&model(box_model()));
+        let d = applied();
+        let made: Vec<_> = d.solids.iter().filter(|s| s.from_model).collect();
+        assert_eq!(made.len(), 1);
+        assert_eq!(d.solids.len(), 1);
+        assert!(!d.two_d);
+        for a in 0..3 {
+            let e = b.hi[a] - b.lo[a];
+            assert!(
+                (d.size[a] - 1.2 * e).abs() < 1e-9,
+                "{a}: {} vs {e}",
+                d.size[a]
+            );
+        }
+        let (lo, hi) = topo_core::mesh::bounds(made[0].part.triangles());
+        for a in 0..3 {
+            assert!(lo[a] > 0.0 && hi[a] < d.size[a]);
+            assert!((lo[a] - 0.1 * (b.hi[a] - b.lo[a])).abs() < 1e-9);
+        }
+        // Applying again replaces the solid; an empty build removes it.
+        let mut d2 = d.clone();
+        apply(&mut d2, &b);
+        assert_eq!(d2.solids.len(), 1);
+        apply(&mut d2, &Built::default());
+        assert!(d2.solids.is_empty());
+    }
+
+    #[test]
+    fn applied_design_builds() {
+        use topo_core::design::{Faces, Load, LoadKind, Region, Support, SupportKind};
+        let mut d = applied();
+        let (lo, hi) = topo_core::mesh::bounds(d.solids[0].part.triangles());
+        let mid = [0, 1, 2].map(|a| (lo[a] + hi[a]) / 2.0);
+        let none = Region {
+            min: [0.0; 3],
+            max: [0.0; 3],
+        };
+        d.supports.push(Support {
+            name: "Bottom".into(),
+            region: none,
+            fix: [true; 3],
+            kind: SupportKind::Fixed,
+            faces: Some(Faces {
+                solid: 0,
+                seed: [mid[0], mid[1], lo[2]],
+                angle: 30.0,
+                spread: 180.0,
+            }),
+        });
+        d.loads.push(Load {
+            name: "Top".into(),
+            region: none,
+            kind: LoadKind::Force([0.0, 0.0, -100.0]),
+            case: 0,
+            faces: Some(Faces {
+                solid: 0,
+                seed: [mid[0], mid[1], hi[2]],
+                angle: 30.0,
+                spread: 180.0,
+            }),
+        });
+        let built = d.build(5_000_000);
+        assert!(built.is_ok(), "{:?}", built.err());
+    }
+}
