@@ -5,7 +5,7 @@ use crate::{Grid, Units};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const FILE_VERSION: u32 = 2;
+pub const FILE_VERSION: u32 = 3;
 /// About 1 kB of graphics memory per cell was measured in stage 1.
 pub const BYTES_PER_CELL: u64 = 1100;
 
@@ -143,6 +143,9 @@ pub struct Shape {
 pub struct Solid {
     pub part: crate::mesh::Part,
     pub role: Role,
+    /// Made by the parametric model rather than imported; rebuilt whenever the model changes.
+    #[serde(default)]
+    pub from_model: bool,
 }
 
 /// Box in metres. A box thinner than a cell picks the nearest layer of points.
@@ -152,11 +155,23 @@ pub struct Region {
     pub max: [f64; 3],
 }
 
+/// How a support holds. A roller holds only the direction into the face it sits on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SupportKind {
+    #[default]
+    Fixed,
+    Roller,
+    /// Holds like `Fixed`: a point cannot turn in this model anyway.
+    Pin,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Support {
     pub name: String,
     pub region: Region,
     pub fix: [bool; 3],
+    #[serde(default)]
+    pub kind: SupportKind,
     /// On an imported part: the smooth face around a picked point instead of the box.
     #[serde(default)]
     pub faces: Option<Faces>,
@@ -195,6 +210,8 @@ pub enum LoadKind {
         point: [f64; 3],
         rpm: f64,
     },
+    /// A point mass, kg: weighs `kg` times the gravity of its case, shared over the region.
+    Mass { kg: f64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -289,6 +306,12 @@ pub struct Design {
     pub loads: Vec<Load>,
     pub cases: Vec<Case>,
     pub optimize: OptSettings,
+    /// The parametric model this design was made from, if any.
+    #[serde(default)]
+    pub cad: Option<crate::cad::Model>,
+    /// Saved test results.
+    #[serde(default)]
+    pub history: Vec<crate::cad::Study>,
 }
 
 pub struct Built {
@@ -389,6 +412,8 @@ impl Design {
                 bone: None,
                 overhang: None,
             },
+            cad: None,
+            history: vec![],
         }
     }
 
@@ -406,7 +431,7 @@ impl Design {
         if head.version > FILE_VERSION {
             return Err(OpenError::Newer(head.version));
         }
-        // Format 1 lacks only settings that have defaults.
+        // Older formats lack only settings that have defaults.
         let mut d: Design = serde_json::from_str(text).map_err(damaged)?;
         d.version = FILE_VERSION;
         if d.cases.is_empty() || d.loads.iter().any(|l| l.case >= d.cases.len()) {
@@ -568,6 +593,7 @@ impl Design {
                 })
                 .collect(),
         };
+        let mut roller_noted = false;
         for s in &self.supports {
             if !s
                 .region
@@ -585,10 +611,24 @@ impl Design {
             if nodes.is_empty() {
                 return Err(BuildError::SupportMisses(s.name.clone()));
             }
+            let fix = match s.kind {
+                SupportKind::Fixed | SupportKind::Pin => s.fix,
+                SupportKind::Roller => {
+                    if !roller_noted {
+                        roller_noted = true;
+                        warnings.push(
+                            "Roller supports hold the nearest axis to the face normal on the grid."
+                                .into(),
+                        );
+                    }
+                    let axis = self.face_axis(s);
+                    std::array::from_fn(|a| a == axis)
+                }
+            };
             for (n, _) in nodes {
                 for a in 0..3 {
                     // A 2D slab stays free to thin out; only its middle plane is held in z.
-                    p.fixed[3 * n + a] |= s.fix[a] && !(self.two_d && a == 2);
+                    p.fixed[3 * n + a] |= fix[a] && !(self.two_d && a == 2);
                 }
             }
         }
@@ -599,11 +639,21 @@ impl Design {
         }
 
         let depth_scale = if self.two_d { self.size[2] / g.h } else { 1.0 };
+        // What each case's gravity adds up to, for point masses.
+        let mut gravity = vec![[0.0; 3]; p.cases.len()];
+        for l in &self.loads {
+            if let (LoadKind::Gravity(v), Some(c)) = (&l.kind, gravity.get_mut(l.case)) {
+                for a in 0..3 {
+                    c[a] += if self.two_d && a == 2 { 0.0 } else { v[a] };
+                }
+            }
+        }
         let mut touched: Vec<(String, Vec<usize>)> = vec![];
         for l in &self.loads {
             let numbers: Vec<f64> = match &l.kind {
                 LoadKind::Force(v) | LoadKind::Torque(v) | LoadKind::Gravity(v) => v.to_vec(),
                 LoadKind::Pressure(v) => vec![*v],
+                LoadKind::Mass { kg } => vec![*kg],
                 LoadKind::Spin { axis, point, rpm } => {
                     let length: f64 = axis.iter().map(|v| v * v).sum();
                     let mut v = vec![*rpm, if length > 0.0 { 0.0 } else { f64::NAN }];
@@ -643,6 +693,14 @@ impl Design {
                 return Err(BuildError::LoadMisses(l.name.clone()));
             }
             let f = match &l.kind {
+                LoadKind::Mass { kg } => {
+                    let g = gravity[l.case];
+                    if g == [0.0; 3] {
+                        warnings.push(format!("Point mass {} has no gravity in its case.", l.name));
+                        continue;
+                    }
+                    share_force(&nodes, g.map(|x| kg * x / depth_scale))
+                }
                 LoadKind::Force(v) => share_force(&nodes, v.map(|x| x / depth_scale)),
                 LoadKind::Torque(v) => share_torque(&g, &nodes, v.map(|x| x / depth_scale)),
                 LoadKind::Pressure(v) => pressure(&p, &nodes, *v),
@@ -712,6 +770,47 @@ impl Design {
             depth_scale,
             warnings,
         })
+    }
+
+    /// The axis a roller holds: the one nearest the average normal of its face. For a picked
+    /// face that is the mean of the triangle normals; for a box, its thinnest direction.
+    fn face_axis(&self, s: &Support) -> usize {
+        let used = if self.two_d { 2 } else { 3 };
+        let mut n = [0.0f64; 3];
+        if let Some(f) = &s.faces {
+            if let Some(solid) = self.solids.get(f.solid) {
+                let tris = solid.part.triangles();
+                for i in crate::mesh::patch(tris, f.seed, f.angle, f.spread) {
+                    let [a, b, c] = tris[i];
+                    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    // Area-weighted, so the normal needs no normalising.
+                    for (k, w) in [
+                        u[1] * v[2] - u[2] * v[1],
+                        u[2] * v[0] - u[0] * v[2],
+                        u[0] * v[1] - u[1] * v[0],
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        n[k] += w;
+                    }
+                }
+                if n.iter().any(|v| v.abs() > 0.0) {
+                    return (0..used)
+                        .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
+                        .unwrap_or(0);
+                }
+            }
+        }
+        let r = &s.region;
+        (0..used)
+            .min_by(|&a, &b| {
+                (r.max[a] - r.min[a])
+                    .abs()
+                    .total_cmp(&(r.max[b] - r.min[b]).abs())
+            })
+            .unwrap_or(0)
     }
 
     /// Points of the part within about a cell of a picked face, each with its share.
@@ -851,6 +950,7 @@ impl Design {
             name: name.into(),
             region: r,
             fix,
+            kind: SupportKind::Fixed,
             faces: None,
         };
         let force = |name: &str, r: Region, f, case| Load {
@@ -1419,6 +1519,7 @@ mod tests {
         d.solids.push(Solid {
             part: Part::new("rod", tris),
             role: Role::Design,
+            from_model: false,
         });
         let faces = Faces {
             solid: 0,
@@ -1433,6 +1534,7 @@ mod tests {
                 max: [0.0; 3],
             },
             fix: [true; 3],
+            kind: SupportKind::Fixed,
             faces: Some(faces),
         });
         d.loads.push(Load {
@@ -1465,5 +1567,192 @@ mod tests {
         }
         let bx = d.faces_box(&faces).unwrap();
         assert!(bx.min[2] < 1e-9 && bx.max[2] > 0.03 - 1e-9);
+    }
+
+    #[test]
+    fn version_two_files_still_open() {
+        let d = Design::examples().remove(0);
+        let mut v: serde_json::Value = serde_json::from_str(&d.to_json()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("cad");
+        o.remove("history");
+        o["version"] = 2.into();
+        for s in o["supports"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("kind");
+        }
+        let back = Design::from_json(&v.to_string()).unwrap();
+        assert_eq!(back.shapes, d.shapes);
+        assert_eq!(back.version, FILE_VERSION);
+        assert!(back.cad.is_none() && back.history.is_empty());
+        assert_eq!(back.supports[0].kind, SupportKind::Fixed);
+    }
+
+    #[test]
+    fn plane_round_trip() {
+        use crate::cad::Plane;
+        let planes = [
+            (Plane::front(), [0.0, 0.0, 1.0]),
+            (Plane::top(), [0.0, 1.0, 0.0]),
+            (Plane::right(), [1.0, 0.0, 0.0]),
+            (Plane::top().offset(0.3), [0.0, 1.0, 0.0]),
+        ];
+        for (pl, n) in planes {
+            close(pl.normal(), n, 1e-12);
+            let l = pl.to_local(pl.to_world([0.37, -1.2]));
+            assert!(
+                (l[0] - 0.37).abs() < 1e-12 && (l[1] + 1.2).abs() < 1e-12 && l[2].abs() < 1e-12
+            );
+        }
+        assert!((Plane::top().offset(0.3).origin[1] - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn point_mass_weighs_its_mass_times_gravity() {
+        let mut d = block();
+        d.loads.push(Load {
+            name: "g".into(),
+            region: d.loads[0].region,
+            kind: LoadKind::Gravity([0.0, -9.81, 0.0]),
+            case: 0,
+            faces: None,
+        });
+        let before = total(&d.build(LIMIT).unwrap().problem, 0);
+        d.loads.push(Load {
+            name: "Motor".into(),
+            region: Region {
+                min: [0.1, 0.1, 0.0],
+                max: [0.1, 0.1, 0.05],
+            },
+            kind: LoadKind::Mass { kg: 2.0 },
+            case: 0,
+            faces: None,
+        });
+        let b = d.build(LIMIT).unwrap();
+        let after = total(&b.problem, 0);
+        close(
+            [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2],
+            ],
+            [0.0, -19.62, 0.0],
+            1e-9,
+        );
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+        // No gravity in its case: nothing added, and a warning.
+        d.loads.remove(d.loads.len() - 2);
+        let b = d.build(LIMIT).unwrap();
+        close(total(&b.problem, 0), [0.0, -2500.0, 0.0], 1e-9);
+        assert!(b
+            .warnings
+            .iter()
+            .any(|w| w == "Point mass Motor has no gravity in its case."));
+    }
+
+    #[test]
+    fn roller_holds_only_the_face_normal() {
+        let mut d = block();
+        d.supports[0].kind = SupportKind::Roller;
+        d.supports[0].fix = [false; 3];
+        // Something else must hold the part against sliding and turning.
+        d.supports.push(Support {
+            name: "Pin".into(),
+            region: Region {
+                min: [0.2, 0.1, 0.0],
+                max: [0.2, 0.1, 0.05],
+            },
+            fix: [true; 3],
+            kind: SupportKind::Pin,
+            faces: None,
+        });
+        let b = d.build(LIMIT).unwrap();
+        let g = b.problem.grid;
+        let held = |a: usize| {
+            (0..g.nodes())
+                .filter(|&n| b.problem.fixed[3 * n + a])
+                .count()
+        };
+        // The wall is the x = 0 face: only x is held on it (plus points with no material).
+        let on_wall = (0..g.nodes()).filter(|&n| g.node_ijk(n)[0] == 0).count();
+        assert!(held(0) >= on_wall);
+        assert!(held(1) < on_wall && held(2) < on_wall);
+        assert!(
+            b.warnings
+                .iter()
+                .filter(|w| w.starts_with("Roller supports hold"))
+                .count()
+                == 1
+        );
+    }
+
+    #[test]
+    fn files_round_trip_with_model() {
+        use crate::cad::*;
+        let mut d = Design::empty();
+        let sketch = Sketch {
+            plane: Plane::front(),
+            on: "Front".into(),
+            points: vec![[0.0, 0.0], [0.1, 0.0], [0.1, 0.05], [0.0, 0.05]],
+            entities: (0..4)
+                .map(|i| Entity::Line {
+                    a: i,
+                    b: (i + 1) % 4,
+                    construction: false,
+                })
+                .collect(),
+            constraints: vec![
+                Constraint::Horizontal(0),
+                Constraint::Length { e: 0, value: 0.1 },
+            ],
+        };
+        d.cad = Some(Model {
+            features: vec![
+                Node {
+                    name: "Sketch 1".into(),
+                    suppressed: false,
+                    feature: Feature::Sketch(sketch),
+                },
+                Node {
+                    name: "Extrude 1".into(),
+                    suppressed: false,
+                    feature: Feature::Extrude {
+                        sketch: 0,
+                        depth: 0.02,
+                        end: EndCondition::Blind,
+                        reverse: false,
+                        draft_deg: 0.0,
+                        cut: false,
+                    },
+                },
+            ],
+            resolution: 160,
+        });
+        d.history.push(Study {
+            kind: "beam".into(),
+            title: "Deflection".into(),
+            when: "2026-12-12".into(),
+            inputs: vec![("Load".into(), "10 N".into())],
+            rows: vec![("Tip".into(), "1 mm".into())],
+            curves: vec![StudyCurve {
+                title: "t".into(),
+                x_label: "x".into(),
+                y_label: "y".into(),
+                lines: vec![("a".into(), vec![[0.0, 1.0]])],
+            }],
+            warnings: vec![],
+            assumptions: vec![],
+            valid: true,
+            picture_png: Some("AAAA".into()),
+        });
+        d.solids.push(Solid {
+            part: crate::mesh::Part::new("m", vec![]),
+            role: Role::Keep,
+            from_model: true,
+        });
+        let back = Design::from_json(&d.to_json()).unwrap();
+        assert_eq!(back.cad, d.cad);
+        assert_eq!(back.history, d.history);
+        assert_eq!(back.version, 3);
+        assert!(back.solids[0].from_model);
     }
 }

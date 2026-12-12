@@ -338,6 +338,7 @@ mod tests {
                     max: [0.0, 0.1, 0.05],
                 },
                 fix: [true, false, false],
+                kind: topo_core::design::SupportKind::Fixed,
                 faces: None,
             },
             Support {
@@ -347,6 +348,7 @@ mod tests {
                     max: [0.0, 0.0, 0.05],
                 },
                 fix: [false, true, false],
+                kind: topo_core::design::SupportKind::Fixed,
                 faces: None,
             },
             Support {
@@ -356,6 +358,7 @@ mod tests {
                     max: [0.0, 0.1, 0.0],
                 },
                 fix: [false, false, true],
+                kind: topo_core::design::SupportKind::Fixed,
                 faces: None,
             },
         ];

@@ -414,6 +414,7 @@ impl App {
                             max: [0.0, h, t],
                         },
                         fix: [true; 3],
+                        kind: topo_core::design::SupportKind::Fixed,
                         faces: None,
                     }];
                     d.loads = vec![topo_core::design::Load {
@@ -462,6 +463,7 @@ impl App {
                         name: "Left rim".into(),
                         region: d.faces_box(&face(0.0).unwrap()).unwrap_or(none),
                         fix: [true; 3],
+                        kind: topo_core::design::SupportKind::Fixed,
                         faces: face(0.0),
                     }];
                     d.loads = vec![topo_core::design::Load {

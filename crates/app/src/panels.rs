@@ -740,6 +740,12 @@ impl App {
                         let axes: &[usize] = if two_d { &[2] } else { &[0, 1, 2] };
                         Self::vector(ui, u, Quantity::Torque, v, axes)
                     }
+                    LoadKind::Mass { kg } => {
+                        ui.horizontal(|ui| {
+                            ui.label("Mass");
+                            ui.add(egui::DragValue::new(kg).speed(0.05).suffix(" kg"));
+                        });
+                    }
                     LoadKind::Gravity(v) => {
                         for &a in flat {
                             ui.horizontal(|ui| {

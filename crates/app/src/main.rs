@@ -980,7 +980,7 @@ impl App {
                     (v, m)
                 }
                 LoadKind::Gravity(v) => (v, [size[0] * 0.5, size[1] * 1.15, size[2] * 0.5]),
-                LoadKind::Pressure(_) | LoadKind::Spin { .. } => continue,
+                LoadKind::Pressure(_) | LoadKind::Spin { .. } | LoadKind::Mass { .. } => continue,
             };
             let len = v.iter().map(|x| x * x).sum::<f64>().sqrt();
             if len == 0.0 {

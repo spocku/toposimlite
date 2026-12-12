@@ -225,6 +225,7 @@ impl Sketch {
                 name: format!("Support {}", d.supports.len() + 1),
                 region,
                 fix: [true; 3],
+                kind: topo_core::design::SupportKind::Fixed,
                 faces: None,
             });
             self.selected = Some(Pick::Support(d.supports.len() - 1));
@@ -530,6 +531,10 @@ impl Sketch {
                 LoadKind::Torque(_) => {
                     p.circle_stroke(m, 14.0, Stroke::new(width, c));
                     p.text(m, Align2::CENTER_CENTER, "T", font.clone(), c);
+                }
+                LoadKind::Mass { .. } => {
+                    p.circle_filled(m, 6.0, c);
+                    p.text(m, Align2::LEFT_BOTTOM, " kg", font.clone(), c);
                 }
                 LoadKind::Spin { point, axis, .. } => {
                     let m = f.to([point[0], point[1]]);

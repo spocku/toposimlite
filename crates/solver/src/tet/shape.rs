@@ -444,7 +444,21 @@ fn part_load(
         return Err(ShapeError::Misses(l.name.clone()));
     }
     match l.kind {
-        LoadKind::Force(v) => {
+        LoadKind::Force(_) | LoadKind::Mass { .. } => {
+            let v = match l.kind {
+                LoadKind::Mass { kg } => {
+                    // Weighs its mass times the gravity of its case.
+                    let mut g = [0.0; 3];
+                    for o in design.loads.iter().filter(|o| o.case == l.case) {
+                        if let LoadKind::Gravity(x) = o.kind {
+                            (0..3).for_each(|a| g[a] += x[a]);
+                        }
+                    }
+                    g.map(|x| kg * x)
+                }
+                LoadKind::Force(v) => v,
+                _ => unreachable!(),
+            };
             let flat = design.two_d;
             m.traction(&mut f, &faces, |_| {
                 std::array::from_fn(|a| if flat && a == 2 { 0.0 } else { v[a] / area })
@@ -914,6 +928,7 @@ mod tests {
                 max: [0.0, w, 0.01],
             },
             fix: [true; 3],
+            kind: topo_core::design::SupportKind::Fixed,
             faces: None,
         }];
         d.loads = vec![Load {
