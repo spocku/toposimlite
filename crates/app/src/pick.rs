@@ -150,8 +150,25 @@ fn screen_closest(p: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
     ((a + ab * t).distance(p), t)
 }
 
-/// The edge nearest the pointer within `within` pixels that is not hidden behind the mesh:
-/// its index and the point on it under the pointer.
+/// Whether a scene point can be seen from the camera: nothing of the mesh is in front of it
+/// (a little slack for the point itself lying on the surface).
+pub fn visible(camera: &Camera, size: [f32; 3], rect: Rect, p: V, tris: &[Tri]) -> bool {
+    let Some(q) = project(camera, size, rect, p) else {
+        return false;
+    };
+    let (o, _) = ray(camera, size, rect, q);
+    let to = sub(p, o);
+    let far = dot(to, to).sqrt();
+    let big = size.iter().fold(1e-9f32, |m, v| m.max(*v)) as f64;
+    match hit_mesh(tris, o, unit(to)) {
+        Some((h, _)) => dot(sub(h, o), sub(h, o)).sqrt() >= far - 0.004 * big,
+        None => true,
+    }
+}
+
+/// The edge nearest the pointer within `within` pixels that can be seen (each candidate is
+/// tested with its own ray, so back edges next to the outline are not picked): its index and
+/// the point on it under the pointer.
 pub fn edge_at(
     camera: &Camera,
     size: [f32; 3],
@@ -161,11 +178,7 @@ pub fn edge_at(
     tris: &[Tri],
     within: f32,
 ) -> Option<(usize, V)> {
-    let (o, d) = ray(camera, size, rect, at);
-    let big = size.iter().fold(1e-9f32, |m, v| m.max(*v)) as f64;
-    // Anything further along the ray than the surface (plus a little) is hidden.
-    let wall = hit_mesh(tris, o, d).map(|(p, _)| dot(sub(p, o), d) + 0.02 * big);
-    let mut best: Option<(f32, usize, V)> = None;
+    let mut near: Vec<(f32, usize, V)> = vec![];
     for (i, e) in edges.iter().enumerate() {
         let (Some(a), Some(b)) = (
             project(camera, size, rect, e[0]),
@@ -174,16 +187,18 @@ pub fn edge_at(
             continue;
         };
         let (dist, t) = screen_closest(at, a, b);
-        if dist > within || best.as_ref().is_some_and(|b| dist >= b.0) {
-            continue;
+        if dist <= within {
+            near.push((dist, i, add(e[0], scale(sub(e[1], e[0]), t as f64))));
         }
-        let p = add(e[0], scale(sub(e[1], e[0]), t as f64));
-        if wall.is_some_and(|w| dot(sub(p, o), d) > w) {
-            continue;
-        }
-        best = Some((dist, i, p));
     }
-    best.map(|(_, i, p)| (i, p))
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.into_iter()
+        .find(|(_, i, p)| {
+            let e = edges[*i];
+            let mid = scale(add(e[0], e[1]), 0.5);
+            visible(camera, size, rect, *p, tris) && visible(camera, size, rect, mid, tris)
+        })
+        .map(|(_, i, p)| (i, p))
 }
 
 #[cfg(test)]
@@ -226,6 +241,55 @@ mod tests {
             let back = project(&c, size, rect, p).unwrap();
             assert!(back.distance(rect.center()) < 0.5, "{back:?}");
         }
+    }
+
+    #[test]
+    fn hidden_edges_are_never_picked() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let size = [0.1f32; 3];
+        let tris = cube();
+        let c0 = [0.0, 0.1];
+        let corner = |i: usize| [0, 1, 2].map(|a| c0[i >> a & 1]);
+        let mut edges = vec![];
+        for i in 0..8usize {
+            for a in 0..3 {
+                if i >> a & 1 == 0 {
+                    edges.push([corner(i), corner(i | 1 << a)]);
+                }
+            }
+        }
+        let mut c = Camera::default();
+        c.look(0.6, 0.42);
+        let mut hidden = 0;
+        let mut seen = 0;
+        for e in &edges {
+            let mid = scale(add(e[0], e[1]), 0.5);
+            if !visible(&c, size, rect, mid, &tris) {
+                hidden += 1;
+            }
+        }
+        assert_eq!(
+            hidden, 3,
+            "three edges of a cube are behind it from a corner view"
+        );
+        let mut y = 0.0;
+        while y < 400.0 {
+            let mut x = 0.0;
+            while x < 600.0 {
+                if let Some((i, _)) = edge_at(&c, size, rect, Pos2::new(x, y), &edges, &tris, 9.0) {
+                    let e = edges[i];
+                    let mid = scale(add(e[0], e[1]), 0.5);
+                    assert!(
+                        visible(&c, size, rect, mid, &tris),
+                        "picked hidden edge {i}"
+                    );
+                    seen += 1;
+                }
+                x += 3.0;
+            }
+            y += 3.0;
+        }
+        assert!(seen > 100);
     }
 
     #[test]

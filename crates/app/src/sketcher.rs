@@ -305,6 +305,18 @@ impl Editor {
         self.message = None;
     }
 
+    /// Drops everything that refers to points or items of the sketch as it was (after undo
+    /// or redo) and solves it again.
+    pub fn reset(&mut self, s: &mut Sketch) {
+        self.cancel();
+        self.selection.clear();
+        self.dragging = None;
+        self.popup = None;
+        self.hover = None;
+        self.message = None;
+        self.changed(s);
+    }
+
     fn cancel(&mut self) {
         self.clicks.clear();
         self.chain = None;
@@ -645,7 +657,6 @@ impl Editor {
                             }
                         }
                     }
-                    self.defined = None;
                 }
             }
             if resp.drag_stopped() {
@@ -706,7 +717,7 @@ impl Editor {
     /// The point a line being drawn starts from, for level and upright snapping.
     fn start_point(&self, s: &Sketch) -> Option<P2> {
         match self.tool {
-            Tool::Line => self.chain.map(|(_, last)| s.points[last]),
+            Tool::Line => self.chain.and_then(|(_, last)| s.points.get(last).copied()),
             Tool::CentreLine => self.clicks.first().map(|c| c.at),
             _ => None,
         }
@@ -739,7 +750,10 @@ impl Editor {
                     None => self.selection.clear(),
                 }
             }
-            Tool::Line => match self.chain {
+            Tool::Line => match self
+                .chain
+                .filter(|(a, b)| *a < s.points.len() && *b < s.points.len())
+            {
                 None => {
                     let p = Self::place(s, &sn);
                     self.chain = Some((p, p));
@@ -867,6 +881,16 @@ impl Editor {
                 }
             }
             Tool::Dimension => self.dimension_click(s, v, q),
+        }
+    }
+
+    fn dim_valid(&self, s: &Sketch) -> bool {
+        match self.dim {
+            Some(DimPick::Line(e)) => {
+                matches!(s.entities.get(e), Some(Entity::Line { a, b, .. }) if *a < s.points.len() && *b < s.points.len())
+            }
+            Some(DimPick::Point(p)) => p < s.points.len(),
+            None => true,
         }
     }
 
@@ -1288,6 +1312,15 @@ impl Editor {
             }
         }
         let n = s.points.len();
+        // While a point is dragged, the colours from before the drag stand; they are worked
+        // out again when it is let go.
+        if self.dragging.is_some() {
+            if let Some((_, d)) = &self.defined {
+                if d.len() == n {
+                    return d.clone();
+                }
+            }
+        }
         let d = match &self.status {
             Status::Full => vec![true; n],
             Status::Over { .. } => vec![false; n],
@@ -1673,9 +1706,9 @@ impl Editor {
         let at = h.at;
         match (self.tool, &self.clicks[..]) {
             (Tool::Line, _) => {
-                if let Some((_, last)) = self.chain {
-                    line(s.points[last], at);
-                    let l = len(sub(at, s.points[last]));
+                if let Some(&from) = self.chain.and_then(|(_, last)| s.points.get(last)) {
+                    line(from, at);
+                    let l = len(sub(at, from));
                     if l > 0.0 {
                         p.text(
                             v.to(at) + Vec2::new(12.0, -18.0),
@@ -1756,14 +1789,14 @@ impl Editor {
                 p.add(egui::Shape::line(q, st));
             }
             (Tool::Dimension, _) => {
-                if let Some(DimPick::Line(e)) = self.dim {
+                if let Some(DimPick::Line(e)) = self.dim.filter(|_| self.dim_valid(s)) {
                     let (a, b) = line_ends(s, e);
                     p.line_segment(
                         [v.to(s.points[a]), v.to(s.points[b])],
                         Stroke::new(3.0, accent.gamma_multiply(0.5)),
                     );
                 }
-                if let Some(DimPick::Point(a)) = self.dim {
+                if let Some(DimPick::Point(a)) = self.dim.filter(|_| self.dim_valid(s)) {
                     p.circle_stroke(v.to(s.points[a]), 7.0, st);
                 }
             }
@@ -1910,13 +1943,7 @@ fn rectangle(s: &mut Sketch, a: &Snap, c: &Snap, centre: Option<&Snap>) {
             construction: true,
         });
         let diag = s.entities.len() - 1;
-        let pm = match m.kind {
-            SnapKind::Free | SnapKind::On(_) | SnapKind::Mid(_) => {
-                s.points.push(m.at);
-                s.points.len() - 1
-            }
-            _ => Editor::place(s, m),
-        };
+        let pm = Editor::place(s, m);
         s.entities.push(Entity::Point { p: pm });
         s.constraints.push(Constraint::Midpoint(pm, diag));
     }
@@ -3027,6 +3054,27 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("over-define"));
+    }
+
+    #[test]
+    fn undo_under_an_open_line_does_not_panic() {
+        let mut h = Hand::new(Tool::Line);
+        let empty = h.sketch.clone();
+        h.click([0.01, 0.01]);
+        assert_eq!(h.sketch.points.len(), 1);
+        // Undo takes the point away while the editor still holds it as the chain's start.
+        h.sketch = empty.clone();
+        h.frame(vec![egui::Event::PointerMoved(Pos2::new(600.0, 300.0))]);
+        h.click([0.03, 0.02]);
+        // And with the reset the app does after undo: nothing half drawn is left.
+        h.ed.selection = vec![Item::Point(7), Item::Entity(3)];
+        h.sketch = empty;
+        h.ed.reset(&mut h.sketch);
+        assert!(h.ed.selection.is_empty() && h.ed.chain.is_none());
+        h.frame(vec![egui::Event::PointerMoved(Pos2::new(500.0, 300.0))]);
+        h.click([0.0, 0.02]);
+        h.click([0.02, 0.02]);
+        assert_eq!(h.sketch.entities.len(), 1);
     }
 
     #[test]

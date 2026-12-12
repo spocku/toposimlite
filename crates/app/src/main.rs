@@ -612,12 +612,7 @@ impl App {
         self.panel = Panel::Tree;
         self.editing_before = None;
         self.model_built = None;
-        self.modeler.editor = None;
-        self.modeler.pick = None;
-        self.modeler.selected = None;
-        self.modeler.deleting = None;
-        self.modeler.renaming = None;
-        self.modeler.fresh = built;
+        self.modeler.reset(built);
         self.set_ribbon(if cad {
             Ribbon::Features
         } else {
@@ -743,8 +738,14 @@ impl App {
                     }
                 }
             }
-            Action::Undo => self.doc.undo(),
-            Action::Redo => self.doc.redo(),
+            Action::Undo => {
+                self.doc.undo();
+                self.sketch_after_undo();
+            }
+            Action::Redo => {
+                self.doc.redo();
+                self.sketch_after_undo();
+            }
             Action::Delete if self.model_can_delete() => self.model_delete(),
             Action::Delete => {
                 let before = self.doc.design.clone();

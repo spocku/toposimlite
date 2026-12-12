@@ -5,6 +5,7 @@ use crate::icons::Icon;
 use crate::pick;
 use crate::shell::{Editing, FeatureKind, FormResult, Panel, Ribbon};
 use crate::sketcher::{self, Editor};
+use crate::state::Doc;
 use crate::theme::color;
 use crate::view::Mark;
 use crate::{App, Level, Tab};
@@ -148,6 +149,26 @@ fn map_refs(f: &mut Feature, map: &dyn Fn(usize) -> Option<usize>) {
         | Feature::CircularPattern { features, .. }
         | Feature::Mirror { features, .. } => many(features),
         _ => {}
+    }
+}
+
+/// Deletes the sketch editor's selection, or the selected feature. Returns the feature and
+/// its users when the user must be asked first.
+pub fn delete_selected(
+    d: &mut Design,
+    editor: &mut Option<Editor>,
+    selected: Option<Sel>,
+) -> Option<(usize, Vec<usize>)> {
+    let m = d.cad.as_mut()?;
+    if let Some(ed) = editor.as_mut() {
+        if let Some(Feature::Sketch(s)) = m.features.get_mut(ed.feature).map(|n| &mut n.feature) {
+            ed.delete_selection(s);
+        }
+        return None;
+    }
+    match selected {
+        Some(Sel::Feature(i)) if i < m.features.len() => request_delete(m, i).map(|u| (i, u)),
+        _ => None,
     }
 }
 
@@ -591,6 +612,55 @@ impl Modeler {
     pub fn force(&mut self) {
         self.submitted = None;
     }
+
+    /// A new design was opened: forget what was built for the old one, so even the same
+    /// model is built again. `built` says the design already holds its model's solid.
+    pub fn reset(&mut self, built: bool) {
+        self.submitted = None;
+        self.fresh = built;
+        self.editor = None;
+        self.pick = None;
+        self.hover = None;
+        self.hover_plane = None;
+        self.selected = None;
+        self.deleting = None;
+        self.renaming = None;
+    }
+
+    /// Sends a changed model to be rebuilt and puts each finished build into the design.
+    pub fn follow(&mut self, doc: &mut Doc, out: &mut Option<Arc<Built>>) {
+        let Some(model) = doc.design.cad.as_ref() else {
+            *out = None;
+            self.submitted = None;
+            self.editor = None;
+            return;
+        };
+        let same = self.submitted.as_ref().is_some_and(|(_, m)| m == model);
+        if !same {
+            self.serial += 1;
+            let n = self.serial;
+            self.rebuilder.submit(n, model.clone());
+            self.submitted = Some((n, model.clone()));
+        }
+        let want = self.submitted.as_ref().map(|s| s.0);
+        if let Some((n, built)) = self.rebuilder.latest() {
+            if Some(n) == want && n != self.applied {
+                self.applied = n;
+                *out = Some(built.clone());
+                if self.fresh {
+                    // A saved part already holds this mesh; only the scene needs the edges.
+                    self.fresh = false;
+                    doc.revision += 1;
+                } else {
+                    let before = doc.design.clone();
+                    apply(&mut doc.design, &built);
+                    if doc.design != before {
+                        doc.revision += 1;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Labels of an index list, for forms.
@@ -626,41 +696,7 @@ impl App {
     /// Sends a changed model to be rebuilt and puts each finished build into the design.
     /// Runs before the frame's undo snapshot, so a build is part of the change that caused it.
     pub fn model_follow(&mut self) {
-        let Some(model) = self.doc.design.cad.as_ref() else {
-            self.model_built = None;
-            self.modeler.submitted = None;
-            self.modeler.editor = None;
-            return;
-        };
-        let same = self
-            .modeler
-            .submitted
-            .as_ref()
-            .is_some_and(|(_, m)| m == model);
-        if !same {
-            self.modeler.serial += 1;
-            let n = self.modeler.serial;
-            self.modeler.rebuilder.submit(n, model.clone());
-            self.modeler.submitted = Some((n, model.clone()));
-        }
-        let want = self.modeler.submitted.as_ref().map(|s| s.0);
-        if let Some((n, built)) = self.modeler.rebuilder.latest() {
-            if Some(n) == want && n != self.modeler.applied {
-                self.modeler.applied = n;
-                self.model_built = Some(built.clone());
-                if self.modeler.fresh {
-                    // A saved part already holds this mesh; only the scene needs the edges.
-                    self.modeler.fresh = false;
-                    self.doc.revision += 1;
-                } else {
-                    let before = self.doc.design.clone();
-                    apply(&mut self.doc.design, &built);
-                    if self.doc.design != before {
-                        self.doc.revision += 1;
-                    }
-                }
-            }
-        }
+        self.modeler.follow(&mut self.doc, &mut self.model_built);
     }
 
     fn info(&self, i: usize) -> Info {
@@ -829,6 +865,7 @@ impl App {
     /// The Properties panel closed: leave the sketch, stop picking.
     pub fn model_closed(&mut self, r: FormResult) {
         self.modeler.pick = None;
+        self.modeler.hover_plane = None;
         if let Some(ed) = self.modeler.editor.take() {
             if self.ribbon == Ribbon::Sketch {
                 self.ribbon = Ribbon::Features;
@@ -851,6 +888,35 @@ impl App {
                     self.say(Level::Info, "The sketch was empty, so it was not kept.");
                 } else {
                     self.modeler.selected = Some(Sel::Feature(ed.feature));
+                }
+            }
+        }
+    }
+
+    /// After undo or redo: the open sketch may have lost points the editor was holding, so
+    /// the editor drops what was half done; if the sketch itself is gone, it closes.
+    pub fn sketch_after_undo(&mut self) {
+        let Some(i) = self.modeler.editor.as_ref().map(|e| e.feature) else {
+            return;
+        };
+        let sketch = self
+            .doc
+            .design
+            .cad
+            .as_mut()
+            .and_then(|m| m.features.get_mut(i))
+            .and_then(|n| match &mut n.feature {
+                Feature::Sketch(s) => Some(s),
+                _ => None,
+            });
+        match (sketch, self.modeler.editor.as_mut()) {
+            (Some(s), Some(ed)) => ed.reset(s),
+            _ => {
+                self.modeler.editor = None;
+                self.editing_before = None;
+                self.panel = Panel::Tree;
+                if self.ribbon == Ribbon::Sketch {
+                    self.ribbon = Ribbon::Features;
                 }
             }
         }
@@ -1323,7 +1389,6 @@ impl App {
                 ui.close();
             }
         }
-        let before = self.doc.design.clone();
         let label = if suppressed { "Unsuppress" } else { "Suppress" };
         if ui
             .button(label)
@@ -1372,7 +1437,6 @@ impl App {
             self.delete_feature(i);
             ui.close();
         }
-        let _ = before;
     }
 
     /// Something of the model is selected that Delete would remove.
@@ -1385,23 +1449,23 @@ impl App {
         }
     }
 
-    /// Delete: the sketch editor's selection, or the feature selected in the tree.
+    /// Delete: the sketch editor's selection, or the feature selected in the tree. One undo
+    /// step.
     pub fn model_delete(&mut self) {
-        if let Some(mut ed) = self.modeler.editor.take() {
-            if let Some(Feature::Sketch(s)) = self
-                .doc
-                .design
-                .cad
-                .as_mut()
-                .and_then(|m| m.features.get_mut(ed.feature))
-                .map(|n| &mut n.feature)
-            {
-                ed.delete_selection(s);
-            }
-            self.modeler.editor = Some(ed);
-        } else if let Some(Sel::Feature(i)) = self.modeler.selected {
-            self.delete_feature(i);
+        if self.panel != Panel::Tree && self.modeler.editor.is_none() {
+            self.close_properties(FormResult::Ok);
         }
+        let before = self.doc.design.clone();
+        if let Some(u) = delete_selected(
+            &mut self.doc.design,
+            &mut self.modeler.editor,
+            self.modeler.selected,
+        ) {
+            self.modeler.deleting = Some(u);
+        } else if self.modeler.editor.is_none() {
+            self.modeler.selected = None;
+        }
+        self.doc.commit(before, true);
     }
 
     /// Deletes a feature, asking first when others use it.
@@ -1609,13 +1673,16 @@ impl App {
                 );
             }
             Feature::Loft { profiles, cut } => {
-                ui.label("Profiles, in order");
+                ui.label("Profiles, in the order ticked");
                 for (k, name) in &info.sketches {
                     let mut on = profiles.contains(k);
-                    if ui.checkbox(&mut on, name).changed() {
+                    let label = match profiles.iter().position(|x| x == k) {
+                        Some(at) => format!("{}. {name}", at + 1),
+                        None => name.clone(),
+                    };
+                    if ui.checkbox(&mut on, label).changed() {
                         if on {
                             profiles.push(*k);
-                            profiles.sort_unstable();
                         } else {
                             profiles.retain(|x| x != k);
                         }
@@ -1786,7 +1853,7 @@ impl App {
                         .on_hover_text("How many in all, the original included");
                     ui.end_row();
                     ui.label("Spacing");
-                    length(ui, u, spacing, f64::MIN);
+                    length(ui, u, spacing, 1e-6);
                     ui.end_row();
                 });
                 pick_toggle(
@@ -2537,6 +2604,103 @@ mod tests {
         assert_eq!(m.features.len(), 1);
         let b = topo_cad::rebuild(&m);
         assert!(b.errors.iter().any(|(k, _)| *k == 0), "{:?}", b.errors);
+    }
+
+    fn part() -> Design {
+        let mut d = Design::empty();
+        d.cad = Some(Model {
+            features: vec![
+                node("Sketch 1", rect_sketch(0.04, 0.02)),
+                node("Extrude 1", extrude(0, 0.01)),
+            ],
+            resolution: 48,
+        });
+        d
+    }
+
+    #[test]
+    fn deleting_a_feature_is_one_undo_step() {
+        let mut doc = Doc::new(part());
+        let original = doc.design.clone();
+        // As App::model_delete does it.
+        let before = doc.design.clone();
+        let ask = delete_selected(&mut doc.design, &mut None, Some(Sel::Feature(1)));
+        doc.commit(before, true);
+        assert!(ask.is_none());
+        assert_eq!(doc.design.cad.as_ref().unwrap().features.len(), 1);
+        assert!(doc.can_undo());
+        doc.undo();
+        assert_eq!(doc.design, original);
+        // The sketch is used: nothing goes until the user answers.
+        let before = doc.design.clone();
+        let ask = delete_selected(&mut doc.design, &mut None, Some(Sel::Feature(0)));
+        doc.commit(before, true);
+        assert_eq!(ask, Some((0, vec![1])));
+        assert_eq!(doc.design, original);
+        // In the sketch editor Delete removes the selection, also as one undo step.
+        let mut s = match &doc.design.cad.as_ref().unwrap().features[0].feature {
+            Feature::Sketch(s) => s.clone(),
+            _ => unreachable!(),
+        };
+        let mut ed = Editor::new(0, &mut s);
+        ed.selection = vec![sketcher::Item::Entity(0)];
+        let mut ed = Some(ed);
+        let before = doc.design.clone();
+        delete_selected(&mut doc.design, &mut ed, None);
+        doc.commit(before, true);
+        match &doc.design.cad.as_ref().unwrap().features[0].feature {
+            Feature::Sketch(s) => assert_eq!(s.entities.len(), 3),
+            _ => unreachable!(),
+        }
+        doc.undo();
+        assert_eq!(doc.design, original);
+    }
+
+    fn wait_built(m: &mut Modeler, doc: &mut Doc, out: &mut Option<Arc<Built>>) {
+        let t = std::time::Instant::now();
+        while out.is_none() {
+            m.follow(doc, out);
+            assert!(t.elapsed().as_secs() < 30, "no build");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn reopening_the_same_part_builds_it_again() {
+        let mut m = Modeler::new(|| {});
+        let mut doc = Doc::new(part());
+        let mut out = None;
+        wait_built(&mut m, &mut doc, &mut out);
+        let saved = doc.design.clone();
+        // Open the same file again, as App::load does.
+        doc.replace(saved.clone(), None);
+        m.reset(true);
+        out = None;
+        wait_built(&mut m, &mut doc, &mut out);
+        // The next edit is built and put into the design.
+        if let Some(Feature::Extrude { depth, .. }) =
+            doc.design.cad.as_mut().map(|c| &mut c.features[1].feature)
+        {
+            *depth = 0.02;
+        }
+        let t = std::time::Instant::now();
+        loop {
+            m.follow(&mut doc, &mut out);
+            let (lo, hi) = topo_core::mesh::bounds(
+                doc.design
+                    .solids
+                    .iter()
+                    .find(|s| s.from_model)
+                    .unwrap()
+                    .part
+                    .triangles(),
+            );
+            if (hi[2] - lo[2] - 0.02).abs() < 2e-3 {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 30, "the edit was not built");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

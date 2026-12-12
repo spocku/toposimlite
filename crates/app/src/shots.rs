@@ -45,6 +45,8 @@ const WALKS: [(&str, &[&str]); 13] = [
             "m-plane-choice",
             "m-delete",
             "m-dark-sketch",
+            "z-results-light",
+            "z-results-dark",
         ],
     ),
     (
@@ -749,6 +751,27 @@ impl App {
                     self.set_theme(ctx, 0);
                     self.edit_sketch(0);
                 }
+                "z-results-light" | "z-results-dark" => {
+                    let theme = if name == "z-results-light" {
+                        "Workbench"
+                    } else {
+                        "CRT Console"
+                    };
+                    match self.themes.iter().position(|t| t.name == theme) {
+                        Some(i) => self.set_theme(ctx, i),
+                        None => self.set_theme(ctx, 0),
+                    }
+                    if name == "z-results-light" {
+                        self.modeler.editor = None;
+                        self.panel = crate::shell::Panel::Tree;
+                        self.load(Design::examples().remove(1));
+                        self.show_tab(Tab::Model);
+                        self.do_action(ctx, Action::Analyze);
+                        self.options.mode = Mode::VonMises;
+                    }
+                    // Zoomed well out: the edges must still sit on the part, not show through.
+                    self.camera.distance = 6.0;
+                }
                 "7-drawn-bar" => {
                     // The ISO 148 bar's size, drawn, without its notch.
                     let mut d = Design::examples().remove(0);
@@ -820,6 +843,7 @@ impl App {
             | "i-optimize" | "f-stress" | "w-main" => !busy && self.run.is_some(),
             "1-tour" => !busy && self.run.is_some(),
             n if n.starts_with("m-") => !self.modeler.busy(),
+            "z-results-light" | "z-results-dark" => !busy && self.run.is_some(),
             "4-report" => s.folder.join("report.html").exists(),
             "i-exports" => s.folder.join("report.pdf").exists(),
             n if n.starts_with("test-") || n == "9-fatigue-optimized" => self.test_shown(),
