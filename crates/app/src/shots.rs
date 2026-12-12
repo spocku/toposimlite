@@ -42,6 +42,9 @@ const WALKS: [(&str, &[&str]); 13] = [
             "m-cut",
             "m-part",
             "m-tree-1024",
+            "m-plane-choice",
+            "m-delete",
+            "m-dark-sketch",
         ],
     ),
     (
@@ -732,6 +735,19 @@ impl App {
                         1024.0, 700.0,
                     )));
                     self.modeler.selected = Some(crate::modeling::Sel::Feature(1));
+                }
+                "m-plane-choice" => {
+                    self.modeler.selected = None;
+                    self.start_feature(crate::shell::FeatureKind::Sketch);
+                }
+                "m-delete" => {
+                    self.close_properties(crate::shell::FormResult::Cancel);
+                    self.delete_feature(0);
+                }
+                "m-dark-sketch" => {
+                    self.modeler.deleting = None;
+                    self.set_theme(ctx, 0);
+                    self.edit_sketch(0);
                 }
                 "7-drawn-bar" => {
                     // The ISO 148 bar's size, drawn, without its notch.

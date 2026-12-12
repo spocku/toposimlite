@@ -165,8 +165,8 @@ const FEATURES: &[&[Button]] = &[
         b("Loft", Icon::Loft, Feature(F::Loft), "Loft: blend between two or more profiles on different planes"),
     ],
     &[
-        b("Fillet", Icon::Fillet, Feature(F::Fillet), "Fillet: round picked edges to a radius"),
-        b("Chamfer", Icon::Chamfer, Feature(F::Chamfer), "Chamfer: bevel picked edges by a distance"),
+        b("Fillet", Icon::Fillet, Feature(F::Fillet), "Fillet: round edges to a radius; a picked edge rounds the whole edge loop between its two faces"),
+        b("Chamfer", Icon::Chamfer, Feature(F::Chamfer), "Chamfer: bevel edges by a distance; a picked edge bevels the whole edge loop between its two faces"),
         b("Shell", Icon::Shell, Feature(F::Shell), "Shell: hollow the part to a wall thickness, leaving picked faces open"),
         b("Hole", Icon::Hole, Feature(F::Hole), "Hole: simple, counterbored or countersunk, at a picked point on a face"),
     ],
