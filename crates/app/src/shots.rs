@@ -29,7 +29,21 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 12] = [
+const WALKS: [(&str, &[&str]); 13] = [
+    (
+        "modeling",
+        &[
+            "m-new",
+            "m-sketch",
+            "m-extrude",
+            "m-hole",
+            "m-fillet",
+            "m-face-sketch",
+            "m-cut",
+            "m-part",
+            "m-tree-1024",
+        ],
+    ),
     (
         "design",
         &[
@@ -642,6 +656,83 @@ impl App {
                         _ => {}
                     }
                 }
+                "m-new" => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        1280.0, 800.0,
+                    )));
+                    self.layout = Default::default();
+                    if let Some(i) = self.themes.iter().position(|t| t.name == "Workbench") {
+                        self.set_theme(ctx, i);
+                    }
+                    self.new_part();
+                }
+                "m-sketch" => {
+                    let (p, n) = crate::modeling::standard_plane(0);
+                    self.sketch_on(p, n);
+                    self.edit_current_sketch(|sk| {
+                        crate::sketcher::scripted_rectangle(sk, [0.0, 0.0], [0.06, 0.04])
+                    });
+                }
+                "m-extrude" => {
+                    self.close_properties(crate::shell::FormResult::Ok);
+                    self.start_feature(crate::shell::FeatureKind::Extrude);
+                    self.set_last_feature(|f| {
+                        if let topo_core::cad::Feature::Extrude { depth, .. } = f {
+                            *depth = 0.02;
+                        }
+                    });
+                }
+                "m-hole" => {
+                    self.close_properties(crate::shell::FormResult::Ok);
+                    self.start_feature(crate::shell::FeatureKind::Hole);
+                    self.set_last_feature(|f| {
+                        if let topo_core::cad::Feature::Hole {
+                            at,
+                            normal,
+                            diameter,
+                            ..
+                        } = f
+                        {
+                            *at = [0.02, 0.04, 0.01];
+                            *normal = [0.0, 1.0, 0.0];
+                            *diameter = 0.008;
+                        }
+                    });
+                }
+                "m-fillet" => {
+                    self.close_properties(crate::shell::FormResult::Ok);
+                    self.start_feature(crate::shell::FeatureKind::Fillet);
+                    self.set_last_feature(|f| {
+                        if let topo_core::cad::Feature::Fillet { edges, radius } = f {
+                            *edges = vec![[0.06, 0.04, 0.01]];
+                            *radius = 0.006;
+                        }
+                    });
+                }
+                "m-face-sketch" => {
+                    self.close_properties(crate::shell::FormResult::Ok);
+                    // Sketch on the part's top face: a circle to cut.
+                    let plane = crate::modeling::face_plane([0.04, 0.04, 0.01], [0.0, 1.0, 0.0]);
+                    self.sketch_on(plane, "Face");
+                    self.edit_current_sketch(|sk| {
+                        crate::sketcher::scripted_circle(sk, [0.045, -0.01], 0.01)
+                    });
+                }
+                "m-cut" => {
+                    self.close_properties(crate::shell::FormResult::Ok);
+                    self.start_feature(crate::shell::FeatureKind::Cut);
+                }
+                "m-part" => {
+                    self.close_properties(crate::shell::FormResult::Ok);
+                    self.camera
+                        .look(crate::viewtools::ISO.0, crate::viewtools::ISO.1);
+                }
+                "m-tree-1024" => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        1024.0, 700.0,
+                    )));
+                    self.modeler.selected = Some(crate::modeling::Sel::Feature(1));
+                }
                 "7-drawn-bar" => {
                     // The ISO 148 bar's size, drawn, without its notch.
                     let mut d = Design::examples().remove(0);
@@ -712,6 +803,7 @@ impl App {
             "8-optimize" | "s-model-800" | "s-stress-1280" | "s-stress-1920" | "i-stress"
             | "i-optimize" | "f-stress" | "w-main" => !busy && self.run.is_some(),
             "1-tour" => !busy && self.run.is_some(),
+            n if n.starts_with("m-") => !self.modeler.busy(),
             "4-report" => s.folder.join("report.html").exists(),
             "i-exports" => s.folder.join("report.pdf").exists(),
             n if n.starts_with("test-") || n == "9-fatigue-optimized" => self.test_shown(),

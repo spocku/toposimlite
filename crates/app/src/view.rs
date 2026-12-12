@@ -78,7 +78,9 @@ struct L { @builtin(position) pos: vec4<f32>, @location(0) c: vec3<f32>, @locati
   var sides = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
   let end = ends[i];
   var p = select(pa, pb, end == 1u);
-  p = vec4(p.xy + side * sides[i] / half * p.w, p.z - 0.0004 * p.w, p.w);
+  // Pulled towards the camera by half a percent of the part: enough to sit on its own faces,
+  // too little to show edges hidden behind them. (In clip space, depth moves by near * eps / w.)
+  p = vec4(p.xy + side * sides[i] / half * p.w, p.z - 0.00005 / max(p.w, 0.05), p.w);
   var o: L;
   o.pos = p;
   o.c = select(c, signed_color(clamp(v, -1.0, 1.0) * 0.8 + sign(v) * 0.2), c.x < 0.0);
