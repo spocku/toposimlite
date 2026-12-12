@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 11] = [
+const WALKS: [(&str, &[&str]); 12] = [
     (
         "design",
         &[
@@ -127,6 +127,20 @@ const WALKS: [(&str, &[&str]); 11] = [
     ),
     ("faces", &["i-dialog", "f-faces", "f-sketch", "f-stress"]),
     ("window", &["w-main", "w-window", "w-panel", "w-docked"]),
+    (
+        "shell",
+        &[
+            "h-home-1280",
+            "s-part-1280",
+            "s-stress-1280",
+            "s-space-1280",
+            "s-props-1280",
+            "s-stress-1920",
+            "s-tests-1920",
+            "s-banded-1920",
+            "s-features-1024",
+        ],
+    ),
 ];
 
 impl Shots {
@@ -518,10 +532,34 @@ impl App {
                     self.do_action(ctx, Action::Optimize);
                     self.options.mode = Mode::Density;
                 }
+                "h-home-1280" => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        1280.0, 800.0,
+                    )));
+                    self.go_home();
+                    if let Some(i) = self.themes.iter().position(|t| t.name == "Workbench") {
+                        self.set_theme(ctx, i);
+                    }
+                    // Pretend recent work: two that exist and one that was moved away.
+                    let entry = |path: &str, name: &str, tests: &[&str]| crate::recent::Entry {
+                        path: path.into(),
+                        name: name.into(),
+                        opened: "2026-12-12".into(),
+                        tests: tests.iter().map(|t| t.to_string()).collect(),
+                        thumbnail_png: None,
+                    };
+                    self.recent = vec![
+                        entry("Cargo.toml", "Bracket", &["Tension", "Charpy"]),
+                        entry("README.md", "Flanged shaft", &[]),
+                        entry("gone/old.topo", "Old project", &["Fatigue"]),
+                    ];
+                }
                 n if n.starts_with("s-") => {
                     let size = n.rsplit('-').next().unwrap_or("1366");
                     let (w, h) = match size {
                         "640" => (640.0, 480.0),
+                        "1280" => (1280.0, 800.0),
+                        "1920" => (1920.0, 1080.0),
                         "800" => (800.0, 600.0),
                         "1024" => (1024.0, 700.0),
                         _ => (1366.0, 768.0),
@@ -541,6 +579,37 @@ impl App {
                         "s-float-1366" => {
                             self.layout.results.place = crate::layout::Place::Float;
                             self.layout.results.float = [700.0, 140.0, 360.0, 480.0];
+                        }
+                        "s-part-1280" => {
+                            self.layout = Default::default();
+                            if let Some(i) = self.themes.iter().position(|t| t.name == "Workbench")
+                            {
+                                self.set_theme(ctx, i);
+                            }
+                            self.load(Design::examples().remove(1));
+                            self.show_tab(Tab::Model);
+                        }
+                        "s-stress-1280" | "s-stress-1920" => {
+                            self.panel = crate::shell::Panel::Tree;
+                            self.show_tab(Tab::Model);
+                            self.do_action(ctx, Action::Analyze);
+                            self.options.mode = Mode::VonMises;
+                        }
+                        "s-space-1280" => self.show_tab(Tab::Sketch),
+                        "s-props-1280" => {
+                            self.show_tab(Tab::Model);
+                            self.open_properties(crate::shell::Editing::Load(0));
+                        }
+                        "s-tests-1920" => self.show_tab(Tab::Tests),
+                        "s-banded-1920" => {
+                            self.show_tab(Tab::Model);
+                            self.ramp_choice = Some((crate::theme::ResultsRamp::Rainbow, true));
+                            self.apply_ramp_choice();
+                        }
+                        "s-features-1024" => {
+                            self.set_ribbon(crate::shell::Ribbon::Features);
+                            self.ramp_choice = Some((crate::theme::ResultsRamp::Rainbow, false));
+                            self.apply_ramp_choice();
                         }
                         "s-dock-left-1366" => {
                             self.layout.results.place = crate::layout::Place::Left
@@ -619,9 +688,8 @@ impl App {
             }
             "4-bone-final" => !self.verifying() && self.final_requested(),
             "3-bone" | "5-stress" | "6-print" => !busy,
-            "8-optimize" | "s-model-800" | "i-stress" | "i-optimize" | "f-stress" | "w-main" => {
-                !busy && self.run.is_some()
-            }
+            "8-optimize" | "s-model-800" | "s-stress-1280" | "s-stress-1920" | "i-stress"
+            | "i-optimize" | "f-stress" | "w-main" => !busy && self.run.is_some(),
             "1-tour" => !busy && self.run.is_some(),
             "4-report" => s.folder.join("report.html").exists(),
             "i-exports" => s.folder.join("report.pdf").exists(),

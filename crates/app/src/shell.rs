@@ -609,25 +609,15 @@ impl App {
             let (mark, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
             icons::paint(ui.painter(), mark, Icon::Optimize, ink.accent);
             ui.add_space(4.0);
-            if !tiny {
+            if !compact {
                 ui.label(RichText::new("TopoSimLite").strong().color(ink.text));
                 ui.add_space(10.0);
             }
-            ui.menu_button("File", |ui| self.file_menu(ui));
-            ui.menu_button("Edit", |ui| {
-                for a in [Action::Undo, Action::Redo, Action::Delete] {
-                    self.menu_action(ui, a);
-                }
-            });
-            ui.menu_button("View", |ui| self.view_menu(ui));
-            ui.menu_button("Insert", |ui| self.insert_menu(ui));
-            ui.menu_button("Tools", |ui| self.tools_menu(ui));
-            ui.menu_button("Help", |ui| {
-                self.menu_action(ui, Action::Tour);
-                ui.hyperlink_to("Guide and source", "https://github.com/spocku/toposimlite");
-                ui.separator();
-                self.dim_text(ui, format!("TopoSimLite {}", env!("CARGO_PKG_VERSION")));
-            });
+            if tiny {
+                ui.menu_button("Menu", |ui| self.menus(ui));
+            } else {
+                self.menus(ui);
+            }
             ui.add_space(10.0);
             let quick = [
                 (Icon::Home, None),
@@ -670,7 +660,7 @@ impl App {
             )
             .on_disabled_hover_text(rebuild);
             ui.add_space(12.0);
-            if !tiny && self.space == Space::Part {
+            if !compact && self.space == Space::Part {
                 let name = &self.doc.design.name;
                 let star = if self.doc.dirty() { " *" } else { "" };
                 ui.label(RichText::new(format!("{name}{star}")).color(ink.dim));
@@ -696,6 +686,25 @@ impl App {
                     }
                 }
             });
+        });
+    }
+
+    /// File, Edit, View, Insert, Tools and Help.
+    fn menus(&mut self, ui: &mut Ui) {
+        ui.menu_button("File", |ui| self.file_menu(ui));
+        ui.menu_button("Edit", |ui| {
+            for a in [Action::Undo, Action::Redo, Action::Delete] {
+                self.menu_action(ui, a);
+            }
+        });
+        ui.menu_button("View", |ui| self.view_menu(ui));
+        ui.menu_button("Insert", |ui| self.insert_menu(ui));
+        ui.menu_button("Tools", |ui| self.tools_menu(ui));
+        ui.menu_button("Help", |ui| {
+            self.menu_action(ui, Action::Tour);
+            ui.hyperlink_to("Guide and source", "https://github.com/spocku/toposimlite");
+            ui.separator();
+            self.dim_text(ui, format!("TopoSimLite {}", env!("CARGO_PKG_VERSION")));
         });
     }
 
@@ -918,7 +927,12 @@ impl App {
                 let g = ui
                     .painter()
                     .layout_no_wrap(r.label().into(), font, ink.text);
-                let size = Vec2::new(g.size().x + 22.0, tab_h);
+                let pad = if self.arrangement.compact_top {
+                    12.0
+                } else {
+                    22.0
+                };
+                let size = Vec2::new(g.size().x + pad, tab_h);
                 let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                 resp.widget_info(|| {
                     egui::WidgetInfo::selected(egui::Role::Tab, true, self.ribbon == r, r.label())
@@ -969,46 +983,52 @@ impl App {
             .sum();
         let labelled = full <= ui.available_width();
         let h = 24.0 + ink.small + 16.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (gi, group) in groups.iter().enumerate() {
-                if gi > 0 {
-                    ui.add_space(5.0);
-                    let x = ui.cursor().left();
-                    let y = ui.cursor().top();
-                    ui.painter().vline(
-                        x,
-                        (y + 6.0)..=(y + h - 6.0),
-                        egui::Stroke::new(1.0, ink.edge),
-                    );
-                    ui.add_space(6.0);
-                }
-                for b in group.iter() {
-                    let enabled = self.cmd_enabled(b.cmd);
-                    let on = self.cmd_on(b.cmd);
-                    let label = match b.cmd {
-                        Act(Action::Pause) if self.paused => "Resume",
-                        _ => b.label,
-                    };
-                    let (size, text) = if labelled {
-                        (Vec2::new(width(ui, label), h), Some(label))
-                    } else {
-                        (Vec2::new(36.0, 36.0), None)
-                    };
-                    let tip = if labelled {
-                        self.tip(ui, b)
-                    } else {
-                        format!("{label}\n{}", self.tip(ui, b))
-                    };
-                    let r = icon_button(ui, ink, b.icon, text, size, on, enabled)
-                        .on_hover_text(&tip)
-                        .on_disabled_hover_text(&tip);
-                    if r.clicked() {
-                        self.run_cmd(b.cmd);
+        // On a very narrow window the row scrolls sideways rather than run off the edge.
+        egui::ScrollArea::horizontal()
+            .id_salt("command bar")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (gi, group) in groups.iter().enumerate() {
+                        if gi > 0 {
+                            ui.add_space(5.0);
+                            let x = ui.cursor().left();
+                            let y = ui.cursor().top();
+                            ui.painter().vline(
+                                x,
+                                (y + 6.0)..=(y + h - 6.0),
+                                egui::Stroke::new(1.0, ink.edge),
+                            );
+                            ui.add_space(6.0);
+                        }
+                        for b in group.iter() {
+                            let enabled = self.cmd_enabled(b.cmd);
+                            let on = self.cmd_on(b.cmd);
+                            let label = match b.cmd {
+                                Act(Action::Pause) if self.paused => "Resume",
+                                _ => b.label,
+                            };
+                            let (size, text) = if labelled {
+                                (Vec2::new(width(ui, label), h), Some(label))
+                            } else {
+                                (Vec2::new(36.0, 36.0), None)
+                            };
+                            let tip = if labelled {
+                                self.tip(ui, b)
+                            } else {
+                                format!("{label}\n{}", self.tip(ui, b))
+                            };
+                            let r = icon_button(ui, ink, b.icon, text, size, on, enabled)
+                                .on_hover_text(&tip)
+                                .on_disabled_hover_text(&tip);
+                            if r.clicked() {
+                                self.run_cmd(b.cmd);
+                            }
+                        }
                     }
-                }
-            }
-        });
+                })
+            });
     }
 
     // ---------------------------------------------------------------- tree
@@ -1042,7 +1062,7 @@ impl App {
         let icon_rect =
             Rect::from_min_size(egui::pos2(x, rect.center().y - 9.0), Vec2::splat(18.0));
         icons::paint(p, icon_rect, icon, if on { ink.accent } else { ink.dim });
-        let room = rect.right() - icon_rect.right() - 10.0;
+        let room = rect.right() - icon_rect.right() - 30.0;
         let font = FontId::proportional(self.theme().text_size);
         let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink_text);
         job.wrap.max_width = room.max(20.0);
@@ -1132,7 +1152,6 @@ impl App {
                 self.load(d);
             }
         }
-        self.section(ui, "Feature tree");
         let name = self.doc.design.name.clone();
         self.tree_row(ui, 0, Icon::Part, &name, false, ink.text)
             .on_hover_text("The part");
@@ -1466,19 +1485,6 @@ impl App {
                         }
                     });
             });
-            // Long messages are cut to the room left by the items on the right.
-            let reserve = if self.arrangement.tiny_top {
-                150.0
-            } else if self.arrangement.compact_top {
-                430.0
-            } else {
-                640.0
-            };
-            let room = (ui.available_width() - reserve).max(40.0);
-            ui.allocate_ui(Vec2::new(room, ui.available_height()), |ui| {
-                ui.add(egui::Label::new(RichText::new(text.clone()).color(c)).truncate())
-                    .on_hover_text(text);
-            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.dim_text(ui, format!("v{}", env!("CARGO_PKG_VERSION")));
                 if !self.arrangement.compact_top {
@@ -1508,6 +1514,11 @@ impl App {
                     };
                     ui.label(RichText::new(what).color(ink.dim));
                 }
+                // The message takes the room that is left, cut short when long.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(text.clone()).color(c)).truncate())
+                        .on_hover_text(text);
+                });
             });
         });
     }

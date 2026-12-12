@@ -132,6 +132,21 @@ impl App {
                         (Place::Left, "Left", "Dock this panel on the left"),
                     ]
                 };
+                // A narrow panel puts its places in a menu, so the row never overflows.
+                if ui.available_width() < 300.0 && !places.is_empty() {
+                    ui.menu_button(RichText::new("Place").small(), |ui| {
+                        for &(to, name, hint) in places.iter().rev() {
+                            let on = place == to;
+                            if ui.selectable_label(on, name).on_hover_text(hint).clicked() && !on {
+                                self.place_pane(pane, to);
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Dock this panel left or right, float it, or give it its own window");
+                    return;
+                }
                 for &(to, name, hint) in places {
                     let on = place == to;
                     if ui

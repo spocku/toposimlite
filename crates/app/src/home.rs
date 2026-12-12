@@ -112,18 +112,17 @@ impl App {
         }
         ui.add_space(14.0);
         ui.label(RichText::new("Examples").strong().color(ink.dim));
-        for d in Design::examples() {
-            let name = d.name.clone();
-            let r = ui.add_sized(
-                Vec2::new(ui.available_width(), 28.0),
-                egui::Button::new(RichText::new(&name)).frame_when_inactive(false),
-            );
-            if r.on_hover_text(format!("Open the example \"{name}\""))
-                .clicked()
-            {
-                self.load(d);
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+            for d in Design::examples() {
+                let name = d.name.clone();
+                let r = ui
+                    .selectable_label(false, &name)
+                    .on_hover_text(format!("Open the example \"{name}\""));
+                if r.clicked() {
+                    self.load(d);
+                }
             }
-        }
+        });
     }
 
     fn home_recent(&mut self, ui: &mut Ui, ink: Ink) {

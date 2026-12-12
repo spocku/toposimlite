@@ -118,21 +118,16 @@ impl App {
             .size()
             .x
             + 20.0;
-        let n = 7.0;
-        let width = n * 32.0 + 14.0 + plot_w + 10.0;
+        // From the left edge, stopping short of the view cube.
+        let icons_w = 7.0 * 32.0 + 14.0 + 10.0;
+        // A narrow view has the cube under the toolbar instead of beside it.
+        let beside = if rect.width() < 560.0 { 10.0 } else { 120.0 };
+        let room = (rect.width() - 10.0 - beside - icons_w).max(60.0);
+        let plot_w = plot_w.min(room);
         let at = Rect::from_min_size(
-            Pos2::new(rect.center().x - width / 2.0, rect.top() + 8.0),
-            Vec2::new(width, 36.0),
+            Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
+            Vec2::new(icons_w + plot_w, 36.0),
         );
-        // Leave room for the cube on narrow views.
-        let at = if at.right() > rect.right() - 130.0 {
-            at.translate(Vec2::new(
-                (rect.right() - 130.0 - at.right()).max(rect.left() + 8.0 - at.left()),
-                0.0,
-            ))
-        } else {
-            at
-        };
         self.pill(ui, at);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -191,11 +186,13 @@ impl App {
             ui.painter()
                 .rect_filled(pr, CornerRadius::same(ink.radius), ink.hover);
         }
-        ui.painter().text(
-            pr.left_center() + Vec2::new(8.0, 0.0),
-            Align2::LEFT_CENTER,
-            &plot,
-            font,
+        let mut job = egui::text::LayoutJob::simple_singleline(plot.clone(), font, ink.text);
+        job.wrap.max_width = (pr.width() - 26.0).max(10.0);
+        job.wrap.max_rows = 1;
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(
+            pr.left_center() + Vec2::new(8.0, -g.size().y / 2.0),
+            g,
             ink.text,
         );
         let c = pr.right_center() - Vec2::new(10.0, 0.0);
@@ -293,8 +290,18 @@ impl App {
         if rect.width() < 300.0 || rect.height() < 220.0 {
             return;
         }
+        let optimized = self
+            .run
+            .as_ref()
+            .is_some_and(|r| !r.analyze && r.handle.latest().is_some());
+        let below = if self.section_on || optimized {
+            90.0
+        } else {
+            52.0
+        };
+        let top = if rect.width() < 560.0 { below } else { 8.0 };
         let area = Rect::from_min_size(
-            Pos2::new(rect.right() - size - 12.0, rect.top() + 8.0),
+            Pos2::new(rect.right() - size - 12.0, rect.top() + top),
             Vec2::splat(size),
         );
         let id = ui.scope_id().with("view cube");
@@ -326,7 +333,7 @@ impl App {
                 .iter()
                 .map(|&(u, v)| project(corner(u, v)))
                 .collect();
-            let shade = 0.82 + 0.18 * facing;
+            let shade = 0.80 + 0.20 * facing;
             let fill = Color32::from_rgb(
                 (face_fill.r() as f32 * shade) as u8,
                 (face_fill.g() as f32 * shade) as u8,
@@ -335,7 +342,7 @@ impl App {
             p.add(egui::Shape::convex_polygon(
                 quad.clone(),
                 fill,
-                egui::Stroke::new(1.0, ink.edge.to_opaque()),
+                egui::Stroke::new(1.0, ink.dim.gamma_multiply(0.7)),
             ));
             // Where on this face the pointer is: solve centre + u a' + v b' = pointer.
             let c = project(n);
@@ -372,13 +379,7 @@ impl App {
             }
             if facing > 0.35 {
                 let font = FontId::proportional((9.0 + 3.0 * facing).min(12.0));
-                p.text(
-                    c,
-                    Align2::CENTER_CENTER,
-                    label,
-                    font,
-                    ink.text.gamma_multiply(facing.min(1.0)),
-                );
+                p.text(c, Align2::CENTER_CENTER, label, font, ink.text);
             }
         }
         let resp = resp.on_hover_text("Click a face, edge or corner to look from there");
@@ -459,18 +460,57 @@ impl App {
         };
         let stops = t.result_stops();
         let bands = t.bands();
-        let top = rect.top() + 120.0;
-        let h = (rect.height() - 200.0).clamp(120.0, 300.0);
-        let bar = Rect::from_min_size(
-            Pos2::new(rect.right() - 40.0, top + 40.0),
-            Vec2::new(18.0, h),
+        let small = FontId::proportional(t.text_size * 0.8);
+        let ticks: Vec<String> = (0..7)
+            .map(|i| {
+                let v = l.low + (l.high - l.low) * i as f64 / 6.0;
+                match (l.signed, i) {
+                    (true, 0) => format!("{} compression", show(v)),
+                    (true, 6) => format!("{} tension", show(v)),
+                    _ => show(v),
+                }
+            })
+            .collect();
+        let peak = match self.scene.mode {
+            Mode::Safety if l.title.is_none() => format!("Lowest {}", show(l.peak)),
+            Mode::Density if l.title.is_none() => String::new(),
+            _ => format!("Max {}", show(l.peak)),
+        };
+        let low = match self.scene.mode {
+            Mode::Density if l.title.is_none() => String::new(),
+            _ => format!("Min {}", show(l.low)),
+        };
+        let wide = |s: &str, f: &FontId| {
+            ui.painter()
+                .layout_no_wrap(s.to_owned(), f.clone(), text)
+                .size()
+                .x
+        };
+        let label_w = ticks.iter().map(|s| wide(s, &small)).fold(0.0, f32::max);
+        let width = (18.0 + 10.0 + label_w)
+            .max(wide(&peak, &font))
+            .max(wide(&low, &font))
+            .max(wide(&name, &font))
+            .clamp(120.0, 260.0)
+            + 20.0;
+        // On the left under the view toolbar, above the triad.
+        let optimized = self
+            .run
+            .as_ref()
+            .is_some_and(|r| !r.analyze && r.handle.latest().is_some());
+        let top = rect.top()
+            + if self.section_on || optimized {
+                94.0
+            } else {
+                56.0
+            };
+        let h = (rect.bottom() - 110.0 - (top + 52.0) - 28.0).clamp(80.0, 280.0);
+        let card = Rect::from_min_size(
+            Pos2::new(rect.left() + 10.0, top),
+            Vec2::new(width, h + 52.0 + 30.0),
         );
-        // A card behind it, so values read over any part.
-        let card = Rect::from_min_max(
-            Pos2::new(bar.left() - 150.0, top),
-            Pos2::new(rect.right() - 10.0, bar.bottom() + 30.0),
-        );
-        let back = color(&t.card[1]).to_opaque().gamma_multiply(0.92);
+        let bar = Rect::from_min_size(card.left_top() + Vec2::new(10.0, 52.0), Vec2::new(18.0, h));
+        let back = color(&t.card[1]).to_opaque().gamma_multiply(0.9);
         p.rect_filled(card, CornerRadius::same(t.radius), back);
         p.rect_stroke(
             card,
@@ -482,14 +522,9 @@ impl App {
         job.wrap.max_width = card.width() - 16.0;
         job.wrap.max_rows = 1;
         let g = ui.painter().layout_job(job);
-        p.galley(card.left_top() + Vec2::new(8.0, 6.0), g, text);
-        let peak = match self.scene.mode {
-            Mode::Safety if l.title.is_none() => format!("Lowest {}", show(l.peak)),
-            Mode::Density if l.title.is_none() => String::new(),
-            _ => format!("Max {}", show(l.peak)),
-        };
+        p.galley(card.left_top() + Vec2::new(10.0, 6.0), g, text);
         p.text(
-            card.left_top() + Vec2::new(8.0, 24.0),
+            card.left_top() + Vec2::new(10.0, 26.0),
             Align2::LEFT_TOP,
             peak,
             font.clone(),
@@ -518,36 +553,23 @@ impl App {
             egui::Stroke::new(1.0, color(&t.card_edge)),
             egui::StrokeKind::Outside,
         );
-        let small = FontId::proportional(t.text_size * 0.8);
-        for i in 0..7 {
-            let k = i as f64 / 6.0;
-            let v = l.low + (l.high - l.low) * k;
-            let y = bar.bottom() - bar.height() * k as f32;
+        for (i, label) in ticks.iter().enumerate() {
+            let k = i as f32 / 6.0;
+            let y = bar.bottom() - bar.height() * k;
             p.line_segment(
-                [Pos2::new(bar.left() - 5.0, y), Pos2::new(bar.left(), y)],
+                [Pos2::new(bar.right(), y), Pos2::new(bar.right() + 5.0, y)],
                 egui::Stroke::new(1.0, dim),
             );
-            let mut label = show(v);
-            if l.signed && i == 0 {
-                label = format!("{label} comp.");
-            }
-            if l.signed && i == 6 {
-                label = format!("{label} tens.");
-            }
             p.text(
-                Pos2::new(bar.left() - 8.0, y),
-                Align2::RIGHT_CENTER,
+                Pos2::new(bar.right() + 8.0, y),
+                Align2::LEFT_CENTER,
                 label,
                 small.clone(),
                 text,
             );
         }
-        let low = match self.scene.mode {
-            Mode::Density if l.title.is_none() => String::new(),
-            _ => format!("Min {}", show(l.low)),
-        };
         p.text(
-            Pos2::new(card.left() + 8.0, bar.bottom() + 8.0),
+            Pos2::new(card.left() + 10.0, bar.bottom() + 9.0),
             Align2::LEFT_TOP,
             low,
             font,
@@ -568,13 +590,13 @@ impl App {
                 let danger = color(&t.danger);
                 p.line_segment(
                     [
-                        Pos2::new(bar.left() - 3.0, yy),
+                        Pos2::new(bar.left() - 4.0, yy),
                         Pos2::new(bar.right() + 4.0, yy),
                     ],
                     egui::Stroke::new(2.0, danger),
                 );
                 p.text(
-                    Pos2::new(bar.right() + 2.0, yy - 2.0),
+                    Pos2::new(card.right() - 6.0, yy - 2.0),
                     Align2::RIGHT_BOTTOM,
                     "yield",
                     small,
