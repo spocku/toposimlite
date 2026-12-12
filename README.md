@@ -60,6 +60,13 @@ cargo build --profile dist -p toposimlite
 
 The last line makes the smaller download build (`target/dist/toposimlite.exe`).
 
+## Privacy, warranty and affiliation
+
+- **Privacy:** this app works fully offline and collects no personal data.
+- **Warranty:** provided as is, without warranty (see [LICENSE](LICENSE)). Results are study-grade estimates.
+- **Affiliation:** TopoSimLite is an independent educational project. It is not affiliated with, endorsed by, or connected to any CAD vendor or exam board; product names belong to their owners.
+- **Contact:** [open an issue on GitHub](https://github.com/spocku/toposimlite/issues).
+
 ## License
 
-[MIT](LICENSE): free to use, change and share. Bundled fonts are under the SIL Open Font License (`assets/fonts`).
+[MIT](LICENSE): free to use, change and share. Bundled fonts are under the SIL Open Font License (`assets/fonts`). See [CREDITS.md](CREDITS.md) and [THIRD-PARTY.md](THIRD-PARTY.md) for fonts, data sources and libraries.
