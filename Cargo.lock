@@ -3807,6 +3807,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "topo-cad",
  "topo-core",
  "topo-report",
  "topo-solver",

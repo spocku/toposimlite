@@ -91,8 +91,7 @@ impl App {
             .big_button(ui, ink, Icon::New, "New part", true)
             .clicked()
         {
-            self.load(Design::empty());
-            self.space = crate::shell::Space::Part;
+            self.new_part();
         }
         if self
             .big_button(ui, ink, Icon::Open, "Open...", false)

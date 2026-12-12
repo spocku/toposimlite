@@ -8,7 +8,9 @@ mod home;
 mod icons;
 mod import;
 mod layout;
+mod modeling;
 mod panels;
+mod pick;
 mod plot;
 mod power;
 mod recent;
@@ -16,6 +18,7 @@ mod scene;
 mod shell;
 mod shots;
 mod sketch;
+mod sketcher;
 mod state;
 mod task;
 mod testing;
@@ -175,6 +178,10 @@ pub struct App {
     ramp_choice: Option<(ResultsRamp, bool)>,
     /// Where the 3D view was last drawn, for pictures of it.
     view_rect: Rect,
+    /// The last build of the 3D model, once there is one.
+    pub model_built: Option<Arc<topo_cad::Built>>,
+    /// Rebuilds, selection, picks and the sketch editor of the 3D model.
+    modeler: modeling::Modeler,
 }
 
 fn main() -> eframe::Result {
@@ -285,6 +292,8 @@ impl App {
         let wake = ctx.clone();
         let builder = Builder::spawn(move || wake.request_repaint());
         let scene = builder.latest.lock().unwrap().clone();
+        let wake = ctx.clone();
+        let modeler = modeling::Modeler::new(move || wake.request_repaint());
         let (themes, problems) = theme::load();
         let settings = load_settings().unwrap_or(serde_json::Value::Null);
         // New installs start with the light Workbench theme.
@@ -397,6 +406,8 @@ impl App {
             thumbs: HashMap::new(),
             ramp_choice,
             view_rect: Rect::NOTHING,
+            model_built: None,
+            modeler,
         }
     }
 
@@ -594,10 +605,24 @@ impl App {
 
     pub fn load(&mut self, d: Design) {
         self.say(Level::Info, format!("Opened \"{}\"", d.name));
+        let cad = d.cad.is_some();
+        let built = d.solids.iter().any(|s| s.from_model);
         self.doc.replace(d, None);
         self.space = Space::Part;
         self.panel = Panel::Tree;
         self.editing_before = None;
+        self.model_built = None;
+        self.modeler.editor = None;
+        self.modeler.pick = None;
+        self.modeler.selected = None;
+        self.modeler.deleting = None;
+        self.modeler.renaming = None;
+        self.modeler.fresh = built;
+        self.set_ribbon(if cad {
+            Ribbon::Features
+        } else {
+            Ribbon::Simulation
+        });
         self.sketch = Default::default();
         self.camera = Default::default();
         self.options.case = 0;
@@ -656,7 +681,7 @@ impl App {
         match a {
             Action::Undo => self.doc.can_undo(),
             Action::Redo => self.doc.can_redo(),
-            Action::Delete => self.sketch.selected.is_some(),
+            Action::Delete => self.sketch.selected.is_some() || self.model_can_delete(),
             Action::Analyze | Action::Optimize => {
                 !self.busy() && matches!(*self.gpu.lock().unwrap(), Some(Ok(_)))
             }
@@ -690,7 +715,7 @@ impl App {
             return;
         }
         match a {
-            Action::New => self.load(Design::empty()),
+            Action::New => self.new_part(),
             Action::Open => {
                 let pick = rfd::FileDialog::new()
                     .add_filter("toposimlite project", &["topo"])
@@ -720,6 +745,7 @@ impl App {
             }
             Action::Undo => self.doc.undo(),
             Action::Redo => self.doc.redo(),
+            Action::Delete if self.model_can_delete() => self.model_delete(),
             Action::Delete => {
                 let before = self.doc.design.clone();
                 self.sketch.delete(&mut self.doc.design);
@@ -1069,6 +1095,35 @@ impl App {
                 (None, latest) => match latest {
                     Some(_) if final_now.is_some() => (Source::Final(final_now.unwrap()), 1.0),
                     Some((_, snapshot, problem, k)) => (Source::Result { problem, snapshot }, k),
+                    None if self.doc.design.cad.is_some() => {
+                        let d = &self.doc.design;
+                        let off = d.model_offset.map(|v| v as f32);
+                        let edges = self
+                            .model_built
+                            .as_ref()
+                            .map(|b| {
+                                b.edges
+                                    .iter()
+                                    .map(|e| {
+                                        let (a, b) = (e[0], e[1]);
+                                        [
+                                            a[0] as f32 + off[0],
+                                            a[1] as f32 + off[1],
+                                            a[2] as f32 + off[2],
+                                            b[0] as f32 + off[0],
+                                            b[1] as f32 + off[1],
+                                            b[2] as f32 + off[2],
+                                        ]
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let source = Source::Model {
+                            design: Arc::new(d.clone()),
+                            edges: Arc::new(edges),
+                        };
+                        (source, 1.0)
+                    }
                     None => {
                         let d = &self.doc.design;
                         let k = match d.grid() {
@@ -1131,7 +1186,10 @@ impl App {
         let mut cage =
             |lo: [f32; 3], hi: [f32; 3], color: [f32; 3]| cage_into(&mut out, lo, hi, color);
         let dim = theme::rgb(&t.text_dim).map(|v| v * 0.45);
-        cage([0.0; 3], size, dim);
+        // A modelled part has no design box to show; its planes and origin say where it is.
+        if d.cad.is_none() {
+            cage([0.0; 3], size, dim);
+        }
         let pad = 0.006 * big;
         let ends = |r: &topo_core::design::Region| {
             let lo: [f32; 3] = std::array::from_fn(|a| r.min[a].min(r.max[a]) as f32 - pad);
@@ -1222,6 +1280,7 @@ impl App {
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return;
         }
+        self.model_pointer(ui, &resp, rect);
         self.view_rect = rect;
         if let Some([top, foot]) = self.theme().viewport.clone() {
             let mut mesh = egui::Mesh::default();
@@ -1237,7 +1296,8 @@ impl App {
         let hide = self.stale() && self.scene.legend.present;
         if !hide {
             let ppp = ui.ctx().pixels_per_point();
-            let marks = self.marks();
+            let mut marks = self.marks();
+            marks.extend(self.model_marks());
             let look = view::Look {
                 camera: &self.camera,
                 theme: self.theme(),
@@ -1255,6 +1315,7 @@ impl App {
             if self.theme().hud {
                 self.hud(ui, rect);
             }
+            self.plane_labels(ui, rect);
             self.legend(ui, rect);
         }
         self.view_chrome(ui, rect);
@@ -1491,6 +1552,7 @@ impl eframe::App for App {
         self.background(ui, dt);
 
         self.fit_window(&ctx);
+        self.model_follow();
         let before = self.doc.design.clone();
         let none = egui::Frame::NONE;
         let menu = self.theme().text_size.max(14.0) + 22.0;
@@ -1595,6 +1657,7 @@ impl eframe::App for App {
                     s.show(ui, &mut self.doc.design, &self.themes[self.theme_index]);
                     self.sketch = s;
                 }
+                Tab::Model if self.modeler.editor.is_some() => self.sketch_view(ui),
                 Tab::Model => self.viewport(ui),
                 Tab::Tests => self.tests_center(ui),
             });

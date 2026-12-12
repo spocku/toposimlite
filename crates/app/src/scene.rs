@@ -71,6 +71,11 @@ pub enum Source {
     Final(Arc<Verified>),
     /// A virtual test's part, coloured by one of its layers.
     Test(Arc<topo_tests::View>, usize),
+    /// A modelled part: its own triangles (design box coordinates) and sharp edges.
+    Model {
+        design: Arc<Design>,
+        edges: Arc<Vec<[f32; 6]>>,
+    },
 }
 
 #[derive(Clone)]
@@ -248,6 +253,7 @@ pub fn build(job: &Job) -> Scene {
     let (grid, density): (Grid, Vec<f32>) = match &job.source {
         Source::Final(v) => return build_final(job, v),
         Source::Test(v, layer) => return build_test(job, v, *layer),
+        Source::Model { design, edges } => return build_model(job, design, edges),
         Source::Preview(d) => {
             let Ok(grid) = d.grid() else {
                 return Scene {
@@ -359,6 +365,99 @@ pub fn build(job: &Job) -> Scene {
         .iter_mut()
         .for_each(|p| p[2] *= job.depth_scale as f32);
     scene.surface = Arc::new(out);
+    scene
+}
+
+/// A modelled part drawn from its own mesh: crisp edges, smooth curved faces (normals are
+/// shared across edges that turn by less than 35 degrees).
+fn build_model(job: &Job, d: &Design, edges: &[[f32; 6]]) -> Scene {
+    use std::collections::HashMap;
+    let tris: Vec<topo_core::mesh::Tri> = d
+        .solids
+        .iter()
+        .filter(|s| s.role != topo_core::design::Role::Hole)
+        .flat_map(|s| s.part.triangles().iter().copied())
+        .collect();
+    let mut scene = Scene {
+        revision: job.revision,
+        version: job.serial,
+        mode: Mode::Solid,
+        size: d.size.map(|v| v as f32),
+        ..Scene::empty()
+    };
+    let big = d.size.iter().fold(1e-9f64, |m, v| m.max(*v));
+    let q = 1e-7 * big;
+    let key = |p: [f64; 3]| p.map(|v| (v / q).round() as i64);
+    let face: Vec<[f64; 3]> = tris
+        .iter()
+        .map(|t| {
+            let (a, b) = (
+                [t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]],
+                [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]],
+            );
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        })
+        .collect();
+    let unit = |v: [f64; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 0.0 {
+            v.map(|x| x / l)
+        } else {
+            v
+        }
+    };
+    let mut at: HashMap<[i64; 3], Vec<u32>> = HashMap::with_capacity(tris.len() * 2);
+    for (i, t) in tris.iter().enumerate() {
+        for p in t {
+            at.entry(key(*p)).or_default().push(i as u32);
+        }
+    }
+    let crease = 35f64.to_radians().cos();
+    let mut surface = Surface {
+        points: Vec::with_capacity(tris.len() * 3),
+        triangles: Vec::with_capacity(tris.len()),
+        cell: vec![],
+    };
+    scene.vertices.reserve(tris.len() * 3);
+    for (i, t) in tris.iter().enumerate() {
+        let own = unit(face[i]);
+        for p in t {
+            let mut n = [0.0; 3];
+            for &j in &at[&key(*p)] {
+                let f = face[j as usize];
+                if {
+                    let u = unit(f);
+                    u[0] * own[0] + u[1] * own[1] + u[2] * own[2]
+                } >= crease
+                {
+                    for a in 0..3 {
+                        n[a] += f[a];
+                    }
+                }
+            }
+            let n = unit(n);
+            scene.vertices.push([
+                p[0] as f32,
+                p[1] as f32,
+                p[2] as f32,
+                n[0] as f32,
+                n[1] as f32,
+                n[2] as f32,
+                1.0,
+            ]);
+            surface.points.push(p.map(|v| v as f32));
+        }
+        let k = 3 * i as u32;
+        surface.triangles.push([k, k + 1, k + 2]);
+    }
+    surface.cell = vec![0; surface.points.len()];
+    scene.indices = surface.triangles.iter().flatten().copied().collect();
+    scene.edges = edges.to_vec();
+    scene.surface = Arc::new(surface);
     scene
 }
 

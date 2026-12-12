@@ -118,10 +118,12 @@ pub enum Add {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
     Act(Action),
-    /// Starts a feature of the 3D model; available once modeling is.
+    /// Starts a feature of the 3D model (a part made with New part).
     Feature(FeatureKind),
-    /// A tool of the 3D sketch; available while a sketch is open.
-    SketchTool,
+    /// A tool of the open sketch.
+    SketchTool(crate::sketcher::Tool),
+    /// Leaves the open sketch, keeping it.
+    ExitSketch,
     Insert(Add),
     /// A drawing tool of the optimization's design space.
     Draw(Tool),
@@ -147,6 +149,7 @@ const fn b(label: &'static str, icon: Icon, cmd: Cmd, tip: &'static str) -> Butt
     }
 }
 
+use crate::sketcher::Tool as T;
 use Cmd::*;
 use FeatureKind as F;
 
@@ -181,30 +184,33 @@ const FEATURES: &[&[Button]] = &[
 #[rustfmt::skip]
 const SKETCH: &[&[Button]] = &[
     &[
-        b("Line", Icon::Line, SketchTool, "Line: click points one after another; Esc ends the chain"),
-        b("Centre line", Icon::CentreLine, SketchTool, "Centre line: a construction line, used as an axis or for mirroring"),
-        b("Rectangle", Icon::Rectangle, SketchTool, "Corner rectangle: drag from one corner to the opposite one"),
-        b("Centre rect", Icon::CentreRectangle, SketchTool, "Centre rectangle: drag from the middle out to a corner"),
-        b("Circle", Icon::Circle, SketchTool, "Circle: click the centre, then a point on the circle"),
-        b("Arc", Icon::Arc, SketchTool, "Three-point arc: click both ends, then a point on the arc"),
-        b("Polygon", Icon::Polygon, SketchTool, "Polygon: a regular polygon with a chosen number of sides"),
-        b("Slot", Icon::Slot, SketchTool, "Slot: a straight slot with round ends"),
-        b("Spline", Icon::Spline, SketchTool, "Spline: a smooth curve through clicked points"),
-        b("Point", Icon::Point, SketchTool, "Point: a sketch point, for holes and references"),
+        b("Select", Icon::Select, SketchTool(T::Select), "Select: click items, drag points, double-click a dimension to change it (Esc)"),
     ],
     &[
-        b("Trim", Icon::Trim, SketchTool, "Trim: remove the piece of a curve between its crossings"),
-        b("Offset", Icon::Offset, SketchTool, "Offset: copy curves at a set distance"),
-        b("Mirror", Icon::Mirror, SketchTool, "Mirror: copy picked curves about a centre line"),
-        b("Fillet", Icon::Fillet, SketchTool, "Sketch fillet: round the corner where two lines meet"),
-        b("Linear", Icon::LinearPattern, SketchTool, "Linear sketch pattern: repeat curves along a direction"),
-        b("Circular", Icon::CircularPattern, SketchTool, "Circular sketch pattern: repeat curves around a point"),
+        b("Line", Icon::Line, SketchTool(T::Line), "Line: click points one after another; Esc ends the chain"),
+        b("Centre line", Icon::CentreLine, SketchTool(T::CentreLine), "Centre line: a construction line, used as an axis or for mirroring"),
+        b("Rectangle", Icon::Rectangle, SketchTool(T::Rect), "Corner rectangle: click one corner, then the opposite one"),
+        b("Centre rect", Icon::CentreRectangle, SketchTool(T::CentreRect), "Centre rectangle: click the middle, then a corner"),
+        b("Circle", Icon::Circle, SketchTool(T::Circle), "Circle: click the centre, then a point on the circle"),
+        b("Arc", Icon::Arc, SketchTool(T::Arc), "Three-point arc: click both ends, then a point on the arc"),
+        b("Polygon", Icon::Polygon, SketchTool(T::Polygon), "Polygon: a regular polygon; set the number of sides in Properties"),
+        b("Slot", Icon::Slot, SketchTool(T::Slot), "Slot: click both end centres, then the width"),
+        b("Spline", Icon::Spline, SketchTool(T::Spline), "Spline: a smooth curve through clicked points; Enter ends it"),
+        b("Point", Icon::Point, SketchTool(T::Point), "Point: a sketch point, for holes and references"),
     ],
     &[
-        b("Dimension", Icon::Dimension, SketchTool, "Smart dimension: length, distance, radius, diameter or angle, chosen by what you pick"),
-        b("Relations", Icon::Relations, SketchTool, "Relations: horizontal, vertical, coincident, parallel, perpendicular, tangent, equal, concentric or fixed"),
+        b("Trim", Icon::Trim, SketchTool(T::Trim), "Trim: click the piece of a curve to remove between its crossings"),
+        b("Offset", Icon::Offset, SketchTool(T::Offset), "Offset: copy picked curves at a set distance"),
+        b("Mirror", Icon::Mirror, SketchTool(T::Mirror), "Mirror: pick curves, then a centre line to mirror them about"),
+        b("Fillet", Icon::Fillet, SketchTool(T::Fillet), "Sketch fillet: click the corner where two lines meet"),
+        b("Linear", Icon::LinearPattern, SketchTool(T::LinearPattern), "Linear sketch pattern: repeat picked curves along a direction"),
+        b("Circular", Icon::CircularPattern, SketchTool(T::CircularPattern), "Circular sketch pattern: repeat picked curves around a point"),
     ],
-    &[b("Exit sketch", Icon::Ok, SketchTool, "Exit sketch: keep the sketch and return to the part (Enter)")],
+    &[
+        b("Dimension", Icon::Dimension, SketchTool(T::Dimension), "Smart dimension: length, distance, radius, diameter or angle, chosen by what you pick"),
+        b("Relations", Icon::Relations, SketchTool(T::Relations), "Relations: horizontal, vertical, coincident, parallel, perpendicular, tangent, equal, concentric or fixed"),
+    ],
+    &[b("Exit sketch", Icon::Ok, ExitSketch, "Exit sketch: keep the sketch and return to the part (Enter)")],
 ];
 
 #[rustfmt::skip]
@@ -440,8 +446,9 @@ impl App {
     fn cmd_enabled(&self, c: Cmd) -> bool {
         match c {
             Act(a) => self.enabled(a),
-            // The modeling commands and the 3D sketch arrive with the modeling tools.
-            Feature(_) | SketchTool => false,
+            // A part made with New part has a feature tree; older designs do not.
+            Feature(_) => self.doc.design.cad.is_some(),
+            SketchTool(_) | ExitSketch => self.modeler.editor.is_some(),
             Insert(_) | Draw(_) | Paint(_) | Snap | DesignSpace => true,
         }
     }
@@ -453,6 +460,7 @@ impl App {
             Paint(r) => self.sketch.role == r,
             Snap => self.sketch.snap,
             DesignSpace => self.tab == Tab::Sketch,
+            SketchTool(t) => self.modeler.editor.as_ref().is_some_and(|e| e.tool == t),
             _ => false,
         }
     }
@@ -475,7 +483,17 @@ impl App {
                     self.show_tab(Tab::Sketch);
                 }
             }
-            Feature(_) | SketchTool => {}
+            Feature(k) => self.start_feature(k),
+            SketchTool(t) => {
+                if let Some(e) = self.modeler.editor.as_mut() {
+                    e.set_tool(t);
+                }
+            }
+            ExitSketch => {
+                if self.modeler.editor.is_some() {
+                    self.close_properties(FormResult::Ok);
+                }
+            }
         }
     }
 
@@ -484,6 +502,12 @@ impl App {
             Act(a) => {
                 let s = actions::get(a).shortcut;
                 format!("{} ({})", b.tip, ui.ctx().format_shortcut(&s))
+            }
+            Feature(_) if self.doc.design.cad.is_none() => {
+                format!("{}. Start a new part (File, New) to model in 3D.", b.tip)
+            }
+            SketchTool(_) if self.modeler.editor.is_none() => {
+                format!("{}. Open a sketch first (Features, Sketch).", b.tip)
             }
             _ => b.tip.to_owned(),
         }
@@ -578,7 +602,7 @@ impl App {
         self.open_properties_from(e, before);
     }
 
-    fn open_properties_from(&mut self, e: Editing, before: Design) {
+    pub(crate) fn open_properties_from(&mut self, e: Editing, before: Design) {
         self.panel = crate::shell::Panel::Properties(e);
         self.editing_before = Some(before);
         if self.arrangement.fit(Pane::Steps) == Some(Fit::Drawer) {
@@ -588,7 +612,7 @@ impl App {
         }
     }
 
-    fn close_properties(&mut self, r: FormResult) {
+    pub(crate) fn close_properties(&mut self, r: FormResult) {
         if r == FormResult::Cancel {
             if let Some(d) = self.editing_before.take() {
                 self.doc.design = d;
@@ -596,6 +620,7 @@ impl App {
         }
         self.editing_before = None;
         self.panel = Panel::Tree;
+        self.model_closed(r);
     }
 
     // ---------------------------------------------------------------- menu bar
@@ -649,16 +674,21 @@ impl App {
                 }
             }
             let rebuild = "Rebuild: build the part again from its feature tree";
-            icon_button(
+            let can = self.doc.design.cad.is_some();
+            let r = icon_button(
                 ui,
                 ink,
                 Icon::Rebuild,
                 None,
                 Vec2::splat(28.0),
-                false,
-                false,
+                self.modeler.busy(),
+                can,
             )
-            .on_disabled_hover_text(rebuild);
+            .on_hover_text(rebuild)
+            .on_disabled_hover_text(format!("{rebuild} (a part made with New part)"));
+            if r.clicked() {
+                self.modeler.force();
+            }
             ui.add_space(12.0);
             if !compact && self.space == Space::Part {
                 let name = &self.doc.design.name;
@@ -1034,7 +1064,7 @@ impl App {
     // ---------------------------------------------------------------- tree
 
     /// One row of the tree: an icon and a name, full width.
-    fn tree_row(
+    pub(crate) fn tree_row(
         &self,
         ui: &mut Ui,
         depth: usize,
@@ -1159,54 +1189,8 @@ impl App {
         if self.tree_node(ui, "material", Icon::Material, &material) {
             ui.indent("material", |ui| self.material_form(ui));
         }
-        for (name, view, hint) in [
-            ("Front plane", (0.0, 0.0), "Look at the front plane"),
-            ("Top plane", (0.0, 1.5), "Look at the top plane"),
-            (
-                "Right plane",
-                (std::f32::consts::FRAC_PI_2, 0.0),
-                "Look at the right plane",
-            ),
-        ] {
-            if self
-                .tree_row(ui, 0, Icon::Plane, name, false, ink.text)
-                .on_hover_text(hint)
-                .clicked()
-            {
-                if self.tab == Tab::Sketch {
-                    self.tab = Tab::Model;
-                }
-                self.camera.look(view.0, view.1);
-            }
-        }
-        self.tree_row(ui, 0, Icon::Origin, "Origin", false, ink.text);
-        // Features of the 3D model.
-        let nodes: Vec<(String, bool, bool)> = self
-            .doc
-            .design
-            .cad
-            .as_ref()
-            .map(|m| {
-                m.features
-                    .iter()
-                    .map(|n| {
-                        let sketch = matches!(n.feature, topo_core::cad::Feature::Sketch(_));
-                        (n.name.clone(), n.suppressed, sketch)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (i, (name, suppressed, sketch)) in nodes.into_iter().enumerate() {
-            let c = if suppressed { ink.dim } else { ink.text };
-            let (icon, e) = if sketch {
-                (Icon::Sketch, Editing::Sketch(i))
-            } else {
-                (Icon::Extrude, Editing::Feature(i))
-            };
-            if self.tree_row(ui, 0, icon, &name, false, c).clicked() {
-                self.open_properties(e);
-            }
-        }
+        // Planes, origin and the features of the 3D model.
+        self.model_rows(ui);
         let d = &self.doc.design;
         let u = d.units;
         let size: Vec<String> = d
@@ -1356,7 +1340,8 @@ impl App {
                 d.loads.get(i).map(|l| format!("Load: {}", l.name))
             }
             Editing::Feature(i) | Editing::Sketch(i) => feature(i),
-            Editing::NewFeature(k) => Some(format!("{k:?}")),
+            Editing::NewFeature(FeatureKind::Sketch) => Some("New sketch".into()),
+            Editing::NewFeature(k) => Some(crate::modeling::kind_name(k).into()),
         };
         s.unwrap_or_else(|| "Properties".into())
     }
@@ -1371,8 +1356,16 @@ impl App {
                 Editing::Gravity(_) => Icon::Gravity,
                 Editing::Mass(_) => Icon::PointMass,
                 Editing::Load(_) => Icon::Force,
-                Editing::Sketch(_) => Icon::Sketch,
-                _ => Icon::Extrude,
+                Editing::Sketch(_) | Editing::NewFeature(_) => Icon::Sketch,
+                Editing::Feature(i) => self
+                    .doc
+                    .design
+                    .cad
+                    .as_ref()
+                    .and_then(|m| m.features.get(i))
+                    .map_or(Icon::Extrude, |n| {
+                        crate::modeling::icon_of(crate::modeling::kind_of(&n.feature))
+                    }),
             };
             let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
             icons::paint(ui.painter(), r, icon, ink.accent);
@@ -1407,8 +1400,9 @@ impl App {
         if form != FormResult::Open {
             result = form;
         }
-        // In the design space Enter and Esc finish or drop the shape being drawn.
-        let drawing = self.tab == Tab::Sketch;
+        // In the design space and the sketch editor, Enter and Esc finish or drop what is
+        // being drawn; the sketch's own ✓ and Enter leave it.
+        let drawing = self.tab == Tab::Sketch || matches!(e, Editing::Sketch(_));
         if result == FormResult::Open && !drawing && !ui.ctx().egui_wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 result = FormResult::Ok;
@@ -1441,25 +1435,20 @@ impl App {
                     return FormResult::Ok;
                 }
             }
-            Editing::Feature(i) | Editing::Sketch(i) => {
-                let Some(n) = self
-                    .doc
-                    .design
-                    .cad
-                    .as_mut()
-                    .and_then(|m| m.features.get_mut(i))
-                else {
-                    return FormResult::Cancel;
-                };
-                ui.label("Name");
-                ui.text_edit_singleline(&mut n.name);
-                ui.checkbox(&mut n.suppressed, "Suppressed")
-                    .on_hover_text("Leave this feature out of the part without deleting it");
-            }
+            Editing::Feature(i) => return self.feature_form(ui, i),
+            Editing::Sketch(i) => return self.sketch_form(ui, i),
+            Editing::NewFeature(FeatureKind::Sketch) => return self.new_sketch_form(ui),
             // Nothing left to edit: the item is gone, or the feature cannot be made here.
             _ => return FormResult::Cancel,
         }
         FormResult::Open
+    }
+
+    fn panel_editing(&self) -> Editing {
+        match self.panel {
+            Panel::Properties(e) => e,
+            Panel::Tree => Editing::NewFeature(FeatureKind::Sketch),
+        }
     }
 
     // ---------------------------------------------------------------- status bar
@@ -1511,6 +1500,20 @@ impl App {
                     ui.separator();
                     let what = match (self.tab, self.panel) {
                         (Tab::Sketch, _) => "Design space".to_string(),
+                        (_, Panel::Properties(Editing::Sketch(_))) => {
+                            let name = self.modeler.editor.as_ref().map(|ed| {
+                                let light = {
+                                    let bg = color(&self.theme().card[1]);
+                                    (bg.r() as u32 + bg.g() as u32 + bg.b() as u32) > 384
+                                };
+                                crate::sketcher::status_text(&ed.status, light, self.theme())
+                            });
+                            if let Some((text, c)) = name {
+                                ui.label(RichText::new(text).color(c));
+                                ui.separator();
+                            }
+                            format!("Editing {}", self.editing_title(self.panel_editing()))
+                        }
                         (_, Panel::Properties(e)) => format!("Editing {}", self.editing_title(e)),
                         _ => self.ribbon.label().to_string(),
                     };
