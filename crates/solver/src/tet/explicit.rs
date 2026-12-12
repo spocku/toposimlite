@@ -241,6 +241,24 @@ impl Energy {
     }
 }
 
+/// The state of a run at one kept moment, for playing it back.
+pub struct Snapshot {
+    /// Movement of every point.
+    pub u: Vec<V3>,
+    /// Which elements are still there; none while nothing has broken.
+    pub alive: Option<Vec<bool>>,
+}
+
+impl Explicit {
+    /// This run's state now, as a snapshot.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            u: self.u.clone(),
+            alive: (self.broken() > 0).then(|| self.alive.clone()),
+        }
+    }
+}
+
 pub struct Explicit {
     pub x0: Vec<V3>,
     pub tets: Vec<[u32; 4]>,

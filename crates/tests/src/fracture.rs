@@ -397,8 +397,7 @@ impl Test for Fracture {
             &crate::statics::names(&input.design),
         );
         let n = bodies.len();
-        // The first layer is the pull, which grows with the load.
-        ramp(&mut w, bodies, true, still(n));
+        ramp(&mut w, bodies, still(n));
         o.view = Some(w);
         Ok(o)
     }

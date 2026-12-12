@@ -827,11 +827,9 @@ impl App {
                 None => {}
             }
         }
-        let test_view = self
-            .bench
-            .outcome()
-            .and_then(|o| o.view.clone())
-            .filter(|_| self.tab == Tab::Tests);
+        // Whether a test result is shown; the view itself is cloned only when it changes.
+        let has_test =
+            self.tab == Tab::Tests && self.bench.outcome().is_some_and(|o| o.view.is_some());
         let run_number = self.run.as_ref().map_or(0, |r| r.number);
         let final_now = self
             .final_run
@@ -871,8 +869,8 @@ impl App {
                 (self.doc.revision, 0, 0, false, shown)
             }
         };
-        let key = match &test_view {
-            Some(_) => (
+        let key = match has_test {
+            true => (
                 self.doc.revision,
                 self.bench.key(),
                 self.bench.layer,
@@ -882,9 +880,14 @@ impl App {
                     ..key.4
                 },
             ),
-            None => key,
+            false => key,
         };
         if self.submitted != Some(key) {
+            let test_view = if has_test {
+                self.bench.outcome().and_then(|o| o.view.clone())
+            } else {
+                None
+            };
             self.submitted = Some(key);
             self.serial += 1;
             let (source, depth_scale) = match (test_view, latest) {

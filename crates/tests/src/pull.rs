@@ -504,8 +504,7 @@ fn finish(
     }
     let l = layers(&n.corner_stress(), Some(n.corner_plastic()));
     let mut w = view(&rig.mesh, rig.model.clone(), n.u.clone(), l);
-    // Plastic: stress does not grow in step with the load, so the final values stay.
-    ramp(&mut w, bodies, false, poses);
+    ramp(&mut w, bodies, poses);
     o.view = Some(w);
 }
 
@@ -805,14 +804,19 @@ mod tests {
         let v = o.view.unwrap();
         assert_eq!(v.timeline, crate::Timeline::Ramp);
         assert_eq!(v.frames.len(), crate::RAMP_FRAMES);
-        assert!(v.frames[0].displacement.iter().all(|d| *d == 0.0));
         assert_eq!(v.frames[0].t, 0.0);
+        assert!(v.frames.windows(2).all(|w| w[1].t > w[0].t));
         let last = v.frames.last().unwrap();
         assert_eq!(last.t, 1.0);
-        assert_eq!(last.displacement, v.displacement);
+        // No copies: the player scales the view's own answer by t.
+        assert!(v
+            .frames
+            .iter()
+            .all(|f| f.displacement.is_empty() && f.values.is_none() && f.alive.is_none()));
+        assert!(v.displacement.iter().any(|d| *d != 0.0));
         // Two grips; the far one moves along the bar with the ramp, the near one stays.
         assert_eq!(v.bodies.len(), 2);
-        for f in &v.frames {
+        for f in v.frames.iter() {
             assert_eq!(f.poses.len(), 2);
             assert_eq!(f.poses[0], crate::REST);
         }

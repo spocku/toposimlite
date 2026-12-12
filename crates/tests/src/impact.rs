@@ -6,7 +6,7 @@ use crate::{
 };
 use std::sync::Arc;
 use topo_core::{Design, Quantity};
-use topo_solver::tet::explicit::{Energy, Explicit, Fracture, Rigid, Shape, Stuff};
+use topo_solver::tet::explicit::{Energy, Explicit, Fracture, Rigid, Shape, Snapshot, Stuff};
 use topo_solver::tet::fem::{Model, Sym, EDGES};
 use topo_solver::tet::mesh::{fill, volume, TetMesh};
 
@@ -111,6 +111,7 @@ const FRAME_BYTES: usize = 256 << 20;
 struct Shot {
     t: f64,
     u: Vec<[f32; 3]>,
+    alive: Option<Arc<Vec<bool>>>,
     poses: Vec<[f64; 12]>,
 }
 
@@ -120,42 +121,61 @@ struct Recorder {
     every: f64,
     next: f64,
     shots: Vec<Shot>,
+    timeline: Timeline,
+    /// The first snapshot that could not be read, if any.
+    error: Option<String>,
 }
 
 impl Recorder {
-    fn new(every: f64) -> Self {
+    fn new(every: f64, timeline: Timeline) -> Self {
         Self {
             every: every.max(1e-12),
             next: 0.0,
             shots: vec![],
+            timeline,
+            error: None,
         }
     }
 
-    fn shot(t: f64, u: &[V3], poses: Vec<[f64; 12]>) -> Shot {
+    fn shot(&self, t: f64, s: Snapshot, poses: Vec<[f64; 12]>) -> Shot {
+        // Runs break rarely: frames with the same elements left share one list.
+        let alive = s.alive.map(
+            |a| match self.shots.iter().rev().find_map(|s| s.alive.as_ref()) {
+                Some(before) if **before == a => before.clone(),
+                _ => Arc::new(a),
+            },
+        );
         Shot {
             t,
-            u: u.iter().map(|v| v.map(|x| x as f32)).collect(),
+            u: s.u.iter().map(|v| v.map(|x| x as f32)).collect(),
+            alive,
             poses,
         }
     }
 
-    /// Keeps a snapshot at `t` if one is due; `get` reads the movement only then.
+    /// Keeps a snapshot at `t` if one is due; `get` reads the run only then. A snapshot that
+    /// cannot be read is skipped until the next one is due, and the first error is kept.
     fn offer(
         &mut self,
         t: f64,
-        get: &dyn Fn() -> Option<Vec<V3>>,
+        get: &dyn Fn() -> Result<Snapshot, String>,
         poses: impl FnOnce() -> Vec<[f64; 12]>,
     ) {
         if t < self.next {
             return;
         }
-        if let Some(u) = get() {
-            self.keep(t, &u, poses());
+        match get() {
+            Ok(s) => self.keep(t, s, poses()),
+            Err(e) => {
+                self.next = t + self.every;
+                self.error.get_or_insert(e);
+            }
         }
     }
 
-    fn keep(&mut self, t: f64, u: &[V3], poses: Vec<[f64; 12]>) {
-        self.shots.push(Self::shot(t, u, poses));
+    fn keep(&mut self, t: f64, s: Snapshot, poses: Vec<[f64; 12]>) {
+        let shot = self.shot(t, s, poses);
+        self.shots.push(shot);
         if self.shots.len() > MAX_FRAMES {
             let mut i = 0;
             self.shots.retain(|_| {
@@ -168,11 +188,12 @@ impl Recorder {
     }
 
     /// The end of the run, always kept.
-    fn last(&mut self, t: f64, u: &[V3], poses: Vec<[f64; 12]>) {
+    fn last(&mut self, t: f64, s: Snapshot, poses: Vec<[f64; 12]>) {
         if self.shots.len() > 1 && self.shots.last().is_some_and(|s| s.t >= t) {
             self.shots.pop();
         }
-        self.shots.push(Self::shot(t, u, poses));
+        let shot = self.shot(t, s, poses);
+        self.shots.push(shot);
         while self.shots.len() > MAX_FRAMES {
             let k = self.shots.len() - 2;
             self.shots.remove(k);
@@ -361,24 +382,34 @@ fn play(view: &mut View, rec: Recorder, bodies: Vec<Body>) {
             keep.contains(&(i - 1))
         });
     }
-    view.frames = shots
+    let mut frames: Vec<Frame> = shots
         .into_iter()
         .map(|s| Frame {
             t: s.t,
             displacement: spread(&model, |i| s.u[i].map(|v| v as f64)),
             values: None,
+            alive: s.alive,
             poses: s.poses,
         })
         .collect();
-    if let Some(f) = view.frames.last_mut() {
+    if let Some(f) = frames.last_mut() {
         f.displacement.clone_from(&view.displacement);
     }
-    view.bodies = bodies;
-    view.timeline = Timeline::Time;
+    view.frames = Arc::new(frames);
+    view.bodies = Arc::new(bodies);
+    view.timeline = rec.timeline;
 }
 
-/// The living elements drawn with their movement, stress and plastic strain.
+/// The part drawn with its movement, stress and plastic strain. The model keeps every element,
+/// broken or not, so frames from before the break can show the whole part (each frame says
+/// which elements are left); the surface is that of the living elements, so the result shows
+/// the break.
 fn view_of(x: &Explicit) -> View {
+    let all = TetMesh {
+        points: x.x0.clone(),
+        tets: x.tets.clone(),
+        spacing: 0.0,
+    };
     let mesh = TetMesh {
         points: x.x0.clone(),
         tets: x
@@ -390,7 +421,7 @@ fn view_of(x: &Explicit) -> View {
             .collect(),
         spacing: 0.0,
     };
-    let model = Model::new(&mesh);
+    let model = Model::new(&all);
     let d = spread(&model, |i| x.u[i]);
     let stress: Vec<Sym> = corner_average(
         x,
@@ -503,6 +534,11 @@ fn finish(
         o.assumptions
             .push("No strain-rate data: strength is the same at any speed.".into());
     }
+    if let Some(e) = &rec.error {
+        o.warnings.push(format!(
+            "Some playback frames could not be read from the graphics card ({e}), so the playback skips those moments. The results are not affected."
+        ));
+    }
     let mut w = view_of(x);
     play(&mut w, rec, bodies);
     o.view = Some(w);
@@ -600,7 +636,7 @@ fn engine(
     limit: f64,
     ctl: &Ctl,
     mut each: impl FnMut(&Explicit) -> bool,
-    mut snap: impl FnMut(&Explicit, &dyn Fn() -> Option<Vec<V3>>),
+    mut snap: impl FnMut(&Explicit, &dyn Fn() -> Result<Snapshot, String>),
 ) -> Result<bool, String> {
     use topo_solver::gpu::AdapterKind;
     if let Some(g) = ctl
@@ -616,7 +652,7 @@ fn engine(
         if each(x) {
             return true;
         }
-        snap(x, &|| Some(x.u.clone()));
+        snap(x, &|| Ok(x.snapshot()));
         false
     }))
 }
@@ -634,8 +670,8 @@ fn swing(
 ) -> Result<Swing, String> {
     let begin = x.energy;
     let (bodies, motion) = pendulum_bodies(&x, striker, upright);
-    let mut rec = Recorder::new(travel / v0 / 100.0);
-    rec.keep(0.0, &x.u, poses(&motion, &x));
+    let mut rec = Recorder::new(travel / v0 / 100.0, Timeline::Time);
+    rec.keep(0.0, x.snapshot(), poses(&motion, &x));
     (ctl.live)(0, [0.0, 0.0]);
     (ctl.live)(1, [0.0, 0.0]);
     let mut peak = 0.0f64;
@@ -673,7 +709,7 @@ fn swing(
     if !ok {
         return Err("Cancelled.".into());
     }
-    rec.last(x.time, &x.u, poses(&motion, &x));
+    rec.last(x.time, x.snapshot(), poses(&motion, &x));
     let v = norm(x.rigid[striker].velocity);
     Ok(Swing {
         absorbed: 0.5 * mass * (v0 * v0 - v * v),
@@ -836,8 +872,8 @@ impl Test for FreeFall {
             (f0[a], f1[a]) = (point[a], point[a] + 0.1 * size);
         }
         let bodies = vec![body("Floor", box_tris(f0, f1))];
-        let mut rec = Recorder::new(settle / 40.0);
-        rec.keep(0.0, &x.u, vec![REST]);
+        let mut rec = Recorder::new(settle / 40.0, Timeline::Time);
+        rec.keep(0.0, x.snapshot(), vec![REST]);
         let ok = engine(
             &mut x,
             0.01,
@@ -863,7 +899,7 @@ impl Test for FreeFall {
         if !ok {
             return Err("Cancelled.".into());
         }
-        rec.last(x.time, &x.u, vec![REST]);
+        rec.last(x.time, x.snapshot(), vec![REST]);
         let up: f64 = (0..x.x0.len())
             .map(|i| -x.mass[i] * (0..3).map(|k| x.v[i][k] * down[k]).sum::<f64>())
             .sum::<f64>()
@@ -1473,8 +1509,8 @@ impl Test for Failure {
         let bodies = grip_bodies(rig.lo, rig.hi, axis, grip);
         let motion = [Motion::Still, Motion::Pull(axis)];
         // Played back on the share of the pull, 0 to 1.
-        let mut rec = Recorder::new(1.0 / 100.0);
-        rec.keep(0.0, &x.u, poses(&motion, &x));
+        let mut rec = Recorder::new(1.0 / 100.0, Timeline::Share);
+        rec.keep(0.0, x.snapshot(), poses(&motion, &x));
         (ctl.live)(0, [0.0, 0.0]);
         let ok = engine(
             &mut x,
@@ -1508,7 +1544,7 @@ impl Test for Failure {
         if !ok {
             return Err("Cancelled.".into());
         }
-        rec.last(x.time / duration, &x.u, poses(&motion, &x));
+        rec.last(x.time / duration, x.snapshot(), poses(&motion, &x));
         curve.push(last);
         (ctl.live)(0, last);
         let broke = x.broken() > 0 && last[1] < 0.02 * peak;
@@ -1698,8 +1734,8 @@ mod tests {
             v.set("detail", 0.0);
         })
         .unwrap();
-        let v = o.view.unwrap();
-        assert_eq!(v.timeline, crate::Timeline::Time);
+        let v = o.view.as_ref().unwrap();
+        assert_eq!(v.timeline, crate::Timeline::Share);
         assert!(
             v.frames.len() > 10 && v.frames.len() <= crate::MAX_FRAMES,
             "{}",
@@ -1712,6 +1748,16 @@ mod tests {
         assert_eq!(v.bodies.len(), 2);
         let last = v.frames.last().unwrap();
         assert!(last.poses[1][9] > 0.0 && last.poses[0] == crate::REST);
+        // It broke: the part is whole at the start and the break opens later.
+        assert!(o.value("Energy to break").is_some(), "{:?}", o.rows);
+        assert!(v.frames[0].alive.is_none());
+        let left = last.alive.as_ref().expect("elements were removed");
+        assert_eq!(left.len(), v.model.tets.len());
+        assert!(left.iter().any(|a| !a) && left.iter().filter(|a| **a).count() > left.len() / 2);
+        let first_break = v.frames.iter().position(|f| f.alive.is_some()).unwrap();
+        assert!(first_break > 1, "{first_break}");
+        // The model keeps every element; the result's surface is that of what is left.
+        assert_ne!(v.surface.triangles.len(), v.model.faces.len());
     }
 
     #[test]

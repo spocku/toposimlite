@@ -240,8 +240,7 @@ impl Test for Fatigue {
             &crate::statics::names(&input.design),
         );
         let n = bodies.len();
-        // The first layer is a safety factor, which does not grow with the load.
-        ramp(&mut w, bodies, false, still(n));
+        ramp(&mut w, bodies, still(n));
         o.view = Some(w);
         Ok(o)
     }

@@ -198,9 +198,11 @@ pub enum Timeline {
     /// ramp, not a history in time.
     #[default]
     Ramp,
-    /// Snapshots of a run in time: seconds for impacts and drops; for Test to Failure the share
-    /// of the pull done, from 0 to 1.
+    /// Snapshots of a run in time, in seconds (impacts and drops).
     Time,
+    /// Snapshots of a slow run by the share of it done, from 0 to 1 (Test to Failure), not
+    /// seconds.
+    Share,
 }
 
 /// A rigid part of the test machine (grip, anvil, hammer, floor) in its rest pose.
@@ -211,14 +213,20 @@ pub struct Body {
 }
 
 /// One moment of a test, for playing it back.
+///
+/// On a `Timeline::Ramp` the frames carry no copies: `displacement` is empty and `values` is
+/// none, and the player draws `View::displacement` (and `View::layers[0]`) scaled by `t`.
 #[derive(Clone)]
 pub struct Frame {
-    /// Load share for a ramp; seconds, or share of the pull, for a history.
+    /// Load share for a ramp; seconds, or share of the run, for a history.
     pub t: f64,
-    /// Same layout as `View::displacement`.
+    /// Same layout as `View::displacement`; empty on a ramp.
     pub displacement: Vec<f64>,
     /// Values for `View::layers[0]` at this moment, when known.
     pub values: Option<Vec<f64>>,
+    /// Which elements of `View::model` are still there (one per `model.tets`); none when all
+    /// are. Frames with the same set share one list.
+    pub alive: Option<Arc<Vec<bool>>>,
     /// Per body: 3 x 3 rotation (row by row), then translation. A body point `x` is drawn at
     /// `R x + t`.
     pub poses: Vec<[f64; 12]>,
@@ -241,9 +249,9 @@ pub struct View {
     pub displacement: Vec<f64>,
     pub layers: Vec<Layer>,
     pub paths: Vec<Path>,
-    pub bodies: Vec<Body>,
+    pub bodies: Arc<Vec<Body>>,
     /// Empty when the test has nothing to play back.
-    pub frames: Vec<Frame>,
+    pub frames: Arc<Vec<Frame>>,
     pub timeline: Timeline,
 }
 

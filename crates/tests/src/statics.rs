@@ -198,7 +198,7 @@ impl Test for Suspended {
         let mut w = view(&p.mesh, Arc::new(p.model.clone()), r.displacement, l);
         let bodies = support_bodies(&p.model, &p.supports, &names(&input.design));
         let n = bodies.len();
-        ramp(&mut w, bodies, true, still(n));
+        ramp(&mut w, bodies, still(n));
         o.view = Some(w);
         Ok(o)
     }
@@ -451,7 +451,7 @@ impl Test for Rotation {
         let mut w = view(&mesh, model.clone(), u, l);
         let bodies = support_bodies(m, &holds, &names(&input.design));
         let n = bodies.len();
-        ramp(&mut w, bodies, true, still(n));
+        ramp(&mut w, bodies, still(n));
         o.view = Some(w);
         Ok(o)
     }
@@ -640,8 +640,7 @@ impl Test for Buckling {
         let mut w = view(&p.mesh, Arc::new(p.model.clone()), shown, l);
         let bodies = support_bodies(&p.model, &p.supports, &names(&input.design));
         let n = bodies.len();
-        // The buckled shape grows; the stress layer is that of the given load, so it stays.
-        ramp(&mut w, bodies, false, still(n));
+        ramp(&mut w, bodies, still(n));
         o.view = Some(w);
         Ok(o)
     }

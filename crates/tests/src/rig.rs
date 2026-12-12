@@ -219,8 +219,8 @@ pub fn view(
         displacement,
         layers,
         paths: vec![],
-        bodies: vec![],
-        frames: vec![],
+        bodies: Arc::new(vec![]),
+        frames: Arc::new(vec![]),
         timeline: crate::Timeline::Ramp,
     }
 }
@@ -360,37 +360,25 @@ pub fn grip_bodies(lo: [f64; 3], hi: [f64; 3], axis: usize, depth: f64) -> Vec<B
     ]
 }
 
-/// Plays a static answer as a load ramp: `RAMP_FRAMES` frames from no load to the full one.
-/// `linear` scales the first layer too (stress of a linear answer); `poses` gives the bodies'
-/// poses at a load share.
-pub fn ramp(
-    view: &mut View,
-    bodies: Vec<Body>,
-    linear: bool,
-    poses: impl Fn(f64) -> Vec<[f64; 12]>,
-) {
-    let first = linear
-        .then(|| view.layers.first().map(|l| l.values.clone()))
-        .flatten();
-    view.frames = (0..RAMP_FRAMES)
-        .map(|i| {
-            let s = i as f64 / (RAMP_FRAMES - 1) as f64;
-            Frame {
-                t: s,
-                displacement: view.displacement.iter().map(|d| d * s).collect(),
-                values: first.as_ref().map(|v| v.iter().map(|x| x * s).collect()),
-                poses: poses(s),
-            }
-        })
-        .collect();
-    // Exactly the answer at the end, whatever rounding the scaling did.
-    if let Some(f) = view.frames.last_mut() {
-        f.displacement.clone_from(&view.displacement);
-        if let (Some(v), Some(l)) = (&mut f.values, view.layers.first()) {
-            v.clone_from(&l.values);
-        }
-    }
-    view.bodies = bodies;
+/// Plays a static answer as a load ramp: `RAMP_FRAMES` frames from no load (t = 0) to the full
+/// one (t = 1). The frames hold no copies; the player scales the answer by `t`. `poses` gives
+/// the bodies' poses at a load share.
+pub fn ramp(view: &mut View, bodies: Vec<Body>, poses: impl Fn(f64) -> Vec<[f64; 12]>) {
+    view.frames = Arc::new(
+        (0..RAMP_FRAMES)
+            .map(|i| {
+                let s = i as f64 / (RAMP_FRAMES - 1) as f64;
+                Frame {
+                    t: s,
+                    displacement: vec![],
+                    values: None,
+                    alive: None,
+                    poses: poses(s),
+                }
+            })
+            .collect(),
+    );
+    view.bodies = Arc::new(bodies);
     view.timeline = Timeline::Ramp;
 }
 
