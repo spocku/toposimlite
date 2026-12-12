@@ -1288,10 +1288,11 @@ impl App {
         let boxed = |text: String, ink: Color32, edge: Color32, right: bool| {
             let g = p.layout_no_wrap(text, font.clone(), ink);
             let size = g.size() + Vec2::new(16.0, 10.0);
+            // Along the bottom: the view toolbar, cube and legend hold the top.
             let min = if right {
-                inner.right_top() + Vec2::new(-size.x - 12.0, 12.0)
+                inner.right_bottom() + Vec2::new(-size.x - 12.0, -size.y - 12.0)
             } else {
-                inner.left_top() + Vec2::new(12.0, 12.0)
+                inner.right_bottom() + Vec2::new(-size.x - 12.0, -size.y - 92.0)
             };
             let at = Rect::from_min_size(min, size);
             let line = egui::Stroke::new(1.0, edge);
