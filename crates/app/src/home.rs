@@ -157,7 +157,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for e in row {
-                            if let Some(a) = self.recent_card(ui, ink, e, card) {
+                            if let Some(a) = self.recent_card(ui, ink, &e.0, e.1, card) {
                                 asked = Some(a);
                             }
                         }
@@ -169,7 +169,7 @@ impl App {
             Some(CardAction::Open(p)) => self.open_path(std::path::Path::new(&p)),
             Some(CardAction::Remove(p)) => {
                 recent::remove(&p);
-                self.recent = recent::load();
+                self.recent = recent::checked();
             }
             None => {}
         }
@@ -203,9 +203,9 @@ impl App {
         ui: &mut Ui,
         ink: Ink,
         e: &recent::Entry,
+        exists: bool,
         size: Vec2,
     ) -> Option<CardAction> {
-        let exists = e.exists();
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         let rad = CornerRadius::same(ink.radius);
         let p = ui.painter().clone();

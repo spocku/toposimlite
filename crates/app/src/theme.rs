@@ -293,6 +293,24 @@ impl Theme {
         }
     }
 
+    /// The colour for a signed value `v` in -1 (compression) to 1 (tension), as the view's
+    /// shader draws it: along the rainbow, or from the theme's first colour to `info` and to
+    /// its third colour (as in version 1.2), never banded.
+    pub fn signed_at(&self, v: f32) -> [f32; 3] {
+        let v = v.clamp(-1.0, 1.0);
+        if self.results_ramp == ResultsRamp::Rainbow {
+            return ramp_at(&RAINBOW, self.bands(), v * 0.5 + 0.5);
+        }
+        let mid = rgb(&self.ramp[0]);
+        let to = if v < 0.0 {
+            rgb(&self.info)
+        } else {
+            rgb(&self.ramp[2])
+        };
+        let k = v.abs();
+        std::array::from_fn(|c| mid[c] + (to[c] - mid[c]) * k)
+    }
+
     /// Bands to draw results in; 0 is smooth.
     pub fn bands(&self) -> u32 {
         if self.banded {
@@ -630,6 +648,25 @@ mod tests {
         let five = t.result_stops();
         assert_eq!(five.len(), 5);
         assert!(near(five[0], rgb(&t.ramp[0])) && near(five[4], rgb(&t.ramp[3])));
+    }
+
+    #[test]
+    fn signed_plots_match_the_view() {
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+        let mut t = load().0.remove(0);
+        // Theme colours: as version 1.2, first colour in the middle, info for compression,
+        // the third colour for tension, never banded.
+        t.results_ramp = ResultsRamp::Theme;
+        t.banded = true;
+        assert!(near(t.signed_at(0.0), rgb(&t.ramp[0])));
+        assert!(near(t.signed_at(-1.0), rgb(&t.info)));
+        assert!(near(t.signed_at(1.0), rgb(&t.ramp[2])));
+        // Rainbow: compression blue, tension red.
+        t.results_ramp = ResultsRamp::Rainbow;
+        t.banded = false;
+        assert!(near(t.signed_at(-1.0), RAINBOW[0]));
+        assert!(near(t.signed_at(1.0), RAINBOW[4]));
+        assert!(near(t.signed_at(0.0), RAINBOW[2]));
     }
 
     #[test]

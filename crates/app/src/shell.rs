@@ -710,7 +710,7 @@ impl App {
 
     pub fn go_home(&mut self) {
         self.space = Space::Home;
-        self.recent = crate::recent::load();
+        self.recent = crate::recent::checked();
         self.drawer = None;
     }
 
@@ -741,12 +741,12 @@ impl App {
             self.menu_action(ui, a);
         }
         ui.menu_button("Recent", |ui| {
-            let list = crate::recent::load();
+            let list = self.recent.clone();
             if list.is_empty() {
                 self.dim_text(ui, "Nothing opened or saved yet");
             }
-            for e in list.iter().take(10) {
-                let ok = e.exists();
+            for (e, ok) in list.iter().take(10) {
+                let ok = *ok;
                 if ui
                     .add_enabled(ok, egui::Button::new(&e.name))
                     .on_hover_text(&e.path)
@@ -1407,7 +1407,9 @@ impl App {
         if form != FormResult::Open {
             result = form;
         }
-        if result == FormResult::Open && !ui.ctx().egui_wants_keyboard_input() {
+        // In the design space Enter and Esc finish or drop the shape being drawn.
+        let drawing = self.tab == Tab::Sketch;
+        if result == FormResult::Open && !drawing && !ui.ctx().egui_wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 result = FormResult::Ok;
             } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {

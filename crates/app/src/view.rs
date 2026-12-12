@@ -16,6 +16,7 @@ struct View {
   screen: vec4<f32>,       // width, height in pixels, line width, x-ray
   neon: vec4<f32>,         // line colour, on
   style: vec4<f32>,        // bands (0 smooth), signed along the ramp, plain white faces
+  warm: vec4<f32>,         // tension colour when not along the ramp
 }
 @group(0) @binding(0) var<uniform> u: View;
 fn ramp(t: f32) -> vec3<f32> {
@@ -30,7 +31,7 @@ fn signed_color(v: f32) -> vec3<f32> {       // -1 compression .. +1 tension
   if (u.style.y > 0.5) { return ramp(v * 0.5 + 0.5); }
   let mid = u.ramp[0].rgb;
   if (v < 0.0) { return mix(mid, u.cold.rgb, -v); }
-  return mix(mid, u.ramp[4].rgb, v);
+  return mix(mid, u.warm.rgb, v);
 }
 struct S { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>,
            @location(1) v: f32, @location(2) w: vec3<f32> }
@@ -305,8 +306,23 @@ pub fn install(rs: &egui_wgpu::RenderState) {
     });
 }
 
+/// The colour of the part's edge lines, if they are drawn.
+pub fn edge_color(t: &Theme, style: Style) -> Option<[f32; 3]> {
+    match (&t.neon, &t.edges) {
+        (Some(n), _) => Some(rgb(n)),
+        (None, _) if style == Style::Shaded => None,
+        (None, Some(e)) => Some(rgb(e)),
+        // Themes without an edge colour: plain shading keeps its old look, the line styles
+        // need lines.
+        (None, None) if style == Style::ShadedEdges => None,
+        // Hidden lines draws white faces, so its lines are dark in any theme.
+        (None, None) if style == Style::HiddenLines => Some([0.12, 0.13, 0.16]),
+        (None, None) => Some(rgb(&t.text)),
+    }
+}
+
 /// Floats in the shader's `View`.
-const UNIFORM: usize = 68;
+const UNIFORM: usize = 72;
 
 pub struct Draw {
     scene: Arc<Scene>,
@@ -353,15 +369,13 @@ impl Draw {
         u[56..60].copy_from_slice(&[look.size[0], look.size[1], 2.5, xray as u8 as f32]);
         u[64] = t.bands() as f32;
         u[65] = (t.results_ramp == crate::theme::ResultsRamp::Rainbow) as u8 as f32;
-        u[66] = (look.style == Style::HiddenLines) as u8 as f32;
+        // A neon theme already draws its bodies as glowing outlines; hidden lines keep that.
+        u[66] = (look.style == Style::HiddenLines && t.neon.is_none()) as u8 as f32;
+        // The tension end of a signed plot in theme colours, as in version 1.2.
+        u[68..71].copy_from_slice(&rgb(&t.ramp[2]));
         let from = |q: &Segment| [q[0], q[1], q[2], q[3], q[4], q[5], q[6], -1.0, 0.0, 0.0];
         let mut lines: Vec<[f32; 10]> = scene.segments.iter().map(from).collect();
-        let edge_color = match (&t.neon, &t.edges) {
-            (Some(n), _) => Some(rgb(n)),
-            (None, _) if look.style == Style::Shaded => None,
-            (None, Some(e)) => Some(rgb(e)),
-            (None, None) => None,
-        };
+        let edge_color = edge_color(t, look.style);
         if let Some(c) = edge_color {
             let edge = |e: &[f32; 6]| [e[0], e[1], e[2], e[3], e[4], e[5], 0.0, c[0], c[1], c[2]];
             lines.extend(scene.edges.iter().map(edge));
@@ -472,6 +486,18 @@ mod tests {
         assert!(w > 0.0 && m[3][0] == 0.0 && m[3][1] == 0.0);
         let z = m[3][2] / w;
         assert!((0.0..1.0).contains(&z));
+    }
+
+    #[test]
+    fn line_styles_draw_edges_in_every_theme() {
+        for t in crate::theme::load().0 {
+            for s in [Style::Wireframe, Style::HiddenLines] {
+                assert!(edge_color(&t, s).is_some(), "{} {s:?}", t.name);
+            }
+            if t.neon.is_none() {
+                assert!(edge_color(&t, Style::Shaded).is_none());
+            }
+        }
     }
 
     #[test]

@@ -90,7 +90,6 @@ pub struct App {
     sketch: sketch::Sketch,
     camera: view::Camera,
     options: Options,
-    xray: bool,
     section_on: bool,
     section: (usize, f32),
     marks: bool,
@@ -166,8 +165,10 @@ pub struct App {
     style: view::Style,
     /// The plot to go back to when results are turned on again.
     plot_before: Mode,
-    /// Recent work, for the home screen.
-    recent: Vec<recent::Entry>,
+    /// Recent work, for the home screen and File, Recent, with whether each file is there.
+    recent: Vec<(recent::Entry, bool)>,
+    /// Frames left to draw the 3D view without its tools, for a clean picture of it.
+    bare_view: u8,
     /// Pictures of recent work, loaded once.
     thumbs: HashMap<String, Option<egui::TextureHandle>>,
     /// The user's results colours, over every theme's own.
@@ -336,7 +337,6 @@ impl App {
                 yield_strength: None,
                 paths: 60,
             },
-            xray: false,
             section_on: false,
             section: (2, 0.5),
             marks: true,
@@ -392,7 +392,8 @@ impl App {
             tree_open: ["fixtures", "loads", "results"].into_iter().collect(),
             style: view::Style::ShadedEdges,
             plot_before: Mode::VonMises,
-            recent: recent::load(),
+            recent: recent::checked(),
+            bare_view: 0,
             thumbs: HashMap::new(),
             ramp_choice,
             view_rect: Rect::NOTHING,
@@ -437,6 +438,7 @@ impl App {
             tests: vec![],
             thumbnail_png: None,
         });
+        self.recent = recent::checked();
     }
 
     /// Saves a small picture of the 3D view for the project's recent-work card.
@@ -450,6 +452,8 @@ impl App {
         let (view, ppp) = (self.view_rect, ctx.pixels_per_point());
         let key = project.display().to_string();
         self.thumbs.remove(&file.display().to_string());
+        // The picture is of a later frame, drawn without the toolbar, cube and legend.
+        self.bare_view = 3;
         let shot = egui::ScreenshotCallback::new(move |img: Arc<egui::ColorImage>| {
             let crop = img.region(&view, Some(ppp));
             // About 320 pixels wide, by taking every n-th pixel.
@@ -629,7 +633,7 @@ impl App {
             Action::Sketch => self.tab == Tab::Sketch,
             Action::Model => self.tab == Tab::Model,
             Action::Tests => self.tab == Tab::Tests,
-            Action::XRay => self.xray,
+            Action::XRay => self.style == view::Style::Wireframe,
             Action::Section => self.section_on,
             Action::Bend => self.options.bend > 0.0,
             Action::Grid => self.marks,
@@ -754,11 +758,17 @@ impl App {
             }
             Action::LeftPanel => self.toggle_pane(Pane::Steps),
             Action::RightPanel => self.toggle_pane(Pane::Results),
-            Action::ViewIso => self.camera = Default::default(),
+            Action::ViewIso => self.camera.look(viewtools::ISO.0, viewtools::ISO.1),
             Action::ViewFront => self.camera.look(0.0, 0.0),
             Action::ViewSide => self.camera.look(std::f32::consts::FRAC_PI_2, 0.0),
             Action::ViewTop => self.camera.look(0.0, 1.5),
-            Action::XRay => self.xray = !self.xray,
+            Action::XRay => {
+                self.style = if self.style == view::Style::Wireframe {
+                    view::Style::ShadedEdges
+                } else {
+                    view::Style::Wireframe
+                };
+            }
             Action::Section => self.section_on = !self.section_on,
             Action::Bend => {
                 self.options.bend = if self.options.bend > 0.0 { 0.0 } else { 0.08 };
@@ -1232,13 +1242,16 @@ impl App {
                 camera: &self.camera,
                 theme: self.theme(),
                 size: [rect.width() * ppp, rect.height() * ppp],
-                xray: self.xray,
+                xray: false,
                 section: self.section_on.then_some(self.section),
                 style: self.style,
             };
             let draw = view::Draw::new(self.scene.clone(), &marks, &look);
             ui.painter()
                 .add(egui_wgpu::Callback::new_paint_callback(rect, draw));
+            if self.bare_view > 0 {
+                return;
+            }
             if self.theme().hud {
                 self.hud(ui, rect);
             }
@@ -1623,6 +1636,10 @@ impl eframe::App for App {
                 0 => ctx.request_repaint(),
                 ms => ctx.request_repaint_after(Duration::from_millis(ms)),
             }
+        }
+        if self.bare_view > 0 {
+            self.bare_view -= 1;
+            ctx.request_repaint();
         }
         if finished {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

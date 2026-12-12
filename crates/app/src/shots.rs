@@ -139,6 +139,8 @@ const WALKS: [(&str, &[&str]); 12] = [
             "s-tests-1920",
             "s-banded-1920",
             "s-features-1024",
+            "s-hidden-1280",
+            "s-wire-1280",
         ],
     ),
 ];
@@ -552,7 +554,13 @@ impl App {
                         entry("Cargo.toml", "Bracket", &["Tension", "Charpy"]),
                         entry("README.md", "Flanged shaft", &[]),
                         entry("gone/old.topo", "Old project", &["Fatigue"]),
-                    ];
+                    ]
+                    .into_iter()
+                    .map(|e| {
+                        let ok = e.exists();
+                        (e, ok)
+                    })
+                    .collect();
                 }
                 n if n.starts_with("s-") => {
                     let size = n.rsplit('-').next().unwrap_or("1366");
@@ -610,6 +618,19 @@ impl App {
                             self.set_ribbon(crate::shell::Ribbon::Features);
                             self.ramp_choice = Some((crate::theme::ResultsRamp::Rainbow, false));
                             self.apply_ramp_choice();
+                        }
+                        "s-hidden-1280" | "s-wire-1280" => {
+                            let (theme, style) = if n == "s-hidden-1280" {
+                                ("Azure", crate::view::Style::HiddenLines)
+                            } else {
+                                ("White Paper", crate::view::Style::Wireframe)
+                            };
+                            if let Some(i) = self.themes.iter().position(|t| t.name == theme) {
+                                self.set_theme(ctx, i);
+                            }
+                            self.load(Design::examples().remove(1));
+                            self.show_tab(Tab::Model);
+                            self.style = style;
                         }
                         "s-dock-left-1366" => {
                             self.layout.results.place = crate::layout::Place::Left

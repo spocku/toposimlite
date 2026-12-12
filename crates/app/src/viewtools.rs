@@ -9,6 +9,19 @@ use crate::{App, Tab};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Ui, Vec2};
 use topo_core::Quantity;
 
+/// Colour slices in the legend's bar: whole slices per band when banded, so the band edges
+/// fall on the seven ticks (every second band of twelve).
+pub fn legend_slices(bands: u32, signed: bool) -> u32 {
+    if bands > 0 && !signed {
+        bands * 4
+    } else {
+        64
+    }
+}
+
+/// The isometric view: yaw and pitch.
+pub const ISO: (f32, f32) = (std::f32::consts::FRAC_PI_4, 0.615_479_7);
+
 /// Standard views: name, yaw, pitch.
 pub const VIEWS: [(&str, f32, f32); 7] = [
     ("Front", 0.0, 0.0),
@@ -17,7 +30,7 @@ pub const VIEWS: [(&str, f32, f32); 7] = [
     ("Bottom", 0.0, -1.5),
     ("Left", -std::f32::consts::FRAC_PI_2, 0.0),
     ("Right", std::f32::consts::FRAC_PI_2, 0.0),
-    ("Isometric", 0.785, 0.615),
+    ("Isometric", ISO.0, ISO.1),
 ];
 
 /// The camera angles that look along `-d`, from the side `d` points to.
@@ -167,11 +180,17 @@ impl App {
             }
         }
         let shows = self.options.mode != Mode::Solid || !test_layers.is_empty();
-        let can = has || !test_layers.is_empty();
+        // A test's part is always shown with its results; its layers are in the plot menu.
+        let can = has && test_layers.is_empty();
+        let why = if test_layers.is_empty() {
+            "Results: analyze or optimize first"
+        } else {
+            "A test's results are always shown; pick what they show in the plot menu"
+        };
         let r = icon_button(ui, ink, Icon::Results, None, size, shows && can, can)
             .on_hover_text("Results on or off")
-            .on_disabled_hover_text("Results: analyze, optimize or run a test first");
-        if r.clicked() && test_layers.is_empty() {
+            .on_disabled_hover_text(why);
+        if r.clicked() {
             if self.options.mode == Mode::Solid {
                 self.options.mode = self.plot_before;
             } else {
@@ -266,7 +285,11 @@ impl App {
     pub(crate) fn views_menu(&mut self, ui: &mut Ui) {
         for (name, yaw, pitch) in VIEWS {
             if ui.button(name).clicked() {
-                self.camera.look(yaw, pitch);
+                if name == "Isometric" {
+                    self.queue.push(Action::ViewIso);
+                } else {
+                    self.camera.look(yaw, pitch);
+                }
                 if self.tab == Tab::Sketch {
                     self.tab = Tab::Model;
                 }
@@ -277,7 +300,11 @@ impl App {
 
     pub(crate) fn style_menu(&mut self, ui: &mut Ui) {
         for s in Style::ALL {
-            if ui.selectable_label(self.style == s, s.label()).clicked() {
+            let hint = if s == Style::Wireframe { " (X)" } else { "" };
+            if ui
+                .selectable_label(self.style == s, format!("{}{hint}", s.label()))
+                .clicked()
+            {
                 self.style = s;
                 ui.close();
             }
@@ -530,10 +557,15 @@ impl App {
             font.clone(),
             dim,
         );
-        let n = 64;
+        // Banded: whole slices per band, so band edges fall on the ticks (every second band).
+        let n = legend_slices(bands, l.signed);
         for i in 0..n {
             let k = (i as f32 + 0.5) / n as f32;
-            let c = ramp_at(&stops, bands, k);
+            let c = if l.signed {
+                t.signed_at(k * 2.0 - 1.0)
+            } else {
+                ramp_at(&stops, bands, k)
+            };
             let c = Color32::from_rgb(
                 (c[0] * 255.0) as u8,
                 (c[1] * 255.0) as u8,
@@ -610,6 +642,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn banded_legend_slices_line_up_with_bands_and_ticks() {
+        let b = crate::theme::BANDS;
+        let n = legend_slices(b, false);
+        assert_eq!(n % b, 0, "whole slices per band");
+        assert_eq!(b % 6, 0, "seven ticks fall on band edges");
+        // Every slice of a band has the band's colour.
+        let s = crate::theme::RAINBOW;
+        let per = n / b;
+        for band in 0..b {
+            let first = ramp_at(&s, b, (band * per) as f32 / n as f32 + 0.5 / n as f32);
+            let last = ramp_at(&s, b, ((band + 1) * per) as f32 / n as f32 - 0.5 / n as f32);
+            assert_eq!(first, last, "band {band}");
+        }
+    }
 
     #[test]
     fn cube_faces_edges_and_corners_set_the_camera() {

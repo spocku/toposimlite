@@ -71,6 +71,18 @@ fn save(list: &[Entry]) {
     }
 }
 
+/// The saved list, each with whether its file is still there. Read once when the list
+/// changes, never every frame.
+pub fn checked() -> Vec<(Entry, bool)> {
+    load()
+        .into_iter()
+        .map(|e| {
+            let ok = e.exists();
+            (e, ok)
+        })
+        .collect()
+}
+
 /// Puts `entry` at the front of the saved list.
 pub fn touch(entry: Entry) {
     save(&merged(load(), entry));
