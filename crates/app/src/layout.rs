@@ -16,7 +16,7 @@ impl Pane {
     pub const BOTH: [Pane; 2] = [Pane::Steps, Pane::Results];
     pub fn title(self) -> &'static str {
         match self {
-            Self::Steps => "Steps",
+            Self::Steps => "Feature tree",
             Self::Results => "Results",
         }
     }
@@ -90,14 +90,14 @@ impl Default for Layout {
             steps: PaneState {
                 shown: true,
                 place: Place::Left,
-                width: 370.0,
+                width: 300.0,
                 float: [80.0, 120.0, 380.0, 560.0],
                 window: [f32::NAN, f32::NAN, 380.0, 640.0],
             },
             results: PaneState {
                 shown: true,
                 place: Place::Right,
-                width: 330.0,
+                width: 300.0,
                 float: [900.0, 120.0, 340.0, 560.0],
                 window: [f32::NAN, f32::NAN, 360.0, 640.0],
             },
@@ -335,8 +335,8 @@ mod tests {
     fn wide_window_keeps_both_panels_at_their_width() {
         let l = Layout::default();
         let a = arrange(&l, 1920.0);
-        assert_eq!(a.left, vec![(Pane::Steps, Fit::Docked(370.0))]);
-        assert_eq!(a.right, vec![(Pane::Results, Fit::Docked(330.0))]);
+        assert_eq!(a.left, vec![(Pane::Steps, Fit::Docked(300.0))]);
+        assert_eq!(a.right, vec![(Pane::Results, Fit::Docked(300.0))]);
         assert!(!a.compact_top);
     }
 
@@ -370,9 +370,9 @@ mod tests {
     #[test]
     fn panels_shrink_before_becoming_drawers() {
         let l = Layout::default();
-        // 1024 leaves 664 for 700 wanted: both shrink.
-        let a = arrange(&l, 1024.0);
-        assert!(matches!(a.fit(Pane::Steps), Some(Fit::Docked(w)) if w < 370.0));
+        // 900 leaves 540 for 600 wanted: both shrink.
+        let a = arrange(&l, 900.0);
+        assert!(matches!(a.fit(Pane::Steps), Some(Fit::Docked(w)) if w < 300.0));
         assert!(matches!(a.fit(Pane::Results), Some(Fit::Docked(_))));
         // 800 leaves 440: steps stay, results slide in when asked.
         let a = arrange(&l, 800.0);
@@ -395,7 +395,7 @@ mod tests {
         l.steps.place = Place::Float;
         let a = arrange(&l, 1920.0);
         assert_eq!(a.fit(Pane::Steps), None);
-        assert_eq!(a.left, vec![(Pane::Results, Fit::Docked(330.0))]);
+        assert_eq!(a.left, vec![(Pane::Results, Fit::Docked(300.0))]);
         l.results.shown = false;
         assert!(arrange(&l, 1920.0).left.is_empty());
     }
@@ -423,7 +423,7 @@ mod tests {
         one.results.place = Place::Window;
         assert_eq!(
             arrange(&one, 1024.0).fit(Pane::Steps),
-            Some(Fit::Docked(370.0))
+            Some(Fit::Docked(300.0))
         );
         let old = serde_json::json!({"left": false, "right": true, "left_width": 300.0, "right_width": 9000.0});
         let l = Layout::from_json(&old);

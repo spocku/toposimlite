@@ -1,13 +1,12 @@
 //! The cards around the drawing: workflow on the left, properties and results on the right.
 use crate::actions::{self, Action};
-use crate::layout::{Fit, Layout, Pane};
 use crate::scene::Mode;
 use crate::sketch::{role_color, Pick, Tool};
 use crate::theme::color;
-use crate::{App, Level, Tab};
+use crate::{App, Tab};
 use eframe::egui::{self, RichText, Ui};
 use topo_core::design::*;
-use topo_core::{library, Cell, Design, Quantity, Units};
+use topo_core::{library, Cell, Quantity, Units};
 use topo_solver::optimize::{LimitKind, RunState};
 
 /// A number box in display units for a value stored in SI.
@@ -91,17 +90,8 @@ impl App {
         );
     }
 
-    pub fn left(&mut self, ui: &mut Ui) {
-        if self.restore.is_some() && ui.button("Restore last session").clicked() {
-            if let Some(d) = self.restore.take() {
-                self.load(d);
-            }
-        }
-        if self.tab == Tab::Tests {
-            self.tests_left(ui);
-            return;
-        }
-        self.title(ui, "1 Solid");
+    /// Size, 2D or 3D, and detail of the design space.
+    pub(crate) fn design_space_form(&mut self, ui: &mut Ui) {
         let u = self.doc.design.units;
         ui.horizontal_wrapped(|ui| {
             ui.label("Size");
@@ -146,19 +136,12 @@ impl App {
                 );
             }
         }
-        if self.tab == Tab::Sketch {
-            ui.horizontal_wrapped(|ui| {
-                for (tool, name, hint) in Tool::ALL {
-                    if ui
-                        .selectable_label(self.sketch.tool == tool, name)
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        self.sketch.cancel();
-                        self.sketch.tool = tool;
-                    }
-                }
-            });
+    }
+
+    /// Drawing options of the design space: what new shapes are, snapping, brush width.
+    pub(crate) fn drawing_options(&mut self, ui: &mut Ui) {
+        let u = self.doc.design.units;
+        {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Draws");
                 for (role, name) in [
@@ -186,8 +169,10 @@ impl App {
                 }
             });
         }
+    }
 
-        self.title(ui, "2 Material");
+    /// The material and where its values come from.
+    pub(crate) fn material_form(&mut self, ui: &mut Ui) {
         let materials = library();
         let name = self.doc.design.material.name.clone();
         egui::ComboBox::from_id_salt("material")
@@ -202,21 +187,11 @@ impl App {
                 }
             });
         self.material_values(ui);
+    }
 
-        self.title(ui, "3 Supports and loads");
-        self.items(ui);
-
-        self.title(ui, "4 Solve");
-        ui.horizontal_wrapped(|ui| {
-            for a in [Action::Analyze, Action::Optimize, Action::Verify] {
-                self.button(ui, a);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            for a in [Action::Pause, Action::Stop] {
-                self.button(ui, a);
-            }
-        });
+    /// Optimization goal, limits and options.
+    pub(crate) fn optimize_form(&mut self, ui: &mut Ui) {
+        let u = self.doc.design.units;
         let mat_yield = self
             .doc
             .design
@@ -345,13 +320,6 @@ impl App {
                 }
             });
         }
-
-        self.title(ui, "5 Export");
-        ui.horizontal_wrapped(|ui| self.button(ui, Action::ExportStl));
-        self.dim(
-            ui,
-            "The shape shown in 3D, in millimetres. The surface is checked first.",
-        );
     }
 
     fn material_values(&mut self, ui: &mut Ui) {
@@ -421,77 +389,16 @@ impl App {
         }
     }
 
-    fn items(&mut self, ui: &mut Ui) {
-        let d = &self.doc.design;
-        let mut rows: Vec<(Pick, String, egui::Color32)> = vec![];
-        for (i, s) in d.shapes.iter().enumerate() {
-            let what = match s.geometry {
-                Geometry::Rect { .. } => "rectangle",
-                Geometry::Circle { .. } => "circle",
-                Geometry::Polygon { .. } => "polygon",
-                Geometry::Stroke { .. } => "brush",
-            };
-            rows.push((
-                Pick::Shape(i),
-                format!("{} {what}", i + 1),
-                role_color(self.theme(), s.role),
-            ));
+    /// Load cases and their weights.
+    pub(crate) fn cases_form(&mut self, ui: &mut Ui) {
+        if ui.button("+ Load case").clicked() {
+            let n = self.doc.design.cases.len() + 1;
+            self.doc.design.cases.push(Case {
+                name: format!("Case {n}"),
+                weight: 1.0,
+            });
         }
-        for (i, s) in d.solids.iter().enumerate() {
-            rows.push((
-                Pick::Solid(i),
-                format!("{} part {}", d.shapes.len() + i + 1, s.part.name),
-                role_color(self.theme(), s.role),
-            ));
-        }
-        for (i, s) in d.supports.iter().enumerate() {
-            rows.push((Pick::Support(i), s.name.clone(), color(&self.theme().info)));
-        }
-        for (i, l) in d.loads.iter().enumerate() {
-            rows.push((Pick::Load(i), l.name.clone(), color(&self.theme().warning)));
-        }
-        if rows.is_empty() {
-            self.dim(
-                ui,
-                "Nothing yet. Open an example, or draw in the Sketch tab.",
-            );
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (pick, name, c) in rows {
-                let on = self.sketch.selected == Some(pick);
-                let text = if on {
-                    RichText::new(name)
-                } else {
-                    RichText::new(name).color(c)
-                };
-                if ui.selectable_label(on, text).clicked() {
-                    self.sketch.selected = Some(pick);
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("+ Gravity").clicked() {
-                self.doc.design.loads.push(Load {
-                    name: "Gravity".into(),
-                    region: Region {
-                        min: [0.0; 3],
-                        max: [0.0; 3],
-                    },
-                    kind: LoadKind::Gravity([0.0, -9.81, 0.0]),
-                    case: 0,
-                    faces: None,
-                });
-                self.sketch.selected = Some(Pick::Load(self.doc.design.loads.len() - 1));
-            }
-            if ui.button("+ Load case").clicked() {
-                let n = self.doc.design.cases.len() + 1;
-                self.doc.design.cases.push(Case {
-                    name: format!("Case {n}"),
-                    weight: 1.0,
-                });
-            }
-        });
-        if self.doc.design.cases.len() > 1 {
+        {
             let mut gone = None;
             for (i, c) in self.doc.design.cases.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
@@ -527,13 +434,18 @@ impl App {
             return;
         }
         self.sketch.tidy(&self.doc.design);
-        if let Some(pick) = self.sketch.selected {
+        if self.tab == Tab::Sketch {
+            self.title(ui, "Drawing");
+            self.drawing_options(ui);
+            ui.separator();
+        }
+        if let Some(pick) = self.sketch.selected.filter(|_| self.tab == Tab::Sketch) {
             self.title(ui, "Selected");
             self.properties(ui, pick);
             self.button(ui, Action::Delete);
             ui.separator();
         }
-        self.title(ui, "Result");
+        self.title(ui, "Results");
         self.result(ui);
     }
 
@@ -560,7 +472,7 @@ impl App {
         }
     }
 
-    fn properties(&mut self, ui: &mut Ui, pick: Pick) {
+    pub(crate) fn properties(&mut self, ui: &mut Ui, pick: Pick) {
         let d = &mut self.doc.design;
         let (u, two_d) = (d.units, d.two_d);
         let depth = d.size[2];
@@ -809,7 +721,7 @@ impl App {
         if ui
             .checkbox(&mut on, "On a face of the imported part")
             .on_hover_text(
-                "For curved faces: the smooth face around a point you pick in the Sketch tab",
+                "For curved faces: the smooth face around a point you pick in Design space (Optimize tab)",
             )
             .changed()
         {
@@ -849,7 +761,7 @@ impl App {
         );
         let waiting = sketch.face_pick == Some(pick);
         let label = if waiting {
-            "Click the part in the Sketch tab..."
+            "Click the part in Design space..."
         } else {
             "Pick the face again"
         };
@@ -1111,304 +1023,6 @@ impl App {
             }
             None => self.dim(ui, "Closed surface, ready to export."),
         }
-    }
-
-    pub fn model_bar(&mut self, ui: &mut Ui) {
-        let has = self
-            .run
-            .as_ref()
-            .is_some_and(|r| r.handle.latest().is_some());
-        let safe = self.doc.design.material.yield_strength.is_some();
-        let on_final = self.show_final && self.verified().is_some();
-        let pad = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
-        let room = ui.available_width();
-        let width = |ui: &Ui, text: &str| {
-            let font = egui::TextStyle::Button.resolve(ui.style());
-            ui.painter()
-                .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
-                .size()
-                .x
-                + pad
-        };
-        // Rows are broken by hand: the built-in wrapping lets the last button stick out.
-        let mut rows: Vec<Vec<Mode>> = vec![vec![]];
-        let mut used = 0.0;
-        for m in Mode::ALL {
-            let w = width(ui, m.label());
-            if used + w > room - 12.0 && used > 0.0 {
-                rows.push(vec![]);
-                used = 0.0;
-            }
-            used += w;
-            rows.last_mut().expect("there is a row").push(m);
-        }
-        for row in rows {
-            ui.horizontal(|ui| {
-                for m in row {
-                    let shown = !(on_final && matches!(m, Mode::Density | Mode::Strain));
-                    let ok = (has || !m.needs_result()) && (m != Mode::Safety || safe) && shown;
-                    let on = self.options.mode == m;
-                    let r = ui.add_enabled(ok, egui::Button::selectable(on, m.label()));
-                    if r.clicked() {
-                        self.options.mode = m;
-                    }
-                    if m == Mode::Safety && !safe {
-                        r.on_disabled_hover_text("This material has no yield strength.");
-                    }
-                }
-            });
-        }
-        let views = [
-            Action::ViewIso,
-            Action::ViewFront,
-            Action::ViewSide,
-            Action::ViewTop,
-            Action::XRay,
-            Action::Section,
-            Action::Bend,
-            Action::Grid,
-        ];
-        let mut rows: Vec<Vec<Action>> = vec![vec![]];
-        let mut used = 0.0;
-        for a in views {
-            let w = width(ui, actions::get(a).label);
-            if used + w > room - 12.0 && used > 0.0 {
-                rows.push(vec![]);
-                used = 0.0;
-            }
-            used += w;
-            rows.last_mut().expect("there is a row").push(a);
-        }
-        for row in rows {
-            ui.horizontal(|ui| {
-                for a in row {
-                    self.button(ui, a);
-                }
-            });
-        }
-        ui.horizontal_wrapped(|ui| {
-            if self.section_on {
-                for (a, name) in ["x", "y", "z"].into_iter().enumerate() {
-                    ui.selectable_value(&mut self.section.0, a, name);
-                }
-                ui.add(egui::Slider::new(&mut self.section.1, 0.0..=1.0).show_value(false));
-            }
-            if has && !self.run.as_ref().is_some_and(|r| r.analyze) {
-                ui.label("Above");
-                ui.spacing_mut().slider_width = 70.0;
-                ui.add(egui::Slider::new(&mut self.options.threshold, 0.1..=0.9).fixed_decimals(2));
-            }
-        });
-    }
-
-    pub fn top(&mut self, ui: &mut Ui) {
-        let compact = self.arrangement.compact_top;
-        let tiny = self.arrangement.tiny_top;
-        ui.horizontal_centered(|ui| {
-            let t = self.theme();
-            ui.label(
-                RichText::new(if tiny { "topo" } else { "toposimlite" })
-                    .color(color(&t.heading))
-                    .heading()
-                    .strong(),
-            );
-            if !tiny {
-                let name = &self.doc.design.name;
-                let star = if self.doc.dirty() { " *" } else { "" };
-                ui.label(RichText::new(format!("{name}{star}")).color(color(&t.text_dim)));
-            }
-            let (text, c) = self.status();
-            let lamp = ui
-                .allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover())
-                .1
-                .on_hover_text(text.clone());
-            ui.painter().circle_filled(lamp.rect.center(), 5.0, c);
-            if !compact {
-                ui.label(RichText::new(text).color(c));
-            }
-            ui.separator();
-            if compact {
-                ui.menu_button("Menu", |ui| {
-                    ui.menu_button("File", |ui| self.file_menu(ui));
-                    ui.menu_button("View", |ui| self.view_menu(ui));
-                    ui.menu_button("Examples", |ui| self.examples_menu(ui));
-                    ui.menu_button("Help", |ui| self.help_menu(ui));
-                    ui.separator();
-                    self.units_and_theme(ui);
-                });
-            } else {
-                ui.menu_button("File", |ui| self.file_menu(ui));
-                ui.menu_button("View", |ui| self.view_menu(ui));
-                ui.menu_button("Help", |ui| self.help_menu(ui));
-                ui.menu_button("Examples", |ui| self.examples_menu(ui));
-            }
-            for a in [Action::Undo, Action::Redo] {
-                self.button(ui, a);
-            }
-            ui.separator();
-            for a in [Action::Sketch, Action::Model, Action::Tests] {
-                self.button(ui, a);
-            }
-            // Panels that became drawers on this narrow window slide in from these.
-            for pane in Pane::BOTH {
-                if self.arrangement.fit(pane) == Some(Fit::Drawer) {
-                    let open = self.drawer == Some(pane);
-                    if ui.selectable_label(open, pane.title()).clicked() {
-                        self.toggle_pane(pane);
-                    }
-                }
-            }
-            if !compact {
-                ui.separator();
-                self.units_and_theme(ui);
-            }
-        });
-    }
-
-    fn file_menu(&mut self, ui: &mut Ui) {
-        for a in [
-            Action::New,
-            Action::Open,
-            Action::Save,
-            Action::SaveAs,
-            Action::ImportPart,
-            Action::ExportStl,
-            Action::ExportObj,
-            Action::ExportDxf,
-            Action::ExportDrawing,
-            Action::ExportCsv,
-            Action::ExportReport,
-            Action::ExportPdf,
-        ] {
-            self.button(ui, a);
-        }
-    }
-
-    fn view_menu(&mut self, ui: &mut Ui) {
-        for a in [
-            Action::LeftPanel,
-            Action::RightPanel,
-            Action::Effects,
-            Action::LowPower,
-        ] {
-            self.button(ui, a);
-        }
-        ui.menu_button("Interface size", |ui| {
-            for (z, name) in [
-                (0.0, "Fit the window"),
-                (0.8, "80 %"),
-                (0.9, "90 %"),
-                (1.0, "100 %"),
-                (1.1, "110 %"),
-                (1.25, "125 %"),
-                (1.5, "150 %"),
-            ] {
-                let on = (self.layout.zoom - z).abs() < 0.01;
-                if ui.selectable_label(on, name).clicked() {
-                    self.layout.zoom = z;
-                    self.save_settings();
-                }
-            }
-            self.dim(ui, "Ctrl + and Ctrl - also work");
-        });
-        if ui
-            .button("Reset panels")
-            .on_hover_text("Steps on the left, results on the right, default widths")
-            .clicked()
-        {
-            let zoom = self.layout.zoom;
-            self.layout = Layout {
-                zoom,
-                ..Layout::default()
-            };
-            self.save_settings();
-        }
-    }
-
-    fn help_menu(&mut self, ui: &mut Ui) {
-        self.button(ui, Action::Tour);
-        ui.hyperlink_to("Guide and source", "https://github.com/spocku/toposimlite");
-    }
-
-    fn examples_menu(&mut self, ui: &mut Ui) {
-        for d in Design::examples() {
-            if ui.button(&d.name).clicked() {
-                self.load(d);
-                ui.close();
-            }
-        }
-    }
-
-    fn units_and_theme(&mut self, ui: &mut Ui) {
-        egui::ComboBox::from_id_salt("units")
-            .selected_text(self.doc.design.units.name())
-            .width(190.0)
-            .show_ui(ui, |ui| {
-                for u in Units::ALL {
-                    ui.selectable_value(&mut self.doc.design.units, u, u.name());
-                }
-            });
-        let names: Vec<String> = self.themes.iter().map(|t| t.name.clone()).collect();
-        let mut pick = self.theme_index;
-        egui::ComboBox::from_id_salt("theme")
-            .selected_text(&names[pick])
-            .width(120.0)
-            .show_ui(ui, |ui| {
-                for (i, n) in names.iter().enumerate() {
-                    ui.selectable_value(&mut pick, i, n);
-                }
-            });
-        if pick != self.theme_index {
-            self.set_theme(ui.ctx(), pick);
-        }
-    }
-
-    pub fn bottom(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui| {
-            let t = self.theme();
-            let (level, text) = match self.log.last() {
-                Some(l) => l.clone(),
-                None => (Level::Info, "Ready".into()),
-            };
-            let c = match level {
-                Level::Info => color(&t.text_dim),
-                Level::Good => color(&t.success),
-                Level::Warn => color(&t.warning),
-                Level::Bad => color(&t.danger),
-            };
-            ui.menu_button("Log", |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(300.0)
-                    .show(ui, |ui| {
-                        for (_, l) in self.log.iter().rev().take(60) {
-                            ui.label(l);
-                        }
-                    });
-            });
-            // Long messages are cut to the room left by the numbers on the right.
-            let reserve = if self.arrangement.tiny_top {
-                60.0
-            } else if self.arrangement.compact_top {
-                380.0
-            } else {
-                560.0
-            };
-            let room = (ui.available_width() - reserve).max(40.0);
-            ui.allocate_ui(egui::vec2(room, ui.available_height()), |ui| {
-                ui.add(egui::Label::new(RichText::new(text.clone()).color(c)).truncate())
-                    .on_hover_text(text);
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.dim(ui, format!("v{}", env!("CARGO_PKG_VERSION")));
-                if !self.arrangement.compact_top {
-                    let (m, w) = self.frame_times();
-                    self.dim(ui, format!("frame {m:.1} / {w:.0} ms"));
-                }
-                if !self.arrangement.tiny_top {
-                    self.dim(ui, self.solver_name.clone());
-                }
-            });
-        });
     }
 }
 

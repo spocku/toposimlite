@@ -14,27 +14,27 @@ pub struct Step {
 pub const STEPS: &[Step] = &[
     Step {
         title: "1. Draw",
-        text: "In Sketch (F1), pick Rectangle, Circle, Polygon or Brush and draw the part. Solid may be removed by the optimizer, Must stay may not, Hole is empty. The sizes on the left set the box it lives in.",
+        text: "Under Optimize, Design space (F1) is the drawing of the part: pick Rectangle, Circle, Polygon or Brush and draw. Solid may be removed by the optimizer, Must stay may not, Hole is empty. Design space in the Feature tree sets the box it lives in.",
         tab: Tab::Sketch,
     },
     Step {
         title: "2. Material",
-        text: "Choose a material on the left. Open Values and sources to see where every number comes from. Missing data switches off the tests that need it.",
+        text: "Click Material in the Feature tree to choose one. Values and sources shows where every number comes from. Missing data switches off the tests that need it.",
         tab: Tab::Sketch,
     },
     Step {
         title: "3. Supports and loads",
-        text: "Pick Support or Load, then click a point or drag along an edge. Each load has a direction and size on the right. A part needs enough supports so it cannot move or spin.",
+        text: "Simulation has Fixture, Force, Pressure, Gravity and more; each opens its Properties on the left, with OK and Cancel. In Design space, Support and Load draw them by clicking or dragging. A part needs enough fixtures so it cannot move or spin.",
         tab: Tab::Sketch,
     },
     Step {
         title: "4. Analyze",
-        text: "Press Analyze (F5). The 3D view (F2) colours the part by stress; try Load paths, Displacement and Bend. Stress on cubes is marked PRELIMINARY.",
+        text: "Press Analyze (F5). The view colours the part by stress, blue to red; the plot menu above the view switches to Load paths, Displacement and more. Stress on cubes is marked PRELIMINARY.",
         tab: Tab::Model,
     },
     Step {
         title: "5. Optimize",
-        text: "Press Optimize (F6) to remove material that carries little load. Choose Stiffest or Lightest, a stress limit, Bone-like infill or printing without supports on the left.",
+        text: "Press Optimize (F6) to remove material that carries little load. Optimization settings in the Feature tree choose Stiffest or Lightest, a stress limit, Bone-like infill or printing without supports.",
         tab: Tab::Model,
     },
     Step {
@@ -44,17 +44,17 @@ pub const STEPS: &[Step] = &[
     },
     Step {
         title: "7. Test",
-        text: "Open Tests (F3): tension, compression, hanging, spinning, buckling, fatigue, cracks, drops, Charpy, Izod and pulling to failure, on the part as drawn or as optimized. Read the yellow warnings.",
+        text: "Open the Tests tab (F3): tension, compression, hanging, spinning, buckling, fatigue, cracks, drops, Charpy, Izod and pulling to failure, on the part as drawn or as optimized. Read the yellow warnings.",
         tab: Tab::Tests,
     },
     Step {
         title: "8. Save and share",
-        text: "File saves the project and exports STL or OBJ for printing, the numbers as CSV, and a one-page report (Ctrl+R) you can print to PDF from a browser.",
+        text: "File saves the project. The Drawing tab exports a drawing sheet, DXF, STL and OBJ; the Report tab a PDF or HTML report and the numbers as CSV.",
         tab: Tab::Model,
     },
     Step {
         title: "9. Make it yours",
-        text: "Pick a theme at the top. Ctrl+L and Ctrl+K hide the side panels; drag their edges to resize. Your own themes go in %APPDATA%\\toposimlite\\themes and update while the app runs.",
+        text: "View, Theme picks a theme; View, Results colours picks blue-to-red or banded. Ctrl+L and Ctrl+K hide the side panels; drag their edges to resize. Your own themes go in %APPDATA%\\toposimlite\\themes and update while the app runs.",
         tab: Tab::Model,
     },
 ];
@@ -93,7 +93,7 @@ impl App {
         if let Some(n) = next {
             self.tour = n;
             if let Some(k) = n {
-                self.tab = STEPS[k].tab;
+                self.show_tab(STEPS[k].tab);
             }
         }
         if !open {

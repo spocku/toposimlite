@@ -318,30 +318,4 @@ impl App {
             });
         }
     }
-
-    /// Layers to colour the tested part by.
-    pub fn test_bar(&mut self, ui: &mut Ui) {
-        let Some(o) = self.bench.outcome() else {
-            return;
-        };
-        let Some(v) = &o.view else { return };
-        ui.horizontal_wrapped(|ui| {
-            for (i, l) in v.layers.iter().enumerate() {
-                if ui
-                    .add(egui::Button::selectable(self.bench.layer == i, &l.name))
-                    .clicked()
-                {
-                    self.bench.layer = i;
-                }
-            }
-            for a in [
-                Action::ViewIso,
-                Action::ViewFront,
-                Action::ViewSide,
-                Action::Bend,
-            ] {
-                self.button(ui, a);
-            }
-        });
-    }
 }

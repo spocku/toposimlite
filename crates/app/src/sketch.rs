@@ -15,34 +15,6 @@ pub enum Tool {
     Load,
 }
 
-impl Tool {
-    pub const ALL: [(Tool, &'static str, &'static str); 7] = [
-        (Tool::Select, "Select", "Click to select, drag to move"),
-        (
-            Tool::Rect,
-            "Rectangle",
-            "Drag a corner to the opposite corner",
-        ),
-        (Tool::Circle, "Circle", "Drag from the middle outwards"),
-        (
-            Tool::Polygon,
-            "Polygon",
-            "Click the corners; click the first one or press Enter to close",
-        ),
-        (Tool::Brush, "Brush", "Drag to paint"),
-        (
-            Tool::Support,
-            "Support",
-            "Click a point, or drag along an edge or over an area",
-        ),
-        (
-            Tool::Load,
-            "Load",
-            "Click a point, or drag along an edge or over an area",
-        ),
-    ];
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     Shape(usize),

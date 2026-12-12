@@ -4,6 +4,8 @@ mod actions;
 mod crt;
 mod dock;
 mod export;
+mod home;
+mod icons;
 mod import;
 mod layout;
 mod panels;
@@ -11,6 +13,7 @@ mod plot;
 mod power;
 mod recent;
 mod scene;
+mod shell;
 mod shots;
 mod sketch;
 mod state;
@@ -19,21 +22,24 @@ mod testing;
 mod theme;
 mod tour;
 mod view;
+mod viewtools;
 
 use actions::{Action, ACTIONS};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Ui, Vec2};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Ui, Vec2};
 use eframe::{egui_wgpu, wgpu};
 use layout::{Fit, Layout, Pane, Place};
 use scene::{Builder, Job, Mode, Options, Scene, Source};
+use shell::{Panel, Ribbon, Space};
 use state::Doc;
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use theme::{color, Theme};
+use theme::{color, ResultsRamp, Theme};
 use topo_core::design::LoadKind;
-use topo_core::{Design, Problem, Quantity};
+use topo_core::{Design, Problem};
 use topo_solver::gpu::{GpuContext, GpuSolver};
 use topo_solver::oc::Simp;
 use topo_solver::optimize::{lower_priority, Optimizer, RunHandle, RunState, Settings};
@@ -146,6 +152,28 @@ pub struct App {
     tour_shown_in_walk: bool,
     /// When theme files were last looked at, and their newest change then.
     theme_check: (Instant, u64),
+    /// The home screen or a part.
+    pub space: Space,
+    /// The command bar's tab.
+    pub ribbon: Ribbon,
+    /// The left panel: Feature tree or Properties.
+    pub panel: Panel,
+    /// The design when Properties opened, for Cancel.
+    editing_before: Option<Design>,
+    /// Tree rows that are open.
+    tree_open: HashSet<&'static str>,
+    /// How the part is drawn.
+    style: view::Style,
+    /// The plot to go back to when results are turned on again.
+    plot_before: Mode,
+    /// Recent work, for the home screen.
+    recent: Vec<recent::Entry>,
+    /// Pictures of recent work, loaded once.
+    thumbs: HashMap<String, Option<egui::TextureHandle>>,
+    /// The user's results colours, over every theme's own.
+    ramp_choice: Option<(ResultsRamp, bool)>,
+    /// Where the 3D view was last drawn, for pictures of it.
+    view_rect: Rect,
 }
 
 fn main() -> eframe::Result {
@@ -233,10 +261,11 @@ fn main() -> eframe::Result {
             let mut app = App::new(&cc.egui_ctx, ui_gpu);
             app.scripted = shots.is_some();
             app.shots = shots.map(|f| shots::Shots::new(f, &walk));
+            if app.scripted {
+                app.space = Space::Part;
+            }
             if let Some(p) = open {
-                if let Err(e) = app.doc.open(&p) {
-                    app.say(Level::Bad, e);
-                }
+                app.open_path(&p);
             }
             Ok(Box::new(app))
         }),
@@ -257,11 +286,34 @@ impl App {
         let scene = builder.latest.lock().unwrap().clone();
         let (themes, problems) = theme::load();
         let settings = load_settings().unwrap_or(serde_json::Value::Null);
+        // New installs start with the light Workbench theme.
         let theme_index = settings["theme"]
             .as_str()
             .and_then(|name| themes.iter().position(|t| t.name == name))
+            .or_else(|| themes.iter().position(|t| t.name == "Workbench"))
             .unwrap_or(0);
+        let ramp_choice = match (
+            settings["results_ramp"].as_str(),
+            settings["banded"].as_bool(),
+        ) {
+            (Some(r), Some(b)) => Some((
+                if r == "theme" {
+                    ResultsRamp::Theme
+                } else {
+                    ResultsRamp::Rainbow
+                },
+                b,
+            )),
+            _ => None,
+        };
         let toured = settings["toured"].as_bool().unwrap_or(false);
+        let mut themes = themes;
+        if let Some((r, b)) = ramp_choice {
+            for t in &mut themes {
+                t.results_ramp = r;
+                t.banded = b;
+            }
+        }
         let font = themes[theme_index].apply(ctx);
         let design = Design::examples().remove(0);
         let restore = state::settings_dir()
@@ -273,7 +325,7 @@ impl App {
             builder,
             auto_design: design.clone(),
             doc: Doc::new(design),
-            tab: Tab::Sketch,
+            tab: Tab::Model,
             sketch: Default::default(),
             camera: Default::default(),
             options: Options {
@@ -333,7 +385,96 @@ impl App {
             restore,
             shots: None,
             scripted: false,
+            space: Space::Home,
+            ribbon: Ribbon::Simulation,
+            panel: Panel::Tree,
+            editing_before: None,
+            tree_open: ["fixtures", "loads", "results"].into_iter().collect(),
+            style: view::Style::ShadedEdges,
+            plot_before: Mode::VonMises,
+            recent: recent::load(),
+            thumbs: HashMap::new(),
+            ramp_choice,
+            view_rect: Rect::NOTHING,
         }
+    }
+
+    /// The user's results colours replace each theme's own.
+    pub fn apply_ramp_choice(&mut self) {
+        if let Some((r, b)) = self.ramp_choice {
+            for t in &mut self.themes {
+                t.results_ramp = r;
+                t.banded = b;
+            }
+        }
+    }
+
+    /// Opens a project file and remembers it in recent work.
+    pub fn open_path(&mut self, p: &std::path::Path) {
+        match self.doc.open(p) {
+            Ok(()) => {
+                self.sketch = Default::default();
+                self.options.mode = Mode::Solid;
+                self.space = Space::Part;
+                self.panel = Panel::Tree;
+                self.editing_before = None;
+                self.say(Level::Good, format!("Opened {}", p.display()));
+                self.remember(p);
+            }
+            Err(e) => self.say(Level::Bad, e),
+        }
+    }
+
+    /// Puts the project at the front of recent work.
+    fn remember(&mut self, p: &std::path::Path) {
+        if self.scripted {
+            return;
+        }
+        recent::touch(recent::Entry {
+            path: p.display().to_string(),
+            name: self.doc.design.name.clone(),
+            opened: export::today(),
+            tests: vec![],
+            thumbnail_png: None,
+        });
+    }
+
+    /// Saves a small picture of the 3D view for the project's recent-work card.
+    fn save_thumbnail(&mut self, ctx: &egui::Context, project: &std::path::Path) {
+        if self.scripted || self.tab != Tab::Model || !self.view_rect.is_positive() {
+            return;
+        }
+        let Some(file) = recent::thumbnail_path(&project.display().to_string()) else {
+            return;
+        };
+        let (view, ppp) = (self.view_rect, ctx.pixels_per_point());
+        let key = project.display().to_string();
+        self.thumbs.remove(&file.display().to_string());
+        let shot = egui::ScreenshotCallback::new(move |img: Arc<egui::ColorImage>| {
+            let crop = img.region(&view, Some(ppp));
+            // About 320 pixels wide, by taking every n-th pixel.
+            let step = (crop.width() / 320).max(1);
+            let (w, h) = (crop.width() / step, crop.height() / step);
+            let mut out = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    out.extend_from_slice(
+                        &crop.pixels()[y * step * crop.width() + x * step].to_srgba_unmultiplied(),
+                    );
+                }
+            }
+            if let Ok(f) = std::fs::File::create(&file) {
+                let mut e = png::Encoder::new(f, w as u32, h as u32);
+                e.set_color(png::ColorType::Rgba);
+                if let Ok(mut wr) = e.write_header() {
+                    if wr.write_image_data(&out).is_ok() {
+                        let name = file.display().to_string();
+                        recent::update(&key, |e| e.thumbnail_png = Some(name));
+                    }
+                }
+            }
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(shot));
     }
 
     /// Sizes limits and pacing for the solver's adapter and this computer.
@@ -387,6 +528,7 @@ impl App {
         for p in problems {
             self.say(Level::Warn, p);
         }
+        self.apply_ramp_choice();
         self.font = self.themes[self.theme_index].apply(ctx);
         self.save_settings();
     }
@@ -402,6 +544,11 @@ impl App {
                 "layout": self.layout.to_json(),
                 "toured": self.toured,
                 "low_power": self.low_power,
+                "results_ramp": self.ramp_choice.map(|c| match c.0 {
+                    ResultsRamp::Rainbow => "rainbow",
+                    ResultsRamp::Theme => "theme",
+                }),
+                "banded": self.ramp_choice.map(|c| c.1),
             });
             let _ = state::write_safely(&d.join("settings.json"), v.to_string().as_bytes());
         }
@@ -444,6 +591,9 @@ impl App {
     pub fn load(&mut self, d: Design) {
         self.say(Level::Info, format!("Opened \"{}\"", d.name));
         self.doc.replace(d, None);
+        self.space = Space::Part;
+        self.panel = Panel::Tree;
+        self.editing_before = None;
         self.sketch = Default::default();
         self.camera = Default::default();
         self.options.case = 0;
@@ -542,14 +692,7 @@ impl App {
                     .add_filter("toposimlite project", &["topo"])
                     .pick_file();
                 if let Some(p) = pick {
-                    match self.doc.open(&p) {
-                        Ok(()) => {
-                            self.sketch = Default::default();
-                            self.options.mode = Mode::Solid;
-                            self.say(Level::Good, format!("Opened {}", p.display()));
-                        }
-                        Err(e) => self.say(Level::Bad, e),
-                    }
+                    self.open_path(&p);
                 }
             }
             Action::Save | Action::SaveAs => {
@@ -562,7 +705,11 @@ impl App {
                 });
                 if let Some(p) = path {
                     match self.doc.save(&p) {
-                        Ok(()) => self.say(Level::Good, format!("Saved {}", p.display())),
+                        Ok(()) => {
+                            self.say(Level::Good, format!("Saved {}", p.display()));
+                            self.remember(&p);
+                            self.save_thumbnail(ctx, &p);
+                        }
                         Err(e) => self.say(Level::Bad, e),
                     }
                 }
@@ -574,9 +721,9 @@ impl App {
                 self.sketch.delete(&mut self.doc.design);
                 self.doc.commit(before, true);
             }
-            Action::Sketch => self.tab = Tab::Sketch,
-            Action::Model => self.tab = Tab::Model,
-            Action::Tests => self.tab = Tab::Tests,
+            Action::Sketch => self.show_tab(Tab::Sketch),
+            Action::Model => self.show_tab(Tab::Model),
+            Action::Tests => self.show_tab(Tab::Tests),
             Action::RunTest => self.start_test(ctx),
             Action::Analyze => self.start(true),
             Action::Optimize => self.start(false),
@@ -679,7 +826,7 @@ impl App {
             number: self.runs,
             reported: false,
         });
-        self.tab = Tab::Model;
+        self.show_model_view();
         if !self.options.mode.needs_result() || !analyze {
             self.options.mode = if analyze {
                 Mode::VonMises
@@ -689,6 +836,15 @@ impl App {
         }
         let what = if analyze { "Analyzing" } else { "Optimizing" };
         self.say(Level::Info, format!("{what}..."));
+    }
+
+    /// Shows the 3D view, keeping the command bar's tab unless it is Tests.
+    fn show_model_view(&mut self) {
+        self.space = Space::Part;
+        self.tab = Tab::Model;
+        if self.ribbon == Ribbon::Tests {
+            self.ribbon = Ribbon::Simulation;
+        }
     }
 
     fn start_verify(&mut self, ctx: &egui::Context) {
@@ -713,7 +869,7 @@ impl App {
             number: run.number,
         });
         self.show_final = true;
-        self.tab = Tab::Model;
+        self.show_model_view();
         self.say(Level::Info, "Checking the final shape...");
     }
 
@@ -823,6 +979,13 @@ impl App {
                         self.say(Level::Warn, format!("{name}: {w}"));
                     }
                     self.say(Level::Good, format!("{name}: done in {:.1} s.", o.seconds));
+                    if let Some(p) = self.doc.path.as_ref().filter(|_| !self.scripted) {
+                        recent::update(&p.display().to_string(), |e| {
+                            if !e.tests.iter().any(|t| t == name) {
+                                e.tests.push(name.to_string());
+                            }
+                        });
+                    }
                 }
                 Some(Err(e)) => self.say(Level::Bad, format!("{name}: {e}")),
                 None => {}
@@ -1032,15 +1195,6 @@ impl App {
     }
 
     fn viewport(&mut self, ui: &mut Ui) {
-        ui.scope(|ui| {
-            // Buttons move to the next row whole instead of squeezing their words.
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            if self.tab == Tab::Tests {
-                self.test_bar(ui);
-            } else {
-                self.model_bar(ui);
-            }
-        });
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
         let d = resp.drag_delta();
         if resp.dragged_by(egui::PointerButton::Primary) {
@@ -1058,6 +1212,17 @@ impl App {
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return;
         }
+        self.view_rect = rect;
+        if let Some([top, foot]) = self.theme().viewport.clone() {
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(rect.left_top(), color(&top));
+            mesh.colored_vertex(rect.right_top(), color(&top));
+            mesh.colored_vertex(rect.left_bottom(), color(&foot));
+            mesh.colored_vertex(rect.right_bottom(), color(&foot));
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(1, 3, 2);
+            ui.painter().add(mesh);
+        }
         // Results of an older design are never drawn over a new one.
         let hide = self.stale() && self.scene.legend.present;
         if !hide {
@@ -1069,6 +1234,7 @@ impl App {
                 size: [rect.width() * ppp, rect.height() * ppp],
                 xray: self.xray,
                 section: self.section_on.then_some(self.section),
+                style: self.style,
             };
             let draw = view::Draw::new(self.scene.clone(), &marks, &look);
             ui.painter()
@@ -1078,6 +1244,7 @@ impl App {
             }
             self.legend(ui, rect);
         }
+        self.view_chrome(ui, rect);
     }
 
     /// Rulers, corner brackets, camera box and caption.
@@ -1137,121 +1304,6 @@ impl App {
         let name = self.doc.design.name.to_uppercase();
         let caption = format!("VIEWPORT // {name} // {mode}");
         boxed(caption, color(&t.heading), accent, false);
-    }
-
-    fn legend(&self, ui: &Ui, rect: Rect) {
-        let l = &self.scene.legend;
-        let t = self.theme();
-        let p = ui.painter_at(rect);
-        let font = FontId::proportional(t.text_size);
-        let (text, dim) = (color(&t.text), color(&t.text_dim));
-        let edge = if t.hud { 34.0 } else { 16.0 };
-        let foot = rect.left_bottom() + Vec2::new(edge, -edge);
-        if self.scene.bend_factor > 0.0 {
-            let m = format!("Bending shown x{:.0}", self.scene.bend_factor);
-            p.text(
-                rect.right_bottom() - Vec2::new(16.0, 16.0),
-                Align2::RIGHT_BOTTOM,
-                m,
-                font.clone(),
-                text,
-            );
-        }
-        if !l.present {
-            return;
-        }
-        let u = self.doc.design.units;
-        let show = |v: f64| match (&l.title, self.scene.mode) {
-            (Some((_, q)), _) => u.text(*q, v),
-            (None, m) => match m {
-                Mode::VonMises | Mode::Principal | Mode::LoadPaths => u.text(Quantity::Stress, v),
-                Mode::Displacement => u.text(Quantity::Length, v),
-                Mode::Strain => format!("{:.4} %", v * 100.0),
-                Mode::Density | Mode::Solid | Mode::Safety => format!("{v:.2}"),
-            },
-        };
-        let bar = Rect::from_min_size(
-            foot - Vec2::new(0.0, 14.0 + t.text_size * 1.4),
-            Vec2::new(280.0, 14.0),
-        );
-        let mix = |a: Color32, b: Color32, k: f32| a.lerp_to_gamma(b, k);
-        let ramp: Vec<Color32> = t.ramp.iter().map(|c| color(c)).collect();
-        let n = 56;
-        for i in 0..n {
-            let k = (i as f32 + 0.5) / n as f32;
-            let c = if l.signed {
-                let v = k * 2.0 - 1.0;
-                let to = if v < 0.0 { color(&t.info) } else { ramp[2] };
-                mix(ramp[0], to, v.abs())
-            } else {
-                let x = k * 3.0;
-                let s = (x as usize).min(2);
-                mix(ramp[s], ramp[s + 1], x - s as f32)
-            };
-            let w = bar.width() / n as f32;
-            let at = Pos2::new(bar.left() + i as f32 * w, bar.top());
-            p.rect_filled(
-                Rect::from_min_size(at, Vec2::new(w + 0.5, bar.height())),
-                0.0,
-                c,
-            );
-        }
-        let peak = match self.scene.mode {
-            Mode::Safety => format!("lowest {}", show(l.peak)),
-            Mode::Density => String::new(),
-            _ => format!("peak {}", show(l.peak)),
-        };
-        let name = match &l.title {
-            Some((n, _)) => n.clone(),
-            None => self.scene.mode.label().to_owned(),
-        };
-        let title = format!("{name}   {peak}");
-        p.text(
-            bar.left_top() - Vec2::new(0.0, 4.0),
-            Align2::LEFT_BOTTOM,
-            title,
-            font.clone(),
-            text,
-        );
-        let (lo, hi) = if l.signed {
-            (
-                format!("{} compression", show(l.low)),
-                format!("tension {}", show(l.high)),
-            )
-        } else {
-            (
-                show(l.low),
-                format!(
-                    "{}{}",
-                    if self.scene.mode == Mode::Density {
-                        ""
-                    } else {
-                        "> "
-                    },
-                    show(l.high)
-                ),
-            )
-        };
-        // A signed scale has longer labels, so they go on two ends of a wider line.
-        let wide = if l.signed {
-            bar.width() + 220.0
-        } else {
-            bar.width()
-        };
-        p.text(
-            bar.left_bottom() + Vec2::new(0.0, 4.0),
-            Align2::LEFT_TOP,
-            lo,
-            font.clone(),
-            dim,
-        );
-        p.text(
-            Pos2::new(bar.left() + wide, bar.bottom() + 4.0),
-            Align2::RIGHT_TOP,
-            hi,
-            font,
-            dim,
-        );
     }
 
     fn background(&mut self, ui: &Ui, dt: f32) {
@@ -1427,7 +1479,13 @@ impl eframe::App for App {
         self.fit_window(&ctx);
         let before = self.doc.design.clone();
         let none = egui::Frame::NONE;
-        let line = self.theme().heading_size.max(20.0) + 32.0;
+        let menu = self.theme().text_size.max(14.0) + 22.0;
+        let part = self.space == Space::Part;
+        let line = if part {
+            menu + self.command_bar_height() + 14.0
+        } else {
+            menu + 12.0
+        };
         // Panels borrow the app only inside their own closure.
         egui::Panel::top("top")
             .frame(none)
@@ -1435,20 +1493,27 @@ impl eframe::App for App {
             .show_separator_line(false)
             .show(ui, |ui| {
                 self.theme()
-                    .paint_card(ui.painter(), ui.max_rect().shrink(5.0));
-                let inner = ui.max_rect().shrink2(Vec2::new(17.0, 10.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| self.top(ui));
+                    .paint_card(ui.painter(), ui.max_rect().shrink(4.0));
+                let inner = ui.max_rect().shrink2(Vec2::new(12.0, 6.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    ui.allocate_ui(Vec2::new(inner.width(), menu), |ui| self.menu_bar(ui));
+                    if part {
+                        self.command_bar(ui);
+                    }
+                });
             });
-        let low = self.theme().text_size.max(16.0) + 34.0;
+        let low = self.theme().text_size.max(14.0) + 22.0;
         egui::Panel::bottom("bottom")
             .frame(none)
             .exact_size(low)
             .show_separator_line(false)
             .show(ui, |ui| {
                 self.theme()
-                    .paint_card(ui.painter(), ui.max_rect().shrink(5.0));
-                let inner = ui.max_rect().shrink2(Vec2::new(17.0, 10.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| self.bottom(ui));
+                    .paint_card(ui.painter(), ui.max_rect().shrink(4.0));
+                let inner = ui.max_rect().shrink2(Vec2::new(12.0, 4.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    self.status_bar(ui)
+                });
             });
         self.work = ui.available_rect_before_wrap();
         let mut docked = vec![];
@@ -1458,6 +1523,9 @@ impl eframe::App for App {
         ] {
             for (pane, fit) in list {
                 let Fit::Docked(w) = fit else { continue };
+                if !part {
+                    continue;
+                }
                 let panel = match place {
                     Place::Left => egui::Panel::left(pane.title()),
                     _ => egui::Panel::right(pane.title()),
@@ -1502,7 +1570,11 @@ impl eframe::App for App {
             self.save_settings();
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            let rect = ui.max_rect().shrink(8.0);
+            let rect = ui.max_rect().shrink(4.0);
+            if !part {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| self.home(ui));
+                return;
+            }
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match self.tab {
                 Tab::Sketch => {
                     let mut s = std::mem::take(&mut self.sketch);
@@ -1513,9 +1585,11 @@ impl eframe::App for App {
                 Tab::Tests => self.tests_center(ui),
             });
         });
-        self.floating(&ctx);
-        self.system_windows(&ctx);
-        self.show_drawer(&ctx);
+        if part {
+            self.floating(&ctx);
+            self.system_windows(&ctx);
+            self.show_drawer(&ctx);
+        }
         self.import_window(&ctx);
         if self.effects && self.theme().effects.over() {
             let top = egui::LayerId::new(egui::Order::Debug, egui::Id::unique("screen"));

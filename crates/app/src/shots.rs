@@ -249,7 +249,7 @@ impl App {
             s.began = Instant::now();
             match name {
                 "1-sketch" => self.load(Design::examples().remove(1)),
-                "2-preview" => self.tab = Tab::Model,
+                "2-preview" => self.show_tab(Tab::Model),
                 "3-von-mises" => {
                     self.do_action(ctx, Action::Analyze);
                     self.options.mode = Mode::VonMises;
@@ -274,7 +274,7 @@ impl App {
                     d.loads[0].region.max[2] = 0.1;
                     d.optimize.max_iterations = 30;
                     self.load(d);
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Optimize);
                     self.options.mode = Mode::Density;
                 }
@@ -284,7 +284,7 @@ impl App {
                 "13-console-preview" => {
                     self.set_theme(ctx, 1);
                     self.load(Design::examples().remove(1));
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                 }
                 "14-console-stress" => {
                     self.do_action(ctx, Action::Analyze);
@@ -295,14 +295,14 @@ impl App {
                     let mut d = Design::examples().remove(4);
                     d.optimize.max_iterations = 40;
                     self.load(d);
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Optimize);
                     self.options.mode = Mode::Density;
                     self.do_action(ctx, Action::ViewFront);
                 }
                 "1-verify" => {
                     self.load(Design::examples().remove(1));
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Analyze);
                 }
                 "2-corner" => {
@@ -331,7 +331,7 @@ impl App {
                         pore: 0.016,
                     });
                     self.load(d);
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Optimize);
                 }
                 "3b-bone-inside" => {
@@ -353,7 +353,7 @@ impl App {
                         skip: 2.5,
                     });
                     self.load(d);
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Optimize);
                     self.options.mode = Mode::VonMises;
                 }
@@ -367,7 +367,7 @@ impl App {
                         positive: true,
                     });
                     self.load(d);
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Optimize);
                     self.do_action(ctx, Action::ViewFront);
                 }
@@ -375,7 +375,7 @@ impl App {
                     self.load(Design::examples().remove(1));
                     self.tour_shown_in_walk = true;
                     self.tour = Some(3);
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Analyze);
                     self.options.mode = Mode::VonMises;
                 }
@@ -427,12 +427,12 @@ impl App {
                         case: 0,
                         faces: None,
                     }];
-                    self.tab = Tab::Sketch;
+                    self.show_tab(Tab::Sketch);
                 }
-                "i-preview" => self.tab = Tab::Model,
+                "i-preview" => self.show_tab(Tab::Model),
                 "w-main" => {
                     self.load(Design::examples().remove(1));
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Analyze);
                     self.options.mode = Mode::VonMises;
                 }
@@ -473,14 +473,14 @@ impl App {
                         case: 0,
                         faces: face(0.076),
                     }];
-                    self.tab = Tab::Sketch;
+                    self.show_tab(Tab::Sketch);
                 }
                 "f-sketch" => {
-                    self.tab = Tab::Sketch;
+                    self.show_tab(Tab::Sketch);
                     self.sketch.selected = Some(crate::sketch::Pick::Support(0));
                 }
                 "f-stress" => {
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Analyze);
                     self.options.mode = Mode::VonMises;
                 }
@@ -530,10 +530,10 @@ impl App {
                     match n {
                         "s-sketch-640" => {
                             self.load(Design::examples().remove(1));
-                            self.tab = Tab::Sketch;
+                            self.show_tab(Tab::Sketch);
                         }
                         "s-model-800" => {
-                            self.tab = Tab::Model;
+                            self.show_tab(Tab::Model);
                             self.do_action(ctx, Action::Analyze);
                             self.options.mode = Mode::VonMises;
                         }
@@ -547,7 +547,7 @@ impl App {
                         }
                         "s-tests-1024" => {
                             self.layout = Default::default();
-                            self.tab = Tab::Tests;
+                            self.show_tab(Tab::Tests);
                         }
                         _ => {}
                     }
@@ -574,12 +574,12 @@ impl App {
                     }
                     self.load(d);
                     self.bench.optimized = false;
-                    self.tab = Tab::Tests;
+                    self.show_tab(Tab::Tests);
                 }
                 "0-part" => {
                     self.load(Design::examples().remove(0));
                     self.bench.optimized = false;
-                    self.tab = Tab::Tests;
+                    self.show_tab(Tab::Tests);
                 }
                 "6-aluminium" => {
                     // Structural steel has no fatigue or toughness data; this alloy has both.
@@ -591,7 +591,7 @@ impl App {
                     }
                 }
                 "8-optimize" => {
-                    self.tab = Tab::Model;
+                    self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Optimize);
                 }
                 "9-fatigue-optimized" => {

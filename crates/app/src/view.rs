@@ -9,24 +9,28 @@ struct View {
   m: mat4x4<f32>,
   center: vec4<f32>,       // middle of the part, scale
   eye: vec4<f32>,          // direction towards the camera, aspect in w
-  ramp: array<vec4<f32>, 4>,
+  ramp: array<vec4<f32>, 5>,
   cold: vec4<f32>,         // compression colour, signed flag
   solid: vec4<f32>,        // plain colour, use-values flag
   clip: vec4<f32>,         // axis weights, position
   screen: vec4<f32>,       // width, height in pixels, line width, x-ray
   neon: vec4<f32>,         // line colour, on
+  style: vec4<f32>,        // bands (0 smooth), signed along the ramp, plain white faces
 }
 @group(0) @binding(0) var<uniform> u: View;
 fn ramp(t: f32) -> vec3<f32> {
-  let x = clamp(t, 0.0, 1.0) * 3.0;
-  if (x < 1.0) { return mix(u.ramp[0].rgb, u.ramp[1].rgb, x); }
-  if (x < 2.0) { return mix(u.ramp[1].rgb, u.ramp[2].rgb, x - 1.0); }
-  return mix(u.ramp[2].rgb, u.ramp[3].rgb, x - 2.0);
+  var x = clamp(t, 0.0, 1.0);
+  let n = u.style.x;
+  if (n > 0.5) { x = (min(floor(x * n), n - 1.0) + 0.5) / n; }
+  let s = x * 4.0;
+  let i = min(u32(floor(s)), 3u);
+  return mix(u.ramp[i].rgb, u.ramp[i + 1u].rgb, s - f32(i));
 }
 fn signed_color(v: f32) -> vec3<f32> {       // -1 compression .. +1 tension
+  if (u.style.y > 0.5) { return ramp(v * 0.5 + 0.5); }
   let mid = u.ramp[0].rgb;
   if (v < 0.0) { return mix(mid, u.cold.rgb, -v); }
-  return mix(mid, u.ramp[2].rgb, v);
+  return mix(mid, u.ramp[4].rgb, v);
 }
 struct S { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>,
            @location(1) v: f32, @location(2) w: vec3<f32> }
@@ -45,6 +49,10 @@ struct S { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>,
   var c = u.solid.rgb;
   if (u.solid.w > 0.5) {
     if (u.cold.w > 0.5) { c = signed_color(i.v * 2.0 - 1.0); } else { c = ramp(i.v); }
+  }
+  if (u.style.z > 0.5 && u.solid.w < 0.5) {
+    // Hidden lines removed: plain paper-white faces under the edges.
+    return vec4(vec3(0.97) * (0.93 + 0.07 * key), 1.0);
   }
   if (u.neon.w > 0.5 && u.solid.w < 0.5) {
     // Unlit black body: only its outline glows.
@@ -117,7 +125,7 @@ impl Camera {
         };
     }
 
-    fn axes(&self) -> [[f32; 3]; 3] {
+    pub fn axes(&self) -> [[f32; 3]; 3] {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         [
@@ -157,6 +165,32 @@ pub struct Mark {
     pub color: [f32; 3],
 }
 
+/// How the part is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    ShadedEdges,
+    Shaded,
+    Wireframe,
+    HiddenLines,
+}
+
+impl Style {
+    pub const ALL: [Style; 4] = [
+        Style::ShadedEdges,
+        Style::Shaded,
+        Style::Wireframe,
+        Style::HiddenLines,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Style::ShadedEdges => "Shaded with edges",
+            Style::Shaded => "Shaded",
+            Style::Wireframe => "Wireframe",
+            Style::HiddenLines => "Hidden lines removed",
+        }
+    }
+}
+
 pub struct Look<'a> {
     pub camera: &'a Camera,
     pub theme: &'a Theme,
@@ -165,6 +199,7 @@ pub struct Look<'a> {
     pub xray: bool,
     /// Axis and position in 0..1.
     pub section: Option<(usize, f32)>,
+    pub style: Style,
 }
 
 struct Gpu {
@@ -243,7 +278,7 @@ pub fn install(rs: &egui_wgpu::RenderState) {
     let solid = make("vs", "fs", &mesh_layout, false);
     let xray = make("vs", "fs", &mesh_layout, true);
     let line = make("line_vs", "line_fs", &line_layout, true);
-    let uniform = buffer(d, 256, wgpu::BufferUsages::UNIFORM);
+    let uniform = buffer(d, (UNIFORM * 4) as u64, wgpu::BufferUsages::UNIFORM);
     let groups = [&solid, &xray, &line].map(|p| {
         d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -270,9 +305,12 @@ pub fn install(rs: &egui_wgpu::RenderState) {
     });
 }
 
+/// Floats in the shader's `View`.
+const UNIFORM: usize = 68;
+
 pub struct Draw {
     scene: Arc<Scene>,
-    uniform: [f32; 64],
+    uniform: [f32; UNIFORM],
     lines: Vec<[f32; 10]>,
     xray: bool,
 }
@@ -281,7 +319,7 @@ impl Draw {
     pub fn new(scene: Arc<Scene>, marks: &[Mark], look: &Look<'_>) -> Self {
         let s = scene.size;
         let aspect = look.size[0] / look.size[1].max(1.0);
-        let mut u = [0.0f32; 64];
+        let mut u = [0.0f32; UNIFORM];
         for (i, col) in look.camera.matrix(aspect).iter().enumerate() {
             u[4 * i..4 * i + 4].copy_from_slice(col);
         }
@@ -292,30 +330,39 @@ impl Draw {
         let back = look.camera.axes()[2].map(|v| -v);
         u[20..23].copy_from_slice(&back);
         u[23] = aspect;
-        for (i, c) in look.theme.ramp.iter().enumerate() {
-            u[24 + 4 * i..27 + 4 * i].copy_from_slice(&rgb(c));
+        let t = look.theme;
+        for (i, c) in t.result_stops().iter().enumerate() {
+            u[24 + 4 * i..27 + 4 * i].copy_from_slice(c);
         }
-        u[40..43].copy_from_slice(&rgb(&look.theme.info));
-        u[43] = scene.legend.signed as u8 as f32;
-        u[44..47].copy_from_slice(&rgb(&look.theme.accent));
+        u[44..47].copy_from_slice(&rgb(&t.info));
+        u[47] = scene.legend.signed as u8 as f32;
+        u[48..51].copy_from_slice(&rgb(t.part.as_ref().unwrap_or(&t.accent)));
         // With load paths the part itself steps back so the lines stand out.
         let plain = !scene.legend.present || !scene.segments.is_empty();
-        u[47] = !plain as u8 as f32;
-        u[51] = f32::MAX;
+        u[51] = !plain as u8 as f32;
+        u[55] = f32::MAX;
         if let Some((axis, at)) = look.section {
-            u[48 + axis] = 1.0;
-            u[51] = at * s[axis];
+            u[52 + axis] = 1.0;
+            u[55] = at * s[axis];
         }
-        if let Some(n) = &look.theme.neon {
-            u[56..59].copy_from_slice(&rgb(n));
-            u[59] = 1.0;
+        if let Some(n) = &t.neon {
+            u[60..63].copy_from_slice(&rgb(n));
+            u[63] = 1.0;
         }
-        let xray = look.xray || !scene.segments.is_empty();
-        u[52..56].copy_from_slice(&[look.size[0], look.size[1], 2.5, xray as u8 as f32]);
+        let xray = look.xray || look.style == Style::Wireframe || !scene.segments.is_empty();
+        u[56..60].copy_from_slice(&[look.size[0], look.size[1], 2.5, xray as u8 as f32]);
+        u[64] = t.bands() as f32;
+        u[65] = (t.results_ramp == crate::theme::ResultsRamp::Rainbow) as u8 as f32;
+        u[66] = (look.style == Style::HiddenLines) as u8 as f32;
         let from = |q: &Segment| [q[0], q[1], q[2], q[3], q[4], q[5], q[6], -1.0, 0.0, 0.0];
         let mut lines: Vec<[f32; 10]> = scene.segments.iter().map(from).collect();
-        if let Some(n) = &look.theme.neon {
-            let c = rgb(n);
+        let edge_color = match (&t.neon, &t.edges) {
+            (Some(n), _) => Some(rgb(n)),
+            (None, _) if look.style == Style::Shaded => None,
+            (None, Some(e)) => Some(rgb(e)),
+            (None, None) => None,
+        };
+        if let Some(c) = edge_color {
             let edge = |e: &[f32; 6]| [e[0], e[1], e[2], e[3], e[4], e[5], 0.0, c[0], c[1], c[2]];
             lines.extend(scene.edges.iter().map(edge));
         }

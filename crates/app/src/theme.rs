@@ -143,6 +143,7 @@ pub fn ramp_at(stops: &[[f32; 3]; 5], bands: u32, t: f32) -> [f32; 3] {
 }
 
 /// WCAG contrast ratio of two colours, 1 to 21.
+#[cfg(test)]
 pub fn contrast(a: Color32, b: Color32) -> f64 {
     let lum = |c: Color32| {
         let ch = |v: u8| {
