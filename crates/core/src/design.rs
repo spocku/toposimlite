@@ -309,6 +309,10 @@ pub struct Design {
     /// The parametric model this design was made from, if any.
     #[serde(default)]
     pub cad: Option<crate::cad::Model>,
+    /// Where the model's own origin sits in the design box: the shift last used to place the
+    /// model-made solid, so picked faces can follow it when the part changes size.
+    #[serde(default)]
+    pub model_offset: [f64; 3],
     /// Saved test results.
     #[serde(default)]
     pub history: Vec<crate::cad::Study>,
@@ -413,6 +417,7 @@ impl Design {
                 overhang: None,
             },
             cad: None,
+            model_offset: [0.0; 3],
             history: vec![],
         }
     }

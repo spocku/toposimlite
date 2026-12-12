@@ -101,10 +101,6 @@ pub fn contour(tree: &Tree, resolution: usize) -> Vec<Tri> {
             (d.is_nan() || d.abs() <= diag, clean(d))
         })
         .collect();
-    let active: Vec<usize> = (0..nblocks).filter(|&i| coarse[i].0).collect();
-    if active.is_empty() {
-        return vec![];
-    }
 
     // Samples at every grid point, one z layer per task.
     let np = g.np();
@@ -127,9 +123,25 @@ pub fn contour(tree: &Tree, resolution: usize) -> Vec<Tri> {
             }
         });
     let inside = |i: usize, j: usize, k: usize| s[g.pidx(i, j, k)] < 0.0;
+    // Every block whose points (with the far faces) are on both sides: also skipped blocks
+    // the coarse pass got wrong, so no sign change goes without its quad.
+    let mixed: Vec<usize> = (0..nblocks)
+        .into_par_iter()
+        .filter(|&id| {
+            let r = g.block_cells(of_bid(id));
+            let first = inside(r[0].start, r[1].start, r[2].start);
+            (r[2].start..=r[2].end).any(|k| {
+                (r[1].start..=r[1].end)
+                    .any(|j| (r[0].start..=r[0].end).any(|i| inside(i, j, k) != first))
+            })
+        })
+        .collect();
+    let corners = |i: usize, j: usize, k: usize| -> [f32; 8] {
+        std::array::from_fn(|c| s[g.pidx(i + (c & 1), j + (c >> 1 & 1), k + (c >> 2 & 1))])
+    };
 
     // One vertex per cell with corners on both sides.
-    let found: Vec<Vec<(usize, V3)>> = active
+    let found: Vec<Vec<(usize, V3)>> = mixed
         .par_iter()
         .map(|&id| {
             let r = g.block_cells(of_bid(id));
@@ -137,10 +149,7 @@ pub fn contour(tree: &Tree, resolution: usize) -> Vec<Tri> {
             for k in r[2].clone() {
                 for j in r[1].clone() {
                     for i in r[0].clone() {
-                        let mut corner = [0f32; 8];
-                        for c in 0..8 {
-                            corner[c] = s[g.pidx(i + (c & 1), j + (c >> 1 & 1), k + (c >> 2 & 1))];
-                        }
+                        let corner = corners(i, j, k);
                         let neg = corner.iter().filter(|v| **v < 0.0).count();
                         if neg == 0 || neg == 8 {
                             continue;
@@ -160,7 +169,7 @@ pub fn contour(tree: &Tree, resolution: usize) -> Vec<Tri> {
     }
 
     // A quad around every grid edge the surface crosses, facing from inside to outside.
-    let quads: Vec<Vec<Tri>> = active
+    let quads: Vec<Vec<Tri>> = mixed
         .par_iter()
         .map(|&id| {
             let r = g.block_cells(of_bid(id));
@@ -187,16 +196,17 @@ pub fn contour(tree: &Tree, resolution: usize) -> Vec<Tri> {
                                 let mut x = p;
                                 x[b] -= db;
                                 x[c] -= dc;
-                                vid[g.cidx(x[0], x[1], x[2])]
+                                match vid[g.cidx(x[0], x[1], x[2])] {
+                                    // Not found by the cell pass: made here the same way, so
+                                    // every quad using the cell gets the same point.
+                                    u32::MAX => vertex(tree, &g, x, &corners(x[0], x[1], x[2])),
+                                    id => verts[id as usize],
+                                }
                             };
-                            let mut ids = [cell(0, 0), cell(1, 0), cell(1, 1), cell(0, 1)];
-                            if ids.contains(&u32::MAX) {
-                                continue;
-                            }
+                            let mut v = [cell(0, 0), cell(1, 0), cell(1, 1), cell(0, 1)];
                             if !here {
-                                ids.reverse();
+                                v.reverse();
                             }
-                            let v = ids.map(|x| verts[x as usize]);
                             let d02 = norm(sub(v[0], v[2]));
                             let d13 = norm(sub(v[1], v[3]));
                             if d02 <= d13 {

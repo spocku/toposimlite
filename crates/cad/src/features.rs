@@ -168,9 +168,10 @@ fn turn_framed(a: V3, axis: V3, e1: V3, shape: Shape2, degrees: f64) -> Result<T
         return Ok(leaf);
     }
     let th = deg.to_radians();
-    // Inside the first half-plane where the angle is above 0, the second below `deg`.
+    // Angle φ from e1 towards e2. Inside the first half-plane for φ in (0, π), the second
+    // for φ in (θ − π, θ): sin(φ − θ) < 0.
     let h1 = half(scale(e2, -1.0), a);
-    let h2 = half(sub(scale(e1, th.sin()), scale(e2, th.cos())), a);
+    let h2 = half(sub(scale(e2, th.cos()), scale(e1, th.sin())), a);
     let wedge = Tree::op(
         if deg <= 180.0 {
             Op::Intersect
@@ -391,6 +392,7 @@ fn loft(sks: &[&Sketch]) -> Result<Tree, String> {
     let o = first.origin;
     let mut levels = vec![];
     let mut corners = vec![];
+    let mut boxes: Vec<(f64, [V3; 4], f64, usize)> = vec![];
     for sk in sks {
         let pl = frame(&sk.plane)?;
         if norm(cross(pl.normal(), n)) > 1e-6 {
@@ -399,9 +401,10 @@ fn loft(sks: &[&Sketch]) -> Result<Tree, String> {
         let prof = profile(sk)?;
         let w = dot(sub(pl.origin, o), n);
         let (lo, hi) = prof.bounds();
-        for uv in [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]] {
-            corners.push(pl.to_world(uv));
-        }
+        let four = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]].map(|uv| pl.to_world(uv));
+        corners.extend(four);
+        let diag = (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
+        boxes.push((w, four, diag, prof.loops.len()));
         levels.push((w, pl, Shape2::new(prof.loops, false)));
     }
     levels.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -423,10 +426,29 @@ fn loft(sks: &[&Sketch]) -> Result<Tree, String> {
         })
         .collect();
     let bounds = Aabb::of(all);
+    // How fast the blended distance can change with height, from the section boxes; sections
+    // with holes may differ by up to half their size anywhere.
+    boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let lip = boxes
+        .windows(2)
+        .map(|w| {
+            let mut d = (0..4)
+                .map(|k| {
+                    let v = sub(w[1].1[k], w[0].1[k]);
+                    norm(sub(v, scale(n, dot(v, n))))
+                })
+                .fold(0.0f64, f64::max);
+            if w[0].3 > 1 || w[1].3 > 1 {
+                d += 0.5 * w[0].2.max(w[1].2);
+            }
+            (1.0 + (d / (w[1].0 - w[0].0)).powi(2)).sqrt()
+        })
+        .collect();
     Ok(Tree::Leaf(Leaf::Loft(Box::new(Loft {
         origin: o,
         n,
         levels,
+        lip,
         bounds,
     }))))
 }
@@ -463,7 +485,21 @@ fn blend_edges(tree: &Tree, edges: &[V3], b: Blend, resolution: usize) -> Result
         let w = out.walk(p, EDGE_CELLS * h);
         let node = out.at_mut(&w.path);
         if w.at_node {
-            if let Tree::Op { blend, .. } = node {
+            if let Tree::Op {
+                op,
+                a,
+                b: bt,
+                blend,
+                ..
+            } = node
+            {
+                let size = match b {
+                    Blend::Sharp => 0.0,
+                    Blend::Round(r) | Blend::Chamfer(r) => r,
+                };
+                if *op != Op::Union && !room_for(*op, a, bt, w.local, size, h) {
+                    return Err("The size is too big for this edge.".into());
+                }
                 *blend = b;
             }
             continue;
@@ -482,39 +518,88 @@ fn blend_edges(tree: &Tree, edges: &[V3], b: Blend, resolution: usize) -> Result
     Ok(out)
 }
 
+fn gradient(f: impl Fn(V3) -> f64, p: V3, eps: f64) -> Option<V3> {
+    unit(std::array::from_fn(|k| {
+        let mut e = [0.0; 3];
+        e[k] = eps;
+        f(add(p, e)) - f(sub(p, e))
+    }))
+}
+
+/// Whether a blend of `size` fits at the edge point `p` of `a op b`: the material must
+/// reach at least `size` along each face, away from the edge.
+fn room_for(op: Op, a: &Tree, b: &Tree, p: V3, size: f64, h: f64) -> bool {
+    let fb = |q: V3| {
+        if op == Op::Subtract {
+            -b.eval(q)
+        } else {
+            b.eval(q)
+        }
+    };
+    let field = |q: V3| a.eval(q).max(fb(q));
+    let eps = h * 1e-2;
+    let (Some(na), Some(nb)) = (gradient(|q| a.eval(q), p, eps), gradient(fb, p, eps)) else {
+        return true;
+    };
+    let start = sub(p, scale(add(na, nb), 0.25 * h));
+    // Along each face: away from the other face's normal.
+    [scale(nb, -1.0), scale(na, -1.0)].iter().all(|dir| {
+        let mut t = 0.0;
+        while t < size {
+            let v = field(add(start, scale(*dir, t)));
+            if v > 0.0 {
+                return false;
+            }
+            t += (-v).max(0.25 * h);
+        }
+        true
+    })
+}
+
 fn shell(tree: &Tree, faces: &[V3], t: f64, resolution: usize) -> Result<Tree, String> {
     let t = positive(t, "thickness")?;
     let h = cell(tree, resolution);
     if h <= 0.0 {
         return Err("There is no part to shell yet.".into());
     }
-    let mut inner = tree.clone();
+    let core = Tree::Grow {
+        by: -t,
+        child: Box::new(tree.clone()),
+    };
+    let mut cavity = core.clone();
     for &p in faces {
         if !p.iter().all(|v| v.is_finite())
             || tree.eval(p).abs().partial_cmp(&(CORNER_CELLS * h)) != Some(std::cmp::Ordering::Less)
         {
             return Err("Face not found; it may have moved. Pick it again.".into());
         }
-        // Push the leaf making this face out by 2t so the cavity breaks through it.
-        let w = inner.walk(p, -1.0);
-        let node = inner.at_mut(&w.path);
-        let leaf = std::mem::replace(node, Tree::Empty);
-        *node = Tree::Grow {
-            by: 2.0 * t,
-            child: Box::new(leaf),
+        let n = gradient(|q| tree.eval(q), p, h * 1e-2)
+            .ok_or("Face not found; it may have moved. Pick it again.")?;
+        // Open only this face: the cavity's section just inside the face, carried out through
+        // it, between 1.5t inside and 2t outside the face's plane.
+        let o = dot(n, p);
+        let section = Tree::Slide {
+            n,
+            o: o - 1.5 * t,
+            child: Box::new(core.clone()),
         };
+        let band = Tree::op(
+            Op::Intersect,
+            Tree::Leaf(Leaf::Half { n, o: o + 2.0 * t }),
+            Tree::Leaf(Leaf::Half {
+                n: scale(n, -1.0),
+                o: -(o - 1.5 * t),
+            }),
+        );
+        cavity = Tree::op(Op::Union, cavity, Tree::op(Op::Intersect, section, band));
     }
-    let cavity = Tree::Grow {
-        by: -t,
-        child: Box::new(inner),
-    };
     Ok(Tree::op(Op::Subtract, tree.clone(), cavity))
 }
 
 fn copies(
     i: usize,
     model: &Model,
-    solids: &[Option<(Tree, bool)>],
+    kinds: &[Option<bool>],
     list: &[usize],
     maps: Vec<([[f64; 3]; 3], V3)>,
     tree: &Tree,
@@ -530,9 +615,9 @@ fn copies(
         if f >= i {
             return Err("A pattern can copy only features above it.".into());
         }
-        match &solids[f] {
-            Some(s) => parts.push(s),
-            None => {
+        match (kinds[f], tree.tagged(f)) {
+            (Some(cut), Some((s, blend))) => parts.push((s.clone(), cut, blend)),
+            _ => {
                 return Err(format!(
                     "\"{}\" is not a built solid feature, so it cannot be copied.",
                     model.features[f].name
@@ -545,13 +630,17 @@ fn copies(
         if !r.iter().flatten().chain(&t).all(|v| v.is_finite()) {
             return Err("The pattern direction is not valid.".into());
         }
-        for (s, cut) in &parts {
+        for (s, cut, blend) in &parts {
             let m = Tree::Map {
                 r,
                 t,
                 child: Box::new(s.clone()),
             };
             out = Tree::op(if *cut { Op::Subtract } else { Op::Union }, out, m);
+            // The copy joins with the blend the original joins with (a later fillet).
+            if let Tree::Op { blend: bl, .. } = &mut out {
+                *bl = *blend;
+            }
         }
     }
     Ok(out)
@@ -566,7 +655,8 @@ pub(crate) fn evaluate(model: &Model, last: usize) -> Eval {
         statuses: vec![],
     };
     let mut sketches: Vec<Option<Sketch>> = vec![None; nf];
-    let mut solids: Vec<Option<(Tree, bool)>> = vec![None; nf];
+    // Whether each built solid feature cuts.
+    let mut kinds: Vec<Option<bool>> = vec![None; nf];
     let res = model.resolution;
     for i in 0..nf.min(last.saturating_add(1)) {
         let node = &model.features[i];
@@ -688,7 +778,7 @@ pub(crate) fn evaluate(model: &Model, last: usize) -> Eval {
                     let maps = (1..*count)
                         .map(|k| (IDENTITY, scale(d, spacing * k as f64)))
                         .collect();
-                    (None, Some(copies(i, model, &solids, features, maps, tree)?))
+                    (None, Some(copies(i, model, &kinds, features, maps, tree)?))
                 }
                 Feature::CircularPattern {
                     features,
@@ -712,7 +802,7 @@ pub(crate) fn evaluate(model: &Model, last: usize) -> Eval {
                             (r, sub(*point, mat_mul(&r, *point)))
                         })
                         .collect();
-                    (None, Some(copies(i, model, &solids, features, maps, tree)?))
+                    (None, Some(copies(i, model, &kinds, features, maps, tree)?))
                 }
                 Feature::Mirror { features, plane } => {
                     let pl = frame(plane)?;
@@ -723,7 +813,7 @@ pub(crate) fn evaluate(model: &Model, last: usize) -> Eval {
                     let t = scale(n, 2.0 * dot(pl.origin, n));
                     (
                         None,
-                        Some(copies(i, model, &solids, features, vec![(r, t)], tree)?),
+                        Some(copies(i, model, &kinds, features, vec![(r, t)], tree)?),
                     )
                 }
             })
@@ -735,10 +825,17 @@ pub(crate) fn evaluate(model: &Model, last: usize) -> Eval {
                     continue;
                 }
                 let t = std::mem::replace(&mut ev.tree, Tree::Empty);
-                ev.tree = Tree::op(if cut { Op::Subtract } else { Op::Union }, t, solid.clone());
-                solids[i] = Some((solid, cut));
+                let tagged = Tree::Tag {
+                    feature: i,
+                    child: Box::new(solid),
+                };
+                ev.tree = Tree::op(if cut { Op::Subtract } else { Op::Union }, t, tagged);
+                kinds[i] = Some(cut);
             }
-            Ok((None, Some(t))) => ev.tree = t,
+            Ok((None, Some(mut t))) => {
+                t.refresh();
+                ev.tree = t;
+            }
             Ok((None, None)) => {}
             Err(e) => ev.errors.push((i, e)),
         }

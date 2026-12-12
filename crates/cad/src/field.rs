@@ -372,6 +372,9 @@ pub struct Loft {
     pub n: V3,
     /// Height along `n`, plane and shape of each section, lowest first.
     pub levels: Vec<(f64, Plane, Shape2)>,
+    /// Per gap between levels: the blended distance is divided by this so it never changes
+    /// faster than the real distance (a steep loft would otherwise fool the coarse pass).
+    pub lip: Vec<f64>,
     pub bounds: Aabb,
 }
 
@@ -510,7 +513,7 @@ impl Loft {
         let l0 = p0.to_local(q);
         let l1 = p1.to_local(q);
         let d = s0.distance([l0[0], l0[1]]) * (1.0 - t) + s1.distance([l1[0], l1[1]]) * t;
-        d.max(cap)
+        (d / self.lip.get(i).copied().unwrap_or(1.0).max(1.0)).max(cap)
     }
 }
 
@@ -525,6 +528,9 @@ pub enum Tree {
         blend: Blend,
         a: Box<Tree>,
         b: Box<Tree>,
+        /// Box around `b` (grown a little): far outside it `b` is replaced by the distance to
+        /// the box, so long patterns stay cheap. Kept up to date by `refresh`.
+        cull: Aabb,
     },
     /// The child placed by `world = r · local + t` (`r` orthogonal: a turn or a mirror).
     Map {
@@ -535,6 +541,18 @@ pub enum Tree {
     /// The child's field minus `by`: grown outwards by `by`.
     Grow {
         by: f64,
+        child: Box<Tree>,
+    },
+    /// The child's field at the point slid along `n` onto the plane `dot(n, x) = o`: the
+    /// child's section there, extruded along `n`.
+    Slide {
+        n: V3,
+        o: f64,
+        child: Box<Tree>,
+    },
+    /// The subtree a feature added, so patterns copy it as it is now (with later blends).
+    Tag {
+        feature: usize,
         child: Box<Tree>,
     },
 }
@@ -559,6 +577,16 @@ pub fn mat_mul(r: &[[f64; 3]; 3], v: V3) -> V3 {
     std::array::from_fn(|i| dot(r[i], v))
 }
 
+/// Distance from `p` to the box (0 inside).
+fn box_distance(b: &Aabb, p: V3) -> f64 {
+    let mut s = 0.0;
+    for a in 0..3 {
+        let d = (b.lo[a] - p[a]).max(p[a] - b.hi[a]).max(0.0);
+        s += d * d;
+    }
+    s.sqrt()
+}
+
 /// Where a walk down the tree ended.
 pub struct Walk {
     /// Child choices from the root (0 = first operand or only child, 1 = second operand).
@@ -577,12 +605,52 @@ impl Tree {
             (Op::Union, _, Tree::Empty) | (Op::Subtract, _, Tree::Empty) => a,
             (Op::Subtract, Tree::Empty, _) | (Op::Intersect, Tree::Empty, _) => Tree::Empty,
             (Op::Intersect, _, Tree::Empty) => Tree::Empty,
-            _ => Tree::Op {
+            _ => {
+                let mut t = Tree::Op {
+                    op,
+                    blend: Blend::Sharp,
+                    a: Box::new(a),
+                    b: Box::new(b),
+                    cull: Aabb::FULL,
+                };
+                t.refresh();
+                t
+            }
+        }
+    }
+
+    /// Recomputes the culling boxes after the tree changed; returns the tree's bounds.
+    pub fn refresh(&mut self) -> Aabb {
+        match self {
+            Tree::Empty => Aabb::EMPTY,
+            Tree::Leaf(l) => l.bounds(),
+            Tree::Op {
                 op,
-                blend: Blend::Sharp,
-                a: Box::new(a),
-                b: Box::new(b),
-            },
+                blend,
+                a,
+                b,
+                cull,
+            } => {
+                let ba = a.refresh();
+                let bb = b.refresh();
+                *cull = if bb.is_finite() && !bb.is_empty() && *op != Op::Intersect {
+                    bb.grow(0.05 * bb.diagonal() + blend_size(*blend))
+                } else {
+                    Aabb::FULL
+                };
+                match op {
+                    Op::Union => ba.union(&bb).grow(blend_size(*blend)),
+                    Op::Intersect => ba.intersect(&bb),
+                    Op::Subtract => ba,
+                }
+            }
+            Tree::Map { r, t, child } => map_bounds(r, *t, child.refresh()),
+            Tree::Grow { by, child } => child.refresh().grow(by.max(0.0)),
+            Tree::Slide { child, .. } => {
+                child.refresh();
+                Aabb::FULL
+            }
+            Tree::Tag { child, .. } => child.refresh(),
         }
     }
 
@@ -590,9 +658,37 @@ impl Tree {
         match self {
             Tree::Empty => FAR,
             Tree::Leaf(l) => l.eval(p),
-            Tree::Op { op, blend, a, b } => combine(*op, *blend, a.eval(p), b.eval(p)),
+            Tree::Op {
+                op,
+                blend,
+                a,
+                b,
+                cull,
+            } => {
+                let va = a.eval(p);
+                // Far outside b's box, the distance to the box stands in for b: it only
+                // decides the result where b is far from the surface.
+                let gap = box_distance(cull, p);
+                let vb = if gap > 0.0 {
+                    let bs = blend_size(*blend);
+                    let near_b = match op {
+                        Op::Union => gap < va + bs,
+                        _ => gap < (-va).max(0.0) + bs,
+                    };
+                    if near_b {
+                        b.eval(p)
+                    } else {
+                        gap
+                    }
+                } else {
+                    b.eval(p)
+                };
+                combine(*op, *blend, va, vb)
+            }
             Tree::Map { r, t, child } => child.eval(mat_t_mul(r, sub(p, *t))),
             Tree::Grow { by, child } => child.eval(p) - by,
+            Tree::Slide { n, o, child } => child.eval(sub(p, scale(*n, dot(*n, p) - o))),
+            Tree::Tag { child, .. } => child.eval(p),
         }
     }
 
@@ -600,29 +696,17 @@ impl Tree {
         match self {
             Tree::Empty => Aabb::EMPTY,
             Tree::Leaf(l) => l.bounds(),
-            Tree::Op { op, blend, a, b } => match op {
-                Op::Union => {
-                    let g = match blend {
-                        Blend::Sharp => 0.0,
-                        Blend::Round(r) => r.abs(),
-                        Blend::Chamfer(c) => c.abs(),
-                    };
-                    a.bounds().union(&b.bounds()).grow(g)
-                }
+            Tree::Op {
+                op, blend, a, b, ..
+            } => match op {
+                Op::Union => a.bounds().union(&b.bounds()).grow(blend_size(*blend)),
                 Op::Intersect => a.bounds().intersect(&b.bounds()),
                 Op::Subtract => a.bounds(),
             },
-            Tree::Map { r, t, child } => {
-                let b = child.bounds();
-                if b.is_empty() {
-                    return b;
-                }
-                if !b.is_finite() {
-                    return Aabb::FULL;
-                }
-                Aabb::of(b.corners().map(|c| add(mat_mul(r, c), *t)))
-            }
+            Tree::Map { r, t, child } => map_bounds(r, *t, child.bounds()),
             Tree::Grow { by, child } => child.bounds().grow(by.max(0.0)),
+            Tree::Slide { .. } => Aabb::FULL,
+            Tree::Tag { child, .. } => child.bounds(),
         }
     }
 
@@ -660,7 +744,12 @@ impl Tree {
                     path.push(0);
                     node = child;
                 }
-                Tree::Grow { child, .. } => {
+                Tree::Slide { n, o, child } => {
+                    q = sub(q, scale(*n, dot(*n, q) - o));
+                    path.push(0);
+                    node = child;
+                }
+                Tree::Grow { child, .. } | Tree::Tag { child, .. } => {
                     path.push(0);
                     node = child;
                 }
@@ -686,12 +775,57 @@ impl Tree {
                         b
                     }
                 }
-                Tree::Map { child, .. } | Tree::Grow { child, .. } => child,
+                Tree::Map { child, .. }
+                | Tree::Grow { child, .. }
+                | Tree::Slide { child, .. }
+                | Tree::Tag { child, .. } => child,
                 _ => return node,
             };
         }
         node
     }
+
+    /// The subtree feature `f` added, as it is now (not a copy made by a pattern), and the
+    /// blend of the node that joins it to the part.
+    pub fn tagged(&self, f: usize) -> Option<(&Tree, Blend)> {
+        match self {
+            Tree::Tag { feature, child } => {
+                if *feature == f {
+                    Some((child, Blend::Sharp))
+                } else {
+                    child.tagged(f)
+                }
+            }
+            Tree::Op { a, b, blend, .. } => {
+                if let Tree::Tag { feature, child } = &**b {
+                    if *feature == f {
+                        return Some((child, *blend));
+                    }
+                }
+                a.tagged(f).or_else(|| b.tagged(f))
+            }
+            Tree::Grow { child, .. } => child.tagged(f),
+            Tree::Empty | Tree::Leaf(_) | Tree::Map { .. } | Tree::Slide { .. } => None,
+        }
+    }
+}
+
+fn blend_size(b: Blend) -> f64 {
+    match b {
+        Blend::Sharp => 0.0,
+        Blend::Round(r) => r.abs(),
+        Blend::Chamfer(c) => c.abs(),
+    }
+}
+
+fn map_bounds(r: &[[f64; 3]; 3], t: V3, b: Aabb) -> Aabb {
+    if b.is_empty() {
+        return b;
+    }
+    if !b.is_finite() {
+        return Aabb::FULL;
+    }
+    Aabb::of(b.corners().map(|c| add(mat_mul(r, c), t)))
 }
 
 #[cfg(test)]

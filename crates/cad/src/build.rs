@@ -3,7 +3,7 @@ use crate::field::{add, dot, norm, scale, sub, V3};
 use crate::sketch::Status;
 use crate::{features, mesh};
 use topo_core::cad::Model;
-use topo_core::design::{Role, Solid};
+use topo_core::design::{Faces, Region, Role, Solid};
 use topo_core::mesh::{Part, Tri};
 use topo_core::Design;
 
@@ -81,44 +81,97 @@ const MARGIN: f64 = 0.1;
 /// Fewest cells of margin on each side.
 const MARGIN_CELLS: f64 = 2.0;
 
-/// Puts the built part into the design as its model-made solid (first in the list) and fits
-/// the design box around it: 10 % of each extent on each side, at least two cells.
+/// Puts the built part into the design as its model-made solid and fits the design box to it:
+/// 10 % of each extent on each side, at least two cells. The solid goes where the old one was
+/// (first if there was none). Picked faces follow: indices of other solids are kept pointing at
+/// the same solid, and faces on the model (and, when the model is the only body, every
+/// support and load box) move with it. An empty build removes the model solid and forgets
+/// the faces picked on it.
 pub fn apply(design: &mut Design, built: &Built) {
+    let had_model = design.solids.iter().any(|s| s.from_model);
     let at = design.solids.iter().position(|s| s.from_model).unwrap_or(0);
+    let keep = !built.tris.is_empty();
+    // New index of every old solid: others shift around the one model solid at `at`.
+    let mut map: Vec<Option<usize>> = vec![];
+    let mut others = 0;
+    for s in &design.solids {
+        if s.from_model {
+            map.push(keep.then_some(at));
+        } else {
+            map.push(Some(if keep && others >= at {
+                others + 1
+            } else {
+                others
+            }));
+            others += 1;
+        }
+    }
+    let was_model: Vec<bool> = design.solids.iter().map(|s| s.from_model).collect();
     design.solids.retain(|s| !s.from_model);
-    if built.tris.is_empty() {
-        return;
+    let mut delta = [0.0; 3];
+    if keep {
+        let (lo, hi) = topo_core::mesh::bounds(&built.tris);
+        let ext = sub(hi, lo);
+        let cells = design.cells.max(2) as f64;
+        let mut margin = ext.map(|e| e * MARGIN);
+        for _ in 0..4 {
+            let size: V3 = std::array::from_fn(|a| ext[a] + 2.0 * margin[a]);
+            let h = size.iter().fold(0.0f64, |m, v| m.max(*v)) / cells;
+            margin = ext.map(|e| (e * MARGIN).max(MARGIN_CELLS * h));
+        }
+        let shift = sub(margin, lo);
+        if had_model {
+            delta = sub(shift, design.model_offset);
+        }
+        let tris = built
+            .tris
+            .iter()
+            .map(|t| t.map(|p| add(p, shift)))
+            .collect();
+        let name = if design.name.trim().is_empty() {
+            "Model".to_string()
+        } else {
+            design.name.clone()
+        };
+        design.size = std::array::from_fn(|a| ext[a] + 2.0 * margin[a]);
+        design.two_d = false;
+        design.model_offset = shift;
+        design.solids.insert(
+            at.min(design.solids.len()),
+            Solid {
+                part: Part::new(name, tris),
+                role: Role::Design,
+                from_model: true,
+            },
+        );
     }
-    let (lo, hi) = topo_core::mesh::bounds(&built.tris);
-    let ext = sub(hi, lo);
-    let cells = design.cells.max(2) as f64;
-    let mut margin = ext.map(|e| e * MARGIN);
-    for _ in 0..4 {
-        let size: V3 = std::array::from_fn(|a| ext[a] + 2.0 * margin[a]);
-        let h = size.iter().fold(0.0f64, |m, v| m.max(*v)) / cells;
-        margin = ext.map(|e| (e * MARGIN).max(MARGIN_CELLS * h));
-    }
-    let shift = sub(margin, lo);
-    let tris = built
-        .tris
-        .iter()
-        .map(|t| t.map(|p| add(p, shift)))
-        .collect();
-    let name = if design.name.trim().is_empty() {
-        "Model".to_string()
-    } else {
-        design.name.clone()
+    let only_model = keep && design.solids.len() == 1 && design.shapes.is_empty();
+    let fix = |faces: &mut Option<Faces>, region: &mut Region| {
+        let mut on_model = false;
+        if let Some(f) = faces {
+            match map.get(f.solid) {
+                Some(Some(j)) => {
+                    on_model = was_model[f.solid];
+                    f.solid = *j;
+                    if on_model {
+                        f.seed = add(f.seed, delta);
+                    }
+                }
+                Some(None) => *faces = None,
+                None => {}
+            }
+        }
+        if on_model || only_model {
+            region.min = add(region.min, delta);
+            region.max = add(region.max, delta);
+        }
     };
-    design.size = std::array::from_fn(|a| ext[a] + 2.0 * margin[a]);
-    design.two_d = false;
-    design.solids.insert(
-        at.min(design.solids.len()),
-        Solid {
-            part: Part::new(name, tris),
-            role: Role::Design,
-            from_model: true,
-        },
-    );
+    for s in &mut design.supports {
+        fix(&mut s.faces, &mut s.region);
+    }
+    for l in &mut design.loads {
+        fix(&mut l.faces, &mut l.region);
+    }
 }
 
 #[cfg(test)]
@@ -626,6 +679,250 @@ mod tests {
         assert!(near(b.volume, BOX, 0.01), "{}", b.volume);
         clean(&b);
         assert!(rebuild(&Model::default()).tris.is_empty());
+    }
+
+    #[test]
+    fn revolve_partial_angles() {
+        let (r, h) = (0.01, 0.03);
+        for deg in [60.0, 180.0, 200.0] {
+            let f = vec![
+                rect_on(Plane::front(), [0.0, 0.0], [r, h]),
+                Feature::Revolve {
+                    sketch: 0,
+                    axis: 3,
+                    degrees: deg,
+                    cut: false,
+                },
+            ];
+            let b = rebuild(&model(f));
+            assert!(b.errors.is_empty(), "{deg}: {:?}", b.errors);
+            let want = PI * r * r * h * deg / 360.0;
+            assert!(near(b.volume, want, 0.015), "{deg}: {} vs {want}", b.volume);
+            assert!(topo_core::mesh::check(&b.tris).closed(), "{deg}");
+        }
+    }
+
+    #[test]
+    fn shell_opens_only_the_picked_side_face() {
+        let t = 0.002;
+        let mut f = box_model();
+        f.push(Feature::Shell {
+            open_faces: vec![[0.0, 0.01, 0.005]],
+            thickness: t,
+        });
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let inner = (0.04 - t) * (0.02 - 2.0 * t) * (0.01 - 2.0 * t);
+        assert!(
+            near(b.volume, BOX - inner, 0.03),
+            "{} vs {}",
+            b.volume,
+            BOX - inner
+        );
+        assert!(topo_core::mesh::check(&b.tris).closed());
+    }
+
+    #[test]
+    fn shell_revolve_open_top() {
+        let (r, h, t) = (0.01, 0.03, 0.002);
+        let f = vec![
+            rect_on(Plane::front(), [0.0, 0.0], [r, h]),
+            Feature::Revolve {
+                sketch: 0,
+                axis: 3,
+                degrees: 360.0,
+                cut: false,
+            },
+            Feature::Shell {
+                open_faces: vec![[0.003, h, 0.0]],
+                thickness: t,
+            },
+        ];
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let want = PI * (r * r * h - (r - t) * (r - t) * (h - t));
+        assert!(near(b.volume, want, 0.03), "{} vs {want}", b.volume);
+        assert!(topo_core::mesh::check(&b.tris).closed());
+    }
+
+    #[test]
+    fn steep_loft_is_closed() {
+        let f = vec![
+            rect_on(Plane::front(), [-0.02, -0.02], [0.02, 0.02]),
+            rect_on(
+                Plane::front().offset(0.001),
+                [-0.001, -0.001],
+                [0.001, 0.001],
+            ),
+            Feature::Loft {
+                profiles: vec![0, 1],
+                cut: false,
+            },
+        ];
+        let b = rebuild(&model(f));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let c = topo_core::mesh::check(&b.tris);
+        assert!(c.closed(), "{c:?}");
+        assert!(b.volume > 0.0);
+    }
+
+    #[test]
+    fn pattern_copies_a_later_chamfer() {
+        let holes = |chamfer: bool| {
+            let mut f = box_model();
+            f.push(hole([0.008, 0.01, 0.01], 0.006, HoleKind::Simple));
+            if chamfer {
+                f.push(Feature::Chamfer {
+                    edges: vec![[0.011, 0.01, 0.01]],
+                    distance: 0.001,
+                });
+            }
+            f.push(Feature::LinearPattern {
+                features: vec![2],
+                dir: [1.0, 0.0, 0.0],
+                count: 3,
+                spacing: 0.012,
+            });
+            rebuild(&model(f))
+        };
+        let (plain, cham) = (holes(false), holes(true));
+        assert!(cham.errors.is_empty(), "{:?}", cham.errors);
+        let (r, c) = (0.003, 0.001);
+        // One rim; the chamfer is on the hole's node, so both rims of each hole get it.
+        let one = 2.0 * PI * (r + c / 3.0) * c * c / 2.0;
+        let drop = plain.volume - cham.volume;
+        assert!(near(drop, 6.0 * one, 0.15), "{drop} vs {}", 6.0 * one);
+    }
+
+    #[test]
+    fn fillet_bigger_than_the_part_is_refused() {
+        let mut f = box_model();
+        f.push(Feature::Fillet {
+            edges: vec![[0.02, 0.0, 0.01]],
+            radius: 0.012,
+        });
+        let b = rebuild(&model(f));
+        assert_eq!(
+            b.errors,
+            vec![(2, "The size is too big for this edge.".to_string())]
+        );
+        assert!(near(b.volume, BOX, 0.01));
+    }
+
+    #[test]
+    fn pattern_of_50_holes_is_fast() {
+        let f = vec![
+            rect_on(Plane::front(), [0.0, 0.0], [0.1, 0.01]),
+            extrude(0, 0.005, false),
+            hole([0.001, 0.005, 0.005], 0.0012, HoleKind::Simple),
+            Feature::LinearPattern {
+                features: vec![2],
+                dir: [1.0, 0.0, 0.0],
+                count: 50,
+                spacing: 0.00196,
+            },
+        ];
+        let mut m = model(f);
+        m.resolution = 160;
+        let t = std::time::Instant::now();
+        let b = rebuild(&m);
+        let s = t.elapsed().as_secs_f64();
+        println!("50-hole pattern rebuild: {s:.3} s");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let want = 0.1 * 0.01 * 0.005 - 50.0 * PI * 0.0006f64.powi(2) * 0.005;
+        assert!(near(b.volume, want, 0.05), "{} vs {want}", b.volume);
+        assert!(s < 3.0, "{s}");
+    }
+
+    fn face_distance(d: &Design, p: [f64; 3]) -> f64 {
+        d.solids[0]
+            .part
+            .triangles()
+            .iter()
+            .map(|t| topo_core::mesh::distance(p, t))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn picked_faces_follow_the_model_when_it_changes_size() {
+        use topo_core::design::{Faces, Load, LoadKind, Region, Support, SupportKind};
+        let mut d = applied();
+        let (lo, hi) = topo_core::mesh::bounds(d.solids[0].part.triangles());
+        let none = Region {
+            min: [0.0; 3],
+            max: [0.0; 3],
+        };
+        let face = |seed| {
+            Some(Faces {
+                solid: 0,
+                seed,
+                angle: 30.0,
+                spread: 180.0,
+            })
+        };
+        // Bottom face (z = 0 in the model) and the x = 0 end, near the corner they share.
+        let bottom = [lo[0] + 0.005, (lo[1] + hi[1]) / 2.0, lo[2]];
+        let end = [lo[0], (lo[1] + hi[1]) / 2.0, lo[2] + 0.004];
+        d.supports.push(Support {
+            name: "Bottom".into(),
+            region: none,
+            fix: [true; 3],
+            kind: SupportKind::Fixed,
+            faces: face(bottom),
+        });
+        d.loads.push(Load {
+            name: "End".into(),
+            region: none,
+            kind: LoadKind::Force([0.0, 0.0, -100.0]),
+            case: 0,
+            faces: face(end),
+        });
+        // Taller and longer: the box and the margins change.
+        let f = vec![
+            rect_on(Plane::front(), [0.0, 0.0], [0.06, 0.02]),
+            extrude(0, 0.03, false),
+        ];
+        apply(&mut d, &rebuild(&model(f)));
+        let h = d.size.iter().fold(0.0f64, |m, v| m.max(*v)) / d.cells as f64;
+        let sp = d.supports[0].faces.unwrap();
+        let ld = d.loads[0].faces.unwrap();
+        assert!(
+            face_distance(&d, sp.seed) < h,
+            "{}",
+            face_distance(&d, sp.seed)
+        );
+        assert!(
+            face_distance(&d, ld.seed) < h,
+            "{}",
+            face_distance(&d, ld.seed)
+        );
+        let (lo2, _) = topo_core::mesh::bounds(d.solids[0].part.triangles());
+        assert!((sp.seed[2] - lo2[2]).abs() < h);
+        assert!((ld.seed[0] - lo2[0]).abs() < h);
+        assert!(d.build(5_000_000).is_ok());
+
+        // An imported solid ahead of it keeps its faces; the model's index moves.
+        let mut d2 = d.clone();
+        d2.solids.insert(
+            0,
+            Solid {
+                part: Part::new("imported", vec![]),
+                role: Role::Keep,
+                from_model: false,
+            },
+        );
+        d2.supports[0].faces.as_mut().unwrap().solid = 1;
+        d2.loads[0].faces.as_mut().unwrap().solid = 0;
+        apply(&mut d2, &rebuild(&model(box_model())));
+        assert_eq!(d2.solids.len(), 2);
+        assert!(d2.solids[1].from_model);
+        assert_eq!(d2.supports[0].faces.unwrap().solid, 1);
+        assert_eq!(d2.loads[0].faces.unwrap().solid, 0);
+        // Removing the model forgets faces picked on it and keeps the others.
+        apply(&mut d2, &Built::default());
+        assert_eq!(d2.solids.len(), 1);
+        assert!(d2.supports[0].faces.is_none());
+        assert_eq!(d2.loads[0].faces.unwrap().solid, 0);
     }
 
     fn applied() -> Design {
