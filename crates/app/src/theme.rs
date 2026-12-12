@@ -90,6 +90,73 @@ pub struct Theme {
     pub hud: bool,
     #[serde(default)]
     pub uppercase_titles: bool,
+    /// The plain part's colour in the 3D view; the accent when absent.
+    #[serde(default)]
+    pub part: Option<String>,
+    /// Edge lines drawn over a shaded part.
+    #[serde(default)]
+    pub edges: Option<String>,
+    /// Viewport background from top to bottom; the window background when absent.
+    #[serde(default)]
+    pub viewport: Option<[String; 2]>,
+    /// Which colours results use. The user's choice in View, Results colours replaces it.
+    #[serde(default)]
+    pub results_ramp: ResultsRamp,
+    /// Twelve bands of colour instead of a smooth scale.
+    #[serde(default)]
+    pub banded: bool,
+}
+
+/// Results colours: the familiar blue-to-red scale, or the theme's own four colours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResultsRamp {
+    #[default]
+    Rainbow,
+    Theme,
+}
+
+/// Number of bands in a banded plot.
+pub const BANDS: u32 = 12;
+
+/// Blue, cyan, green, yellow, red.
+pub const RAINBOW: [[f32; 3]; 5] = [
+    [0.0, 0.0, 1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, 1.0, 0.0],
+    [1.0, 1.0, 0.0],
+    [1.0, 0.0, 0.0],
+];
+
+/// The colour at `t` in 0..1 along five stops; with `bands` above zero, the middle colour of
+/// the band `t` falls in. The view's shader does the same.
+pub fn ramp_at(stops: &[[f32; 3]; 5], bands: u32, t: f32) -> [f32; 3] {
+    let mut x = t.clamp(0.0, 1.0);
+    if bands > 0 {
+        let n = bands as f32;
+        x = ((x * n).floor().min(n - 1.0) + 0.5) / n;
+    }
+    let s = x * 4.0;
+    let i = (s.floor() as usize).min(3);
+    let k = s - i as f32;
+    std::array::from_fn(|c| stops[i][c] + (stops[i + 1][c] - stops[i][c]) * k)
+}
+
+/// WCAG contrast ratio of two colours, 1 to 21.
+pub fn contrast(a: Color32, b: Color32) -> f64 {
+    let lum = |c: Color32| {
+        let ch = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 pub fn color(s: &str) -> Color32 {
@@ -153,6 +220,7 @@ pub fn load() -> (Vec<Theme>, Vec<String>) {
         include_str!("../../../assets/themes/crt-console.json"),
         include_str!("../../../assets/themes/blueprint.json"),
         include_str!("../../../assets/themes/paper.json"),
+        include_str!("../../../assets/themes/workbench.json"),
     ]
     .iter()
     .map(|t| serde_json::from_str(t).expect("built-in theme is valid"))
@@ -207,6 +275,32 @@ fn find_font(name: &str) -> Option<egui::FontData> {
 }
 
 impl Theme {
+    /// The five stops results are drawn with.
+    pub fn result_stops(&self) -> [[f32; 3]; 5] {
+        match self.results_ramp {
+            ResultsRamp::Rainbow => RAINBOW,
+            ResultsRamp::Theme => {
+                let four = self.ramp.clone().map(|c| rgb(&c));
+                // Four stops at thirds, sampled at quarters.
+                std::array::from_fn(|i| {
+                    let x = i as f32 / 4.0 * 3.0;
+                    let a = (x.floor() as usize).min(2);
+                    let k = x - a as f32;
+                    std::array::from_fn(|c| four[a][c] + (four[a + 1][c] - four[a][c]) * k)
+                })
+            }
+        }
+    }
+
+    /// Bands to draw results in; 0 is smooth.
+    pub fn bands(&self) -> u32 {
+        if self.banded {
+            BANDS
+        } else {
+            0
+        }
+    }
+
     /// Returns the name of the font in use.
     pub fn apply(&self, ctx: &egui::Context) -> String {
         let mut fonts = egui::FontDefinitions::default();
@@ -216,10 +310,22 @@ impl Theme {
             if names.is_empty() {
                 return None;
             }
-            let (name, data) = names
+            let found = names
                 .iter()
-                .find_map(|n| Some((n.clone(), find_font(n)?)))
-                .unwrap_or_else(|| ("VT323 (bundled)".into(), egui::FontData::from_static(VT323)));
+                .take_while(|n| *n != "default")
+                .find_map(|n| Some((n.clone(), find_font(n)?)));
+            let (name, data) = match found {
+                Some(f) => f,
+                // "default" in the list: the built-in fonts, with nothing put in front.
+                None if names.iter().any(|n| n == "default") => {
+                    if families.len() == 1 {
+                        let body = fonts.families[&FontFamily::Proportional].clone();
+                        fonts.families.insert(families[0].clone(), body);
+                    }
+                    return Some("default".into());
+                }
+                None => ("VT323 (bundled)".into(), egui::FontData::from_static(VT323)),
+            };
             fonts.font_data.insert(key.into(), Arc::new(data));
             let fallback = fonts.families[&FontFamily::Proportional].clone();
             for f in families {
@@ -403,7 +509,8 @@ mod tests {
 
     #[test]
     fn every_preset_uses_the_vcr_font_for_all_text() {
-        for t in &load().0 {
+        // Workbench uses the system font, or the built-in one.
+        for t in load().0.iter().filter(|t| t.name != "Workbench") {
             assert_eq!(
                 t.fonts.first().map(String::as_str),
                 Some("VCR_OSD_MONO_1.001.ttf"),
@@ -466,6 +573,62 @@ mod tests {
         assert_eq!(t.neon.as_deref(), Some("#ff7a1a"));
         assert_eq!(t.effects.grain, 0.055);
         assert!(t.hud && t.effects.over());
+    }
+
+    #[test]
+    fn workbench_theme_contrast() {
+        let t = load()
+            .0
+            .into_iter()
+            .find(|t| t.name == "Workbench")
+            .unwrap();
+        assert_eq!(t.background, "#ECEEF1");
+        assert_eq!(t.card[1], "#F7F8FA");
+        assert_eq!(t.text, "#1E2228");
+        assert_eq!(t.accent, "#1F6FEB");
+        assert_eq!(
+            t.viewport,
+            Some(["#C9D3DE".to_string(), "#FFFFFF".to_string()])
+        );
+        assert!(!t.effects.any(), "no screen effects");
+        let panel = color(&t.card[1]);
+        let text = contrast(color(&t.text), panel);
+        let dim = contrast(color(&t.text_dim), panel);
+        assert!(text >= 7.0, "text {text:.2}");
+        assert!(dim >= 4.5, "dim text {dim:.2}");
+        // Also on the window behind the panels.
+        assert!(contrast(color(&t.text_dim), color(&t.background)) >= 4.5);
+        // Black on white is the largest contrast there is.
+        assert!((contrast(Color32::BLACK, Color32::WHITE) - 21.0).abs() < 1e-6);
+        assert_eq!(t.results_ramp, ResultsRamp::Rainbow);
+    }
+
+    #[test]
+    fn rainbow_ramp_ends() {
+        let s = RAINBOW;
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+        assert!(near(ramp_at(&s, 0, 0.0), [0.0, 0.0, 1.0]), "blue");
+        assert!(near(ramp_at(&s, 0, 1.0), [1.0, 0.0, 0.0]), "red");
+        assert!(near(ramp_at(&s, 0, 0.5), [0.0, 1.0, 0.0]), "green");
+        assert!(near(ramp_at(&s, 0, 0.25), [0.0, 1.0, 1.0]), "cyan");
+        assert!(near(ramp_at(&s, 0, 0.75), [1.0, 1.0, 0.0]), "yellow");
+        // Banded: twelve colours, one per band, the same across each band.
+        let mut seen: Vec<[f32; 3]> = vec![];
+        for i in 0..=1200 {
+            let c = ramp_at(&s, 12, i as f32 / 1200.0);
+            if !seen.iter().any(|o| near(*o, c)) {
+                seen.push(c);
+            }
+        }
+        assert_eq!(seen.len(), 12);
+        assert!(near(ramp_at(&s, 12, 0.01), ramp_at(&s, 12, 0.08)));
+        assert!(!near(ramp_at(&s, 12, 0.08), ramp_at(&s, 12, 0.09)));
+        // A theme ramp of four stops becomes five.
+        let mut t = load().0.remove(0);
+        t.results_ramp = ResultsRamp::Theme;
+        let five = t.result_stops();
+        assert_eq!(five.len(), 5);
+        assert!(near(five[0], rgb(&t.ramp[0])) && near(five[4], rgb(&t.ramp[3])));
     }
 
     #[test]

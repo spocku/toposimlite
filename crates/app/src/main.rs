@@ -9,6 +9,7 @@ mod layout;
 mod panels;
 mod plot;
 mod power;
+mod recent;
 mod scene;
 mod shots;
 mod sketch;
