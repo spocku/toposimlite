@@ -4,28 +4,28 @@ use crate::view::Camera;
 use eframe::egui::{Pos2, Rect};
 use topo_core::mesh::Tri;
 
-type V = [f64; 3];
+pub(crate) type V = [f64; 3];
 
-fn sub(a: V, b: V) -> V {
+pub(crate) fn sub(a: V, b: V) -> V {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-fn add(a: V, b: V) -> V {
+pub(crate) fn add(a: V, b: V) -> V {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-fn scale(a: V, k: f64) -> V {
+pub(crate) fn scale(a: V, k: f64) -> V {
     [a[0] * k, a[1] * k, a[2] * k]
 }
-fn dot(a: V, b: V) -> f64 {
+pub(crate) fn dot(a: V, b: V) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn cross(a: V, b: V) -> V {
+pub(crate) fn cross(a: V, b: V) -> V {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
 }
-fn unit(a: V) -> V {
+pub(crate) fn unit(a: V) -> V {
     let l = dot(a, a).sqrt();
     if l > 0.0 {
         scale(a, 1.0 / l)
@@ -201,8 +201,153 @@ pub fn edge_at(
         .map(|(_, i, p)| (i, p))
 }
 
+/// What is under the pointer in the 3D view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    /// A point on a face, with the face's outward normal. `solid` is the design's part it
+    /// lies on, or `None` on the shown surface of drawn shapes.
+    Face {
+        point: V,
+        normal: V,
+        solid: Option<usize>,
+    },
+    Edge {
+        a: V,
+        b: V,
+    },
+    Vertex(V),
+}
+
+/// Which kinds of thing a pick may return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickFilter {
+    pub faces: bool,
+    pub edges: bool,
+    pub vertices: bool,
+}
+
+impl PickFilter {
+    pub const ALL: Self = Self {
+        faces: true,
+        edges: true,
+        vertices: true,
+    };
+    pub const FACES: Self = Self {
+        faces: true,
+        edges: false,
+        vertices: false,
+    };
+    pub const EDGES: Self = Self {
+        faces: false,
+        edges: true,
+        vertices: false,
+    };
+    pub const NONE: Self = Self {
+        faces: false,
+        edges: false,
+        vertices: false,
+    };
+}
+
+/// On screen, edges and corners win over the face under them within this many pixels.
+pub const NEAR_PX: f32 = 6.0;
+
+/// The nearest face, edge or corner under `at`, from whichever side the part is seen. Faces
+/// are looked for on the design's parts (not holes) and on `shown`, the drawn surface (for
+/// shapes drawn in the design space); a part's own face wins unless the shown surface is
+/// clearly nearer. Corners (ends of `edges`) and edges win within [`NEAR_PX`] when they can be
+/// seen.
+#[allow(clippy::too_many_arguments)]
+pub fn pick(
+    camera: &Camera,
+    size: [f32; 3],
+    rect: Rect,
+    at: Pos2,
+    design: &topo_core::Design,
+    shown: &[Tri],
+    edges: &[[V; 2]],
+    filter: PickFilter,
+) -> Option<Hit> {
+    use topo_core::design::Role;
+    let parts: Vec<(usize, &[Tri])> = design
+        .solids
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.role != Role::Hole)
+        .map(|(i, s)| (i, s.part.triangles()))
+        .collect();
+    // What hides an edge: the drawn surface when there is one, else the parts.
+    let mut cover: Vec<Tri> = vec![];
+    let cover: &[Tri] = if !shown.is_empty() {
+        shown
+    } else {
+        parts.iter().for_each(|(_, t)| cover.extend_from_slice(t));
+        &cover
+    };
+    if filter.vertices || filter.edges {
+        let seen = |p: V| visible(camera, size, rect, p, cover);
+        if filter.vertices {
+            let mut best: Option<(f32, V)> = None;
+            for p in edges.iter().flatten() {
+                if let Some(q) = project(camera, size, rect, *p) {
+                    let d = q.distance(at);
+                    if d <= NEAR_PX && best.is_none_or(|b| d < b.0) && seen(*p) {
+                        best = Some((d, *p));
+                    }
+                }
+            }
+            if let Some((_, p)) = best {
+                return Some(Hit::Vertex(p));
+            }
+        }
+        if filter.edges {
+            if let Some((i, _)) = edge_at(camera, size, rect, at, edges, cover, NEAR_PX) {
+                let [a, b] = edges[i];
+                return Some(Hit::Edge { a, b });
+            }
+        }
+    }
+    if !filter.faces {
+        return None;
+    }
+    let (o, d) = ray(camera, size, rect, at);
+    let far = |p: V| dot(sub(p, o), d);
+    let mut best: Option<(f64, Hit)> = None;
+    for (i, tris) in &parts {
+        if let Some((p, n)) = hit_mesh(tris, o, d) {
+            if best.is_none_or(|b| far(p) < b.0) {
+                let normal = if dot(n, d) > 0.0 { scale(n, -1.0) } else { n };
+                best = Some((
+                    far(p),
+                    Hit::Face {
+                        point: p,
+                        normal,
+                        solid: Some(*i),
+                    },
+                ));
+            }
+        }
+    }
+    if let Some((p, n)) = hit_mesh(shown, o, d) {
+        let big = design.size.iter().fold(1e-9f64, |m, v| m.max(*v));
+        let cell = big / design.cells.max(1) as f64;
+        if best.is_none_or(|b| far(p) < b.0 - 1.5 * cell) {
+            let normal = if dot(n, d) > 0.0 { scale(n, -1.0) } else { n };
+            best = Some((
+                far(p),
+                Hit::Face {
+                    point: p,
+                    normal,
+                    solid: None,
+                },
+            ));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use eframe::egui::Vec2;
 
@@ -290,6 +435,141 @@ mod tests {
             y += 3.0;
         }
         assert!(seen > 100);
+    }
+
+    /// A design holding one imported box, `lo` to `hi`.
+    pub fn box_design(lo: V, hi: V) -> topo_core::Design {
+        let mut d = topo_core::Design::empty();
+        d.size = [0.1, 0.1, 0.1];
+        d.cells = 50;
+        d.solids.push(topo_core::design::Solid {
+            part: topo_core::mesh::Part::new("box", cube_tris(lo, hi)),
+            role: topo_core::design::Role::Design,
+            from_model: false,
+        });
+        d
+    }
+
+    #[test]
+    fn ray_hits_the_near_face_of_a_box_from_any_side() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let d = box_design([0.03; 3], [0.07; 3]);
+        let size = [0.1f32; 3];
+        let h = std::f32::consts::FRAC_PI_2;
+        // Front, right, back, left, top, bottom.
+        for (yaw, pitch) in [
+            (0.0, 0.0),
+            (h, 0.0),
+            (2.0 * h, 0.0),
+            (-h, 0.0),
+            (0.0, h),
+            (0.0, -h),
+        ] {
+            let mut c = Camera::default();
+            c.look(yaw, pitch);
+            let (_, d_ray) = ray(&c, size, rect, rect.center());
+            let hit = pick(
+                &c,
+                size,
+                rect,
+                rect.center(),
+                &d,
+                &[],
+                &[],
+                PickFilter::FACES,
+            );
+            let Some(Hit::Face {
+                point,
+                normal,
+                solid,
+            }) = hit
+            else {
+                panic!("no face from {yaw} {pitch}: {hit:?}");
+            };
+            assert_eq!(solid, Some(0));
+            assert!(
+                dot(normal, d_ray) < -0.99,
+                "{normal:?} looks back at the camera"
+            );
+            // The near face: the point is on the box's side facing the camera.
+            let centre = [0.05; 3];
+            assert!(dot(sub(point, centre), d_ray) < -0.019, "{point:?}");
+        }
+    }
+
+    #[test]
+    fn edges_and_corners_win_near_the_pointer() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let d = box_design([0.03; 3], [0.07; 3]);
+        let size = [0.1f32; 3];
+        let c = Camera::default();
+        let corner = [0.07, 0.07, 0.07];
+        let edge = [[0.03, 0.07, 0.07], corner];
+        let edges = [edge];
+        let all = PickFilter::ALL;
+        let at = project(&c, size, rect, corner).unwrap();
+        let hit = pick(
+            &c,
+            size,
+            rect,
+            at + Vec2::new(3.0, 2.0),
+            &d,
+            &[],
+            &edges,
+            all,
+        );
+        assert!(
+            matches!(hit, Some(Hit::Vertex(p)) if p == corner),
+            "{hit:?}"
+        );
+        let mid = scale(add(edge[0], edge[1]), 0.5);
+        let at = project(&c, size, rect, mid).unwrap();
+        let hit = pick(
+            &c,
+            size,
+            rect,
+            at + Vec2::new(0.0, 4.0),
+            &d,
+            &[],
+            &edges,
+            all,
+        );
+        assert!(matches!(hit, Some(Hit::Edge { .. })), "{hit:?}");
+        // Faces only: the same place gives the face.
+        let hit = pick(
+            &c,
+            size,
+            rect,
+            at + Vec2::new(0.0, 4.0),
+            &d,
+            &[],
+            &edges,
+            PickFilter::FACES,
+        );
+        assert!(matches!(hit, Some(Hit::Face { .. })), "{hit:?}");
+    }
+
+    #[test]
+    fn drawn_parts_are_picked_on_the_shown_surface() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut d = topo_core::Design::empty();
+        d.size = [0.1; 3];
+        let shown = cube_tris([0.02; 3], [0.08; 3]);
+        let c = Camera::default();
+        let hit = pick(
+            &c,
+            [0.1; 3],
+            rect,
+            rect.center(),
+            &d,
+            &shown,
+            &[],
+            PickFilter::ALL,
+        );
+        assert!(
+            matches!(hit, Some(Hit::Face { solid: None, .. })),
+            "{hit:?}"
+        );
     }
 
     #[test]

@@ -1422,7 +1422,7 @@ impl App {
         let d = &self.doc.design;
         match e {
             Editing::Fixture(i) if i < d.supports.len() => {
-                self.properties(ui, Pick::Support(i));
+                self.fixture_form(ui, i);
                 ui.add_space(8.0);
                 if ui.button("Delete this fixture").clicked() {
                     self.doc.design.supports.remove(i);
@@ -1430,7 +1430,7 @@ impl App {
                 }
             }
             Editing::Load(i) | Editing::Gravity(i) | Editing::Mass(i) if i < d.loads.len() => {
-                self.properties(ui, Pick::Load(i));
+                self.load_form(ui, i, e);
                 ui.add_space(8.0);
                 if ui.button("Delete this load").clicked() {
                     self.doc.design.loads.remove(i);

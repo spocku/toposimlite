@@ -85,8 +85,9 @@ const MARGIN_CELLS: f64 = 2.0;
 /// 10 % of each extent on each side, at least two cells. The solid goes where the old one was
 /// (first if there was none). Picked faces follow: indices of other solids are kept pointing at
 /// the same solid, and faces on the model (and, when the model is the only body, every
-/// support and load box) move with it. An empty build removes the model solid and forgets
-/// the faces picked on it.
+/// support and load box) move with it. Boxes picked in the 3D view move when they sit on the
+/// model and stay when they sit on another part. An empty build removes the model solid and
+/// forgets the faces and boxes picked on it.
 pub fn apply(design: &mut Design, built: &Built) {
     let had_model = design.solids.iter().any(|s| s.from_model);
     let at = design.solids.iter().position(|s| s.from_model).unwrap_or(0);
@@ -107,6 +108,39 @@ pub fn apply(design: &mut Design, built: &Built) {
         }
     }
     let was_model: Vec<bool> = design.solids.iter().map(|s| s.from_model).collect();
+    // Which boxes picked in the 3D view sit on the old model (nearer it than any other part,
+    // within a cell or two of its surface): they move with it, or go when it goes.
+    let h_old = design.size.iter().fold(0.0f64, |m, v| m.max(*v)) / design.cells.max(1) as f64;
+    let nearest = |p: V3, model: bool| {
+        design
+            .solids
+            .iter()
+            .filter(|s| s.from_model == model)
+            .flat_map(|s| s.part.triangles())
+            .map(|t| topo_core::mesh::distance(p, t))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let on_old_model = |r: &Region| {
+        let c: V3 = std::array::from_fn(|a| 0.5 * (r.min[a] + r.max[a]));
+        let reach = (0..3).map(|a| r.max[a] - r.min[a]).fold(0.0, f64::max);
+        let m = nearest(c, true);
+        m <= reach + 2.0 * h_old && m <= nearest(c, false)
+    };
+    let picked_on_model: Vec<Vec<bool>> = design
+        .supports
+        .iter()
+        .map(|s| &s.picks)
+        .chain(design.loads.iter().map(|l| &l.picks))
+        .map(|picks| {
+            picks
+                .iter()
+                .map(|p| match p {
+                    Place::Region(r) => on_old_model(r),
+                    Place::Faces(_) => false,
+                })
+                .collect()
+        })
+        .collect();
     design.solids.retain(|s| !s.from_model);
     let mut delta = [0.0; 3];
     if keep {
@@ -167,35 +201,40 @@ pub fn apply(design: &mut Design, built: &Built) {
         }
     };
     // Places picked in the 3D view: faces follow their part; boxes were picked on the model.
-    let fix_picks = |picks: &mut Vec<Place>| {
-        picks.retain_mut(|p| match p {
-            Place::Faces(f) => match map.get(f.solid) {
-                Some(Some(j)) => {
-                    if was_model[f.solid] {
-                        f.seed = add(f.seed, delta);
+    let fix_picks = |picks: &mut Vec<Place>, on_model: &[bool]| {
+        let mut k = 0;
+        picks.retain_mut(|p| {
+            let on_model = on_model.get(k).copied().unwrap_or(false) || only_model;
+            k += 1;
+            match p {
+                Place::Faces(f) => match map.get(f.solid) {
+                    Some(Some(j)) => {
+                        if was_model[f.solid] {
+                            f.seed = add(f.seed, delta);
+                        }
+                        f.solid = *j;
+                        true
                     }
-                    f.solid = *j;
-                    true
-                }
-                Some(None) => false,
-                None => true,
-            },
-            Place::Region(r) => {
-                if keep {
+                    Some(None) => false,
+                    None => true,
+                },
+                Place::Region(r) if on_model => {
                     r.min = add(r.min, delta);
                     r.max = add(r.max, delta);
+                    keep
                 }
-                true
+                Place::Region(_) => true,
             }
         });
     };
+    let mut on_model = picked_on_model.iter();
     for s in &mut design.supports {
         fix(&mut s.faces, &mut s.region);
-        fix_picks(&mut s.picks);
+        fix_picks(&mut s.picks, on_model.next().map_or(&[], |v| v));
     }
     for l in &mut design.loads {
         fix(&mut l.faces, &mut l.region);
-        fix_picks(&mut l.picks);
+        fix_picks(&mut l.picks, on_model.next().map_or(&[], |v| v));
     }
 }
 
@@ -968,6 +1007,73 @@ mod tests {
         assert_eq!(d2.solids.len(), 1);
         assert!(d2.supports[0].faces.is_none());
         assert_eq!(picked(&d2).solid, 0);
+    }
+
+    #[test]
+    fn boxes_picked_on_another_part_stay_when_the_model_moves() {
+        use topo_core::design::{Load, LoadKind, Place, Region};
+        let mut d = applied();
+        let (lo, _) = topo_core::mesh::bounds(d.solids[0].part.triangles());
+        // An imported cube beside the model, past the far corner of the design box.
+        let a = d.size.map(|v| v + 0.01);
+        let b = a.map(|v| v + 0.004);
+        let c = |i: usize| -> [f64; 3] {
+            std::array::from_fn(|k| if i >> k & 1 == 1 { b[k] } else { a[k] })
+        };
+        let quads = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let tris: Vec<topo_core::mesh::Tri> = quads
+            .iter()
+            .flat_map(|q| [[c(q[0]), c(q[1]), c(q[2])], [c(q[0]), c(q[2]), c(q[3])]])
+            .collect();
+        d.solids.push(Solid {
+            part: Part::new("imported", tris),
+            role: Role::Keep,
+            from_model: false,
+        });
+        let dot = |p: [f64; 3], s: f64| Region {
+            min: p.map(|v| v - s),
+            max: p.map(|v| v + s),
+        };
+        let on_model = dot(lo, 0.0005);
+        let on_cube = dot(b, 0.0005);
+        d.loads.push(Load {
+            name: "Two".into(),
+            region: on_cube,
+            kind: LoadKind::Force([0.0, -10.0, 0.0]),
+            case: 0,
+            faces: None,
+            picks: vec![Place::Region(on_model), Place::Region(on_cube)],
+        });
+        let f = vec![
+            rect_on(Plane::front(), [0.0, 0.0], [0.06, 0.02]),
+            extrude(0, 0.012, false),
+        ];
+        apply(&mut d, &rebuild(&model(f)));
+        let (lo2, _) = topo_core::mesh::bounds(d.solids[0].part.triangles());
+        assert!(dot(lo2, 0.0).min != lo, "the model moved");
+        let Place::Region(m) = d.loads[0].picks[0] else {
+            unreachable!()
+        };
+        let Place::Region(k) = d.loads[0].picks[1] else {
+            unreachable!()
+        };
+        for a in 0..3 {
+            assert!(
+                (m.min[a] + 0.0005 - lo2[a]).abs() < 1e-9,
+                "follows the model"
+            );
+        }
+        assert_eq!(k, on_cube, "the box on the imported cube stays put");
+        // Removing the model forgets the box picked on it and keeps the other.
+        apply(&mut d, &Built::default());
+        assert_eq!(d.loads[0].picks, vec![Place::Region(on_cube)]);
     }
 
     fn applied() -> Design {

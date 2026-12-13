@@ -8,6 +8,7 @@ mod home;
 mod icons;
 mod import;
 mod layout;
+mod loads;
 mod modeling;
 mod panels;
 mod pick;
@@ -41,7 +42,6 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{color, ResultsRamp, Theme};
-use topo_core::design::LoadKind;
 use topo_core::{Design, Problem};
 use topo_solver::gpu::{GpuContext, GpuSolver};
 use topo_solver::oc::Simp;
@@ -162,6 +162,8 @@ pub struct App {
     pub panel: Panel,
     /// The design when Properties opened, for Cancel.
     editing_before: Option<Design>,
+    /// The open fixture or load form: its direction and what the pointer is over.
+    study: loads::Study,
     /// Tree rows that are open.
     tree_open: HashSet<&'static str>,
     /// How the part is drawn.
@@ -398,6 +400,7 @@ impl App {
             ribbon: Ribbon::Simulation,
             panel: Panel::Tree,
             editing_before: None,
+            study: loads::Study::default(),
             tree_open: ["fixtures", "loads", "results"].into_iter().collect(),
             style: view::Style::ShadedEdges,
             plot_before: Mode::VonMises,
@@ -1176,7 +1179,6 @@ impl App {
         let d = &self.doc.design;
         let t = self.theme();
         let size = d.size.map(|v| v as f32);
-        let big = size.iter().fold(0.0f32, |m, v| m.max(*v));
         let mut out = vec![];
         if let Some(c) = &t.ring {
             rings(&mut out, size, theme::rgb(c).map(|v| v * 0.55));
@@ -1191,80 +1193,13 @@ impl App {
         if d.cad.is_none() {
             cage([0.0; 3], size, dim);
         }
-        let pad = 0.006 * big;
-        let ends = |r: &topo_core::design::Region| {
-            let lo: [f32; 3] = std::array::from_fn(|a| r.min[a].min(r.max[a]) as f32 - pad);
-            let hi: [f32; 3] = std::array::from_fn(|a| r.min[a].max(r.max[a]) as f32 + pad);
-            (lo, hi)
-        };
-        for s in &d.supports {
-            let (lo, hi) = ends(&s.region);
-            cage(lo, hi, theme::rgb(&t.info));
-        }
-        for l in &d.loads {
-            if !matches!(l.kind, LoadKind::Gravity(_) | LoadKind::Spin { .. }) {
-                let (lo, hi) = ends(&l.region);
-                cage(lo, hi, theme::rgb(&t.warning).map(|v| v * 0.6));
-            }
-        }
-        let c = theme::rgb(&t.warning);
-        for l in &d.loads {
-            let (v, mid) = match l.kind {
-                LoadKind::Force(v) | LoadKind::Torque(v) => {
-                    let m =
-                        std::array::from_fn(|a| ((l.region.min[a] + l.region.max[a]) / 2.0) as f32);
-                    (v, m)
-                }
-                LoadKind::Gravity(v) => (v, [size[0] * 0.5, size[1] * 1.15, size[2] * 0.5]),
-                LoadKind::Pressure(_) | LoadKind::Spin { .. } | LoadKind::Mass { .. } => continue,
-            };
-            let len = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if len == 0.0 {
-                continue;
-            }
-            let dir = v.map(|x| (x / len) as f32);
-            let at = |s: f32| -> [f32; 3] { std::array::from_fn(|a| mid[a] + dir[a] * s * big) };
-            let (from, tip) = (at(0.0), at(0.2));
-            out.push(view::Mark {
-                a: from,
-                b: tip,
-                color: c,
-            });
-            // Any direction across the arrow will do for its head.
-            let k = if dir[1].abs() < 0.9 {
-                [0.0, 1.0, 0.0]
-            } else {
-                [1.0, 0.0, 0.0]
-            };
-            let cross = |p: [f32; 3], q: [f32; 3]| {
-                [
-                    p[1] * q[2] - p[2] * q[1],
-                    p[2] * q[0] - p[0] * q[2],
-                    p[0] * q[1] - p[1] * q[0],
-                ]
-            };
-            // Two crossed heads, so one is visible from any side.
-            let one = cross(dir, k);
-            let two = cross(dir, one);
-            let heads: &[f32] = if matches!(l.kind, LoadKind::Torque(_)) {
-                &[0.16, 0.13] // two heads mean a twist about this axis
-            } else {
-                &[0.16]
-            };
-            for &h in heads {
-                for (side, s) in [(one, -0.018), (one, 0.018), (two, -0.018), (two, 0.018)] {
-                    let base = at(h);
-                    let b = std::array::from_fn(|a| base[a] + side[a] * s * big);
-                    let a = at(h + 0.04);
-                    out.push(view::Mark { a, b, color: c });
-                }
-            }
-        }
+        // Supports and loads: fixture marks on their faces, arrows along each load.
+        self.study_marks(&mut out);
         out
     }
 
     fn viewport(&mut self, ui: &mut Ui) {
-        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let d = resp.drag_delta();
         if resp.dragged_by(egui::PointerButton::Primary) {
             self.camera.yaw -= d.x * 0.008;
@@ -1282,6 +1217,7 @@ impl App {
             return;
         }
         self.model_pointer(ui, &resp, rect);
+        self.study_pointer(ui, &resp, rect);
         self.view_rect = rect;
         if let Some([top, foot]) = self.theme().viewport.clone() {
             let mut mesh = egui::Mesh::default();

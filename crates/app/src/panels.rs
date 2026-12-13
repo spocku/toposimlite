@@ -10,7 +10,7 @@ use topo_core::{library, Cell, Quantity, Units};
 use topo_solver::optimize::{LimitKind, RunState};
 
 /// A number box in display units for a value stored in SI.
-fn number(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64, min: f64) -> egui::Response {
+pub(crate) fn number(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64, min: f64) -> egui::Response {
     let (label, k) = u.unit(q);
     let mut shown = *v / k;
     let speed = (shown.abs() * 0.01).max(1e-4);
@@ -27,7 +27,7 @@ fn number(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64, min: f64) -> egui::Re
     r
 }
 
-fn any(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64) {
+pub(crate) fn any(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64) {
     number(ui, u, q, v, f64::MIN);
 }
 
