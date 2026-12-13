@@ -351,61 +351,104 @@ impl Bins {
 /// one face; its flat ends, 90 degrees away, are not part of it. `spread` also keeps out faces
 /// turned further than that from the first one, for parts of a smooth surface.
 pub fn patch(tris: &[Tri], seed: [f64; 3], angle: f64, spread: f64) -> Vec<usize> {
-    use std::collections::HashMap;
     if tris.is_empty() {
         return vec![];
     }
-    let start = (0..tris.len())
-        .min_by(|a, b| distance(seed, &tris[*a]).total_cmp(&distance(seed, &tris[*b])))
-        .unwrap_or(0);
-    let (lo, hi) = bounds(tris);
-    let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
-    let tol = (size * 1e-6).max(1e-300);
-    let key = |p: [f64; 3]| p.map(|v| (v / tol).round() as i64);
-    let mut edges: HashMap<([i64; 3], [i64; 3]), Vec<usize>> = HashMap::new();
-    for (i, t) in tris.iter().enumerate() {
-        for k in 0..3 {
-            let (a, b) = (key(t[k]), key(t[(k + 1) % 3]));
-            if a != b {
-                edges
-                    .entry(if a < b { (a, b) } else { (b, a) })
-                    .or_default()
-                    .push(i);
-            }
+    Adjacency::new(tris).patch(tris, nearest(tris, seed), angle, spread)
+}
+
+/// The triangle nearest `p` (0 when there are none).
+pub fn nearest(tris: &[Tri], p: [f64; 3]) -> usize {
+    (0..tris.len())
+        .min_by(|a, b| distance(p, &tris[*a]).total_cmp(&distance(p, &tris[*b])))
+        .unwrap_or(0)
+}
+
+/// Which triangles share each edge of a surface, found once for many [`Adjacency::patch`]
+/// queries on the same triangles.
+#[derive(Clone, Debug, Default)]
+pub struct Adjacency {
+    /// For each triangle and each of its edges, the other triangles on that edge.
+    next: Vec<[Vec<u32>; 3]>,
+}
+
+impl Adjacency {
+    pub fn new(tris: &[Tri]) -> Self {
+        use std::collections::HashMap;
+        if tris.is_empty() {
+            return Self::default();
         }
-    }
-    let normal = |t: &Tri| {
-        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
-        let l = dot(n, n).sqrt().max(1e-300);
-        n.map(|v| v / l)
-    };
-    let cos = angle.to_radians().cos();
-    let cos_spread = spread.min(180.0).to_radians().cos();
-    let first = normal(&tris[start]);
-    let mut seen = vec![false; tris.len()];
-    let mut out = vec![start];
-    seen[start] = true;
-    let mut k = 0;
-    while k < out.len() {
-        let i = out[k];
-        k += 1;
-        let n = normal(&tris[i]);
-        for e in 0..3 {
-            let (a, b) = (key(tris[i][e]), key(tris[i][(e + 1) % 3]));
-            if a == b {
-                continue;
-            }
-            for &j in &edges[&if a < b { (a, b) } else { (b, a) }] {
-                let nj = normal(&tris[j]);
-                if !seen[j] && dot(n, nj) >= cos && dot(first, nj) >= cos_spread - 1e-12 {
-                    seen[j] = true;
-                    out.push(j);
+        let (lo, hi) = bounds(tris);
+        let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
+        let tol = (size * 1e-6).max(1e-300);
+        let key = |p: [f64; 3]| p.map(|v| (v / tol).round() as i64);
+        let mut edges: HashMap<([i64; 3], [i64; 3]), Vec<u32>> = HashMap::new();
+        let ends = |t: &Tri, k: usize| {
+            let (a, b) = (key(t[k]), key(t[(k + 1) % 3]));
+            (a != b).then_some(if a < b { (a, b) } else { (b, a) })
+        };
+        for (i, t) in tris.iter().enumerate() {
+            for k in 0..3 {
+                if let Some(e) = ends(t, k) {
+                    edges.entry(e).or_default().push(i as u32);
                 }
             }
         }
+        let next = tris
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                std::array::from_fn(|k| {
+                    ends(t, k)
+                        .map(|e| {
+                            edges[&e]
+                                .iter()
+                                .copied()
+                                .filter(|&j| j as usize != i)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })
+            .collect();
+        Self { next }
     }
-    out.sort_unstable();
-    out
+
+    /// The smooth face around triangle `start`: see [`patch`].
+    pub fn patch(&self, tris: &[Tri], start: usize, angle: f64, spread: f64) -> Vec<usize> {
+        if start >= tris.len() || self.next.len() != tris.len() {
+            return vec![];
+        }
+        let normal = |t: &Tri| {
+            let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+            let l = dot(n, n).sqrt().max(1e-300);
+            n.map(|v| v / l)
+        };
+        let cos = angle.to_radians().cos();
+        let cos_spread = spread.min(180.0).to_radians().cos();
+        let first = normal(&tris[start]);
+        let mut seen = vec![false; tris.len()];
+        let mut out = vec![start];
+        seen[start] = true;
+        let mut k = 0;
+        while k < out.len() {
+            let i = out[k];
+            k += 1;
+            let n = normal(&tris[i]);
+            for e in &self.next[i] {
+                for &j in e {
+                    let j = j as usize;
+                    let nj = normal(&tris[j]);
+                    if !seen[j] && dot(n, nj) >= cos && dot(first, nj) >= cos_spread - 1e-12 {
+                        seen[j] = true;
+                        out.push(j);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
 }
 
 /// Lines along the axes through a set of triangles, for repeated queries (hidden lines in

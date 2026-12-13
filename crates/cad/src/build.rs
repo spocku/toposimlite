@@ -135,8 +135,8 @@ pub fn apply(design: &mut Design, built: &Built) {
             picks
                 .iter()
                 .map(|p| match p {
-                    Place::Region(r) => on_old_model(r),
                     Place::Faces(_) => false,
+                    other => design.place_box(other).is_some_and(|r| on_old_model(&r)),
                 })
                 .collect()
         })
@@ -218,12 +218,11 @@ pub fn apply(design: &mut Design, built: &Built) {
                     Some(None) => false,
                     None => true,
                 },
-                Place::Region(r) if on_model => {
-                    r.min = add(r.min, delta);
-                    r.max = add(r.max, delta);
+                other if on_model => {
+                    other.shift(delta);
                     keep
                 }
-                Place::Region(_) => true,
+                _ => true,
             }
         });
     };
@@ -950,7 +949,7 @@ mod tests {
         });
         let picked = |d: &Design| match d.loads[0].picks[0] {
             Place::Faces(f) => f,
-            Place::Region(_) => unreachable!(),
+            _ => unreachable!(),
         };
         // Taller and longer: the box and the margins change.
         let f = vec![
@@ -978,7 +977,7 @@ mod tests {
             Place::Region(r) => {
                 assert!((r.min[0] - lo2[0]).abs() < h && (r.min[2] - lo2[2]).abs() < h)
             }
-            Place::Faces(_) => unreachable!(),
+            _ => unreachable!(),
         }
         assert!(d.build(5_000_000).is_ok());
 

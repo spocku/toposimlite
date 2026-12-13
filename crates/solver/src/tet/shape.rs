@@ -7,7 +7,8 @@ use crate::surface::Surface;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use topo_core::design::{Design, LoadKind, Region};
+use topo_core::design::{Design, Faces, Load, LoadKind, Locus, Place, Region, Support};
+use topo_core::mesh::Tri;
 use topo_core::{Cell, Problem};
 
 /// Smoothed density cut by the drawn geometry: positive inside the part, about one per cell.
@@ -321,8 +322,7 @@ impl Part {
             let mut fixed = vec![false; model.dofs()];
             let mut of = vec![];
             for s in &design.supports {
-                let r = full_depth(design, &s.region);
-                let nodes = model.points_in(r.min, r.max, cell);
+                let nodes = support_points(design, model, cell, s);
                 if nodes.is_empty() {
                     return Err(ShapeError::Misses(s.name.clone()));
                 }
@@ -410,6 +410,152 @@ impl Part {
     }
 }
 
+/// How near a mesh point must be to a picked face, edge or flat patch.
+fn reach(m: &Model, cell: f64) -> f64 {
+    0.6 * m.spacing.max(cell)
+}
+
+/// The triangles of a picked face of a part, with their unit normals.
+fn face_patch(design: &Design, f: &Faces) -> Vec<(Tri, [f64; 3])> {
+    let Some(solid) = design.solids.get(f.solid) else {
+        return vec![];
+    };
+    let tris = solid.part.triangles();
+    topo_core::mesh::patch(tris, f.seed, f.angle, f.spread)
+        .into_iter()
+        .map(|i| {
+            let t = tris[i];
+            let n = cross(
+                std::array::from_fn(|k| t[1][k] - t[0][k]),
+                std::array::from_fn(|k| t[2][k] - t[0][k]),
+            );
+            let l = n.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+            (t, n.map(|v| v / l))
+        })
+        .collect()
+}
+
+/// The nearest of `patch` to `x`: its distance and normal.
+fn nearest_on(patch: &[(Tri, [f64; 3])], x: [f64; 3]) -> (f64, [f64; 3]) {
+    patch
+        .iter()
+        .map(|(t, n)| (topo_core::mesh::distance(x, t), *n))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or((f64::INFINITY, [0.0; 3]))
+}
+
+fn inside(r: &Region, x: [f64; 3], pad: f64) -> bool {
+    (0..3).all(|k| x[k] >= r.min[k].min(r.max[k]) - pad && x[k] <= r.min[k].max(r.max[k]) + pad)
+}
+
+/// Mesh points of one picked place.
+fn place_points(design: &Design, m: &Model, cell: f64, place: &Place) -> Vec<usize> {
+    let reach = reach(m, cell);
+    let flat = design.two_d;
+    match place {
+        Place::Region(r) => {
+            let r = full_depth(design, r);
+            m.points_in(r.min, r.max, cell)
+        }
+        Place::Faces(f) => {
+            let patch = face_patch(design, f);
+            let Some(b) = design.faces_box(f) else {
+                return vec![];
+            };
+            (0..m.points.len())
+                .filter(|&n| inside(&b, m.points[n], reach))
+                .filter(|&n| nearest_on(&patch, m.points[n]).0 <= reach)
+                .collect()
+        }
+        Place::Edge { .. } | Place::Plane { .. } => {
+            let Some(l) = Locus::of(place) else {
+                return vec![];
+            };
+            let b = full_depth(design, &l.bounds(reach));
+            (0..m.points.len())
+                .filter(|&n| inside(&b, m.points[n], 0.0))
+                .filter(|&n| l.distance(m.points[n], flat) <= reach)
+                .collect()
+        }
+    }
+}
+
+/// Mesh points a support holds: every picked place together, or else its box.
+fn support_points(design: &Design, m: &Model, cell: f64, s: &Support) -> Vec<usize> {
+    if s.picks.is_empty() {
+        let r = full_depth(design, &s.region);
+        return m.points_in(r.min, r.max, cell);
+    }
+    let mut out: Vec<usize> = s
+        .picks
+        .iter()
+        .flat_map(|p| place_points(design, m, cell, p))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Surface faces of one picked place.
+fn place_faces(design: &Design, m: &Model, cell: f64, place: &Place) -> Vec<usize> {
+    let reach = reach(m, cell);
+    let flat = design.two_d;
+    match place {
+        Place::Region(r) => {
+            let r = full_depth(design, r);
+            m.faces_in(r.min, r.max, cell)
+        }
+        Place::Faces(f) => {
+            let patch = face_patch(design, f);
+            let Some(b) = design.faces_box(f) else {
+                return vec![];
+            };
+            (0..m.faces.len())
+                .filter(|&i| inside(&b, m.faces[i].centre, reach))
+                .filter(|&i| {
+                    let (d, n) = nearest_on(&patch, m.faces[i].centre);
+                    let along = (0..3).map(|k| n[k] * m.faces[i].normal[k]).sum::<f64>();
+                    d <= reach && along > 0.5
+                })
+                .collect()
+        }
+        Place::Edge { .. } | Place::Plane { .. } => {
+            let Some(l) = Locus::of(place) else {
+                return vec![];
+            };
+            let b = full_depth(design, &l.bounds(reach));
+            (0..m.faces.len())
+                .filter(|&i| inside(&b, m.faces[i].centre, 0.0))
+                .filter(|&i| l.distance(m.faces[i].centre, flat) <= reach)
+                .filter(|&i| match place {
+                    Place::Plane { normal, .. } => {
+                        let n = m.faces[i].normal;
+                        let len = normal.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+                        (0..3).map(|k| n[k] * normal[k]).sum::<f64>().abs() / len > 0.8
+                    }
+                    _ => true,
+                })
+                .collect()
+        }
+    }
+}
+
+/// Surface faces a load acts on: every picked place together, or else its box.
+fn load_faces(design: &Design, m: &Model, cell: f64, l: &Load) -> Vec<usize> {
+    if l.picks.is_empty() {
+        let r = full_depth(design, &l.region);
+        return m.faces_in(r.min, r.max, cell);
+    }
+    let mut out: Vec<usize> = l
+        .picks
+        .iter()
+        .flat_map(|p| place_faces(design, m, cell, p))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Nodal forces of one load, and the faces it acts on.
 fn part_load(
     design: &Design,
@@ -437,8 +583,7 @@ fn part_load(
         }
         _ => {}
     }
-    let r = full_depth(design, &l.region);
-    let faces = m.faces_in(r.min, r.max, cell);
+    let faces = load_faces(design, m, cell, l);
     let area: f64 = faces.iter().map(|i| m.faces[*i].area).sum();
     if faces.is_empty() || area <= 0.0 {
         return Err(ShapeError::Misses(l.name.clone()));
@@ -973,6 +1118,63 @@ mod tests {
         let k = &v.corners[0];
         assert!((k.at[0] - 0.04).abs() < 2e-3 && (k.at[1] - 0.04).abs() < 2e-3);
         assert!(k.growing(), "{k:?}");
+    }
+
+    #[test]
+    fn a_fixture_picked_on_both_ends_holds_only_the_ends() {
+        use topo_core::design::Place;
+        let mut d = Design::examples().remove(0);
+        d.cells = 32;
+        let end = |x: f64| {
+            Place::Region(Region {
+                min: [x, 0.0, 0.0],
+                max: [x, 0.1, 0.05],
+            })
+        };
+        d.supports[0].picks = vec![end(0.0), end(0.2)];
+        // What the form writes: the box around both, which is the whole part.
+        d.supports[0].region = Region {
+            min: [0.0; 3],
+            max: [0.2, 0.1, 0.05],
+        };
+        // A load on a diagonal edge of the top, shared like on the grid.
+        d.loads[0].picks = vec![Place::Edge {
+            a: [0.05, 0.1, 0.0],
+            b: [0.15, 0.1, 0.05],
+        }];
+        let p = d.build(1_000_000).unwrap().problem;
+        let f = ShapeField::new(&d, &p, None);
+        let part = Part::new(&d, f.mesh(p.grid.h), &|x| f.value(x), p.grid.h).unwrap();
+        let h = p.grid.h;
+        for (n, x) in part.model.points.iter().enumerate() {
+            if part.fixed[3 * n] {
+                assert!(x[0] < 0.6 * h || x[0] > 0.2 - 0.6 * h, "{x:?} is held");
+            }
+        }
+        assert!(part
+            .model
+            .points
+            .iter()
+            .enumerate()
+            .any(|(n, x)| part.fixed[3 * n] && x[0] < 1e-9));
+        assert!(part
+            .model
+            .points
+            .iter()
+            .enumerate()
+            .any(|(n, x)| part.fixed[3 * n] && x[0] > 0.2 - 1e-9));
+        // The load's total is kept, on faces near the edge only.
+        let total: f64 = (0..part.model.points.len())
+            .map(|n| part.cases[0].force[3 * n + 1])
+            .sum();
+        assert!((total + 2500.0).abs() < 1e-6 * 2500.0, "{total}");
+        for n in (0..part.model.points.len()).filter(|&n| part.cases[0].force[3 * n + 1] != 0.0) {
+            let x = part.model.points[n];
+            assert!(x[1] > 0.1 - 1.5 * h, "{x:?}");
+            let off = ((x[0] - 0.05) * 0.05 - (x[2]) * 0.1).abs()
+                / (0.05f64.powi(2) + 0.1f64.powi(2)).sqrt();
+            assert!(off < 1.5 * h, "{x:?} is {off} from the edge");
+        }
     }
 
     #[test]

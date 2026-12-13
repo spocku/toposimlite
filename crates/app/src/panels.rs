@@ -9,6 +9,17 @@ use topo_core::design::*;
 use topo_core::{library, Cell, Quantity, Units};
 use topo_solver::optimize::{LimitKind, RunState};
 
+/// Where a support or load picked in the 3D view acts: said, not edited as a box.
+fn picked_in_3d(ui: &mut Ui, n: usize) {
+    let what = if n == 1 { "place" } else { "places" };
+    ui.label(format!("Picked in 3D: {n} {what}"));
+    ui.label(
+        RichText::new("Change them from its form in the Simulation tab.")
+            .small()
+            .weak(),
+    );
+}
+
 /// A number box in display units for a value stored in SI.
 pub(crate) fn number(ui: &mut Ui, u: Units, q: Quantity, v: &mut f64, min: f64) -> egui::Response {
     let (label, k) = u.unit(q);
@@ -610,7 +621,17 @@ impl App {
                 });
                 let (parts, centre) = parts_centre(d);
                 let s = &mut d.supports[i];
-                if !Self::face_choice(ui, &mut s.faces, parts, centre, &mut self.sketch, pick) {
+                let picked = s.picks.len();
+                if picked > 0 {
+                    picked_in_3d(ui, picked);
+                } else if !Self::face_choice(
+                    ui,
+                    &mut s.faces,
+                    parts,
+                    centre,
+                    &mut self.sketch,
+                    pick,
+                ) {
                     Self::region(ui, u, &mut s.region, two_d);
                 }
                 self.refresh_face_box(pick);
@@ -694,7 +715,17 @@ impl App {
                 if !matches!(l.kind, LoadKind::Gravity(_) | LoadKind::Spin { .. }) {
                     let (parts, centre) = parts_centre(d);
                     let l = &mut d.loads[i];
-                    if !Self::face_choice(ui, &mut l.faces, parts, centre, &mut self.sketch, pick) {
+                    let picked = l.picks.len();
+                    if picked > 0 {
+                        picked_in_3d(ui, picked);
+                    } else if !Self::face_choice(
+                        ui,
+                        &mut l.faces,
+                        parts,
+                        centre,
+                        &mut self.sketch,
+                        pick,
+                    ) {
                         Self::region(ui, u, &mut l.region, two_d);
                     }
                 }

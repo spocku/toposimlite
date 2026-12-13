@@ -99,8 +99,13 @@ pub fn project(camera: &Camera, size: [f32; 3], rect: Rect, p: V) -> Option<Pos2
 
 /// The nearest triangle the ray meets: the point and the triangle's outward normal.
 pub fn hit_mesh(tris: &[Tri], origin: V, dir: V) -> Option<(V, V)> {
-    let mut best: Option<(f64, V)> = None;
-    for t in tris {
+    hit_tri(tris, origin, dir).map(|(p, n, _)| (p, n))
+}
+
+/// Like [`hit_mesh`], with the index of the triangle met.
+pub fn hit_tri(tris: &[Tri], origin: V, dir: V) -> Option<(V, V, usize)> {
+    let mut best: Option<(f64, V, usize)> = None;
+    for (i, t) in tris.iter().enumerate() {
         let e1 = sub(t[1], t[0]);
         let e2 = sub(t[2], t[0]);
         let p = cross(dir, e2);
@@ -121,10 +126,10 @@ pub fn hit_mesh(tris: &[Tri], origin: V, dir: V) -> Option<(V, V)> {
         }
         let d = dot(e2, q) * inv;
         if d > 0.0 && best.is_none_or(|b| d < b.0) {
-            best = Some((d, unit(cross(e1, e2))));
+            best = Some((d, unit(cross(e1, e2)), i));
         }
     }
-    best.map(|(d, n)| (add(origin, scale(dir, d)), n))
+    best.map(|(d, n, i)| (add(origin, scale(dir, d)), n, i))
 }
 
 /// The closest point to `p` on the segment `a`–`b`.
@@ -205,11 +210,12 @@ pub fn edge_at(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     /// A point on a face, with the face's outward normal. `solid` is the design's part it
-    /// lies on, or `None` on the shown surface of drawn shapes.
+    /// lies on, or `None` on the shown surface of drawn shapes; `tri` the triangle met there.
     Face {
         point: V,
         normal: V,
         solid: Option<usize>,
+        tri: usize,
     },
     Edge {
         a: V,
@@ -249,6 +255,20 @@ impl PickFilter {
     };
 }
 
+/// What hides an edge from the camera: the drawn surface when there is one, else the parts.
+/// Callers keep it while the parts stay the same.
+pub fn cover(design: &topo_core::Design, shown: &[Tri]) -> Vec<Tri> {
+    if !shown.is_empty() {
+        return shown.to_vec();
+    }
+    design
+        .solids
+        .iter()
+        .filter(|s| s.role != topo_core::design::Role::Hole)
+        .flat_map(|s| s.part.triangles().iter().copied())
+        .collect()
+}
+
 /// On screen, edges and corners win over the face under them within this many pixels.
 pub const NEAR_PX: f32 = 6.0;
 
@@ -256,7 +276,7 @@ pub const NEAR_PX: f32 = 6.0;
 /// are looked for on the design's parts (not holes) and on `shown`, the drawn surface (for
 /// shapes drawn in the design space); a part's own face wins unless the shown surface is
 /// clearly nearer. Corners (ends of `edges`) and edges win within [`NEAR_PX`] when they can be
-/// seen.
+/// seen; `cover` (see [`cover`]) is what can hide them.
 #[allow(clippy::too_many_arguments)]
 pub fn pick(
     camera: &Camera,
@@ -265,6 +285,7 @@ pub fn pick(
     at: Pos2,
     design: &topo_core::Design,
     shown: &[Tri],
+    cover: &[Tri],
     edges: &[[V; 2]],
     filter: PickFilter,
 ) -> Option<Hit> {
@@ -276,14 +297,6 @@ pub fn pick(
         .filter(|(_, s)| s.role != Role::Hole)
         .map(|(i, s)| (i, s.part.triangles()))
         .collect();
-    // What hides an edge: the drawn surface when there is one, else the parts.
-    let mut cover: Vec<Tri> = vec![];
-    let cover: &[Tri] = if !shown.is_empty() {
-        shown
-    } else {
-        parts.iter().for_each(|(_, t)| cover.extend_from_slice(t));
-        &cover
-    };
     if filter.vertices || filter.edges {
         let seen = |p: V| visible(camera, size, rect, p, cover);
         if filter.vertices {
@@ -314,7 +327,7 @@ pub fn pick(
     let far = |p: V| dot(sub(p, o), d);
     let mut best: Option<(f64, Hit)> = None;
     for (i, tris) in &parts {
-        if let Some((p, n)) = hit_mesh(tris, o, d) {
+        if let Some((p, n, tri)) = hit_tri(tris, o, d) {
             if best.is_none_or(|b| far(p) < b.0) {
                 let normal = if dot(n, d) > 0.0 { scale(n, -1.0) } else { n };
                 best = Some((
@@ -323,12 +336,13 @@ pub fn pick(
                         point: p,
                         normal,
                         solid: Some(*i),
+                        tri,
                     },
                 ));
             }
         }
     }
-    if let Some((p, n)) = hit_mesh(shown, o, d) {
+    if let Some((p, n, tri)) = hit_tri(shown, o, d) {
         let big = design.size.iter().fold(1e-9f64, |m, v| m.max(*v));
         let cell = big / design.cells.max(1) as f64;
         if best.is_none_or(|b| far(p) < b.0 - 1.5 * cell) {
@@ -339,6 +353,7 @@ pub fn pick(
                     point: p,
                     normal,
                     solid: None,
+                    tri,
                 },
             ));
         }
@@ -475,6 +490,7 @@ pub(crate) mod tests {
                 rect.center(),
                 &d,
                 &[],
+                &cover(&d, &[]),
                 &[],
                 PickFilter::FACES,
             );
@@ -482,6 +498,7 @@ pub(crate) mod tests {
                 point,
                 normal,
                 solid,
+                ..
             }) = hit
             else {
                 panic!("no face from {yaw} {pitch}: {hit:?}");
@@ -515,6 +532,7 @@ pub(crate) mod tests {
             at + Vec2::new(3.0, 2.0),
             &d,
             &[],
+            &cover(&d, &[]),
             &edges,
             all,
         );
@@ -531,6 +549,7 @@ pub(crate) mod tests {
             at + Vec2::new(0.0, 4.0),
             &d,
             &[],
+            &cover(&d, &[]),
             &edges,
             all,
         );
@@ -543,6 +562,7 @@ pub(crate) mod tests {
             at + Vec2::new(0.0, 4.0),
             &d,
             &[],
+            &cover(&d, &[]),
             &edges,
             PickFilter::FACES,
         );
@@ -562,6 +582,7 @@ pub(crate) mod tests {
             rect,
             rect.center(),
             &d,
+            &shown,
             &shown,
             &[],
             PickFilter::ALL,

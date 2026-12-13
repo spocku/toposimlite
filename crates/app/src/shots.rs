@@ -822,7 +822,17 @@ impl App {
                         self.study_click(e, hit);
                     }
                     // Along the face's long top edge, turned 30 degrees into the face.
-                    let edge = face.and_then(|f| self.walk_edge_of(f));
+                    let edge = face.and_then(|f| self.walk_edge_of(f)).map(|e| match e {
+                        Hit::Edge { a, b } => {
+                            let all = topo_cad::mesh::sharp_edges(
+                                self.doc.design.solids[0].part.triangles(),
+                            );
+                            let ends = crate::loads::edge_ends(&all);
+                            let (a, b) = crate::loads::whole_edge(&all, &ends, a, b);
+                            Hit::Edge { a, b }
+                        }
+                        other => other,
+                    });
                     if let Some(edge) = edge {
                         s.notes.push(format!("l-force-behind: edge {edge:?}"));
                         self.study.aim = Aim::Edge;
@@ -1099,6 +1109,7 @@ impl App {
             rect.center(),
             &self.doc.design,
             &[],
+            &crate::pick::cover(&self.doc.design, &[]),
             &[],
             filter,
         )
@@ -1111,6 +1122,7 @@ impl App {
             point,
             normal,
             solid: Some(i),
+            ..
         } = face
         else {
             return None;

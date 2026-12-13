@@ -16,7 +16,7 @@ use topo_core::mesh::Tri;
 use topo_core::{Design, Quantity};
 
 /// Sharp edges to pick, kept with the parts' triangle addresses they were found from.
-type EdgeCache = (Vec<(usize, usize)>, Arc<Vec<[V; 2]>>);
+type EdgeCache = (Vec<(usize, usize)>, Arc<Vec<[V; 2]>>, Arc<EdgeEnds>);
 
 /// Where a load points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,6 +82,23 @@ pub struct Study {
     patches: RefCell<HashMap<[u64; 8], Arc<Patch>>>,
     /// The part's centre of mass and box, by the parts' addresses.
     mass: RefCell<Option<MassCache>>,
+    /// The parts' triangles together, by their addresses.
+    surface: RefCell<Option<SurfaceCache>>,
+    /// Which triangles share each edge, per surface address.
+    adjacency: RefCell<HashMap<(usize, usize), Arc<topo_core::mesh::Adjacency>>>,
+    /// The face under the pointer.
+    hover_patch: RefCell<Option<HoverCache>>,
+}
+
+type SurfaceCache = (Vec<(usize, usize)>, Arc<Vec<Tri>>);
+
+/// The face last under the pointer: its triangles, so moving on it finds it again at once.
+struct HoverCache {
+    surface: Vec<(usize, usize)>,
+    solid: Option<usize>,
+    ids: std::collections::HashSet<usize>,
+    place: Place,
+    patch: Arc<Patch>,
 }
 
 type MassCache = ((usize, usize), (V, [V; 2]));
@@ -120,6 +137,16 @@ pub fn reference_of(hit: &Hit) -> Option<V> {
     match *hit {
         Hit::Edge { a, b } => {
             let d = sub(b, a);
+            // The same way whichever end the edge was found from: toward its biggest axis.
+            // Ties go to the first axis (x before y before z).
+            let big = (0..3).fold(0, |b, i| {
+                if d[i].abs() > d[b].abs() * (1.0 + 1e-9) {
+                    i
+                } else {
+                    b
+                }
+            });
+            let d = if d[big] < 0.0 { scale(d, -1.0) } else { d };
             (dot(d, d) > 0.0).then(|| unit(d))
         }
         Hit::Face { normal, .. } => Some(unit(normal)),
@@ -138,9 +165,9 @@ fn padded(lo: V, hi: V, pad: f64) -> Region {
     }
 }
 
-/// The place a click on `hit` picks: the smooth face of a part around the point; a box one
-/// cell thick around an edge or point; on drawn shapes, a box around the flat face of the
-/// shown surface. With `as_point`, a face gives the point clicked (for point masses).
+/// The place a click on `hit` picks: the smooth face of a part around the point; the edge
+/// itself; a box one cell across around a point; on drawn shapes, the flat face of the shown
+/// surface. With `as_point`, a face gives the point clicked (for point masses).
 pub fn place_of(hit: &Hit, d: &Design, shown: &[Tri], as_point: bool) -> Place {
     let h = cell(d);
     match *hit {
@@ -155,22 +182,97 @@ pub fn place_of(hit: &Hit, d: &Design, shown: &[Tri], as_point: bool) -> Place {
             spread: 180.0,
         }),
         Hit::Face {
-            point, solid: None, ..
+            point,
+            normal,
+            solid: None,
+            tri,
         } if !as_point => {
-            let ids = topo_core::mesh::patch(shown, point, 30.0, 30.0);
-            let tris: Vec<Tri> = ids.iter().map(|&i| shown[i]).collect();
-            if tris.is_empty() {
-                Place::Region(padded(point, point, 0.5 * h))
+            let ids = if tri < shown.len() {
+                topo_core::mesh::Adjacency::new(shown).patch(shown, tri, 30.0, 30.0)
             } else {
-                let (lo, hi) = topo_core::mesh::bounds(&tris);
-                Place::Region(padded(lo, hi, 0.5 * h))
-            }
+                topo_core::mesh::patch(shown, point, 30.0, 30.0)
+            };
+            let tris: Vec<Tri> = ids.iter().map(|&i| shown[i]).collect();
+            plane_place(&tris, point, normal, h)
         }
         Hit::Face { point, .. } | Hit::Vertex(point) => {
             Place::Region(padded(point, point, 0.5 * h))
         }
-        Hit::Edge { a, b } => Place::Region(padded(a, b, 0.5 * h)),
+        Hit::Edge { a, b } => Place::Edge { a, b },
     }
+}
+
+/// A flat patch of the shown surface as a place: its box, a point on it and its normal.
+fn plane_place(tris: &[Tri], point: V, normal: V, h: f64) -> Place {
+    if tris.is_empty() {
+        return Place::Region(padded(point, point, 0.5 * h));
+    }
+    let mut area = [0.0; 3];
+    for t in tris {
+        area = add(area, cross(sub(t[1], t[0]), sub(t[2], t[0])));
+    }
+    let n = if dot(area, area) > 0.0 {
+        let n = unit(area);
+        if dot(n, normal) < 0.0 {
+            scale(n, -1.0)
+        } else {
+            n
+        }
+    } else {
+        normal
+    };
+    let (lo, hi) = topo_core::mesh::bounds(tris);
+    Place::Plane {
+        region: padded(lo, hi, 0.5 * h),
+        point,
+        normal: n,
+    }
+}
+
+/// The pieces of edge meeting at each end point.
+pub type EdgeEnds = HashMap<[u64; 3], Vec<usize>>;
+
+pub fn edge_ends(edges: &[[V; 2]]) -> EdgeEnds {
+    let mut at: EdgeEnds = HashMap::new();
+    for (i, e) in edges.iter().enumerate() {
+        at.entry(e[0].map(f64::to_bits)).or_default().push(i);
+        at.entry(e[1].map(f64::to_bits)).or_default().push(i);
+    }
+    at
+}
+
+/// The whole straight edge a picked piece belongs to: pieces of `edges` joined end to end
+/// (sharing an end point exactly) while they keep within a few degrees of its direction.
+pub fn whole_edge(edges: &[[V; 2]], at: &EdgeEnds, a: V, b: V) -> (V, V) {
+    let d = sub(b, a);
+    let len = dot(d, d).sqrt();
+    if len <= 0.0 {
+        return (a, b);
+    }
+    let dir = scale(d, 1.0 / len);
+    let key = |p: V| p.map(f64::to_bits);
+    let cos = 5f64.to_radians().cos();
+    let mut ends = [a, b];
+    for (end, sign) in [(1usize, 1.0), (0, -1.0)] {
+        // Walk on from this end while a piece leaves it along the edge.
+        for _ in 0..edges.len() {
+            let here = ends[end];
+            let next = at.get(&key(here)).and_then(|list| {
+                list.iter().find_map(|&i| {
+                    let e = edges[i];
+                    let q = if key(e[0]) == key(here) { e[1] } else { e[0] };
+                    let s = sub(q, here);
+                    let l = dot(s, s).sqrt();
+                    (l > 0.0 && dot(s, dir) * sign / l >= cos).then_some(q)
+                })
+            });
+            match next {
+                Some(q) => ends[end] = q,
+                None => break,
+            }
+        }
+    }
+    (ends[0], ends[1])
 }
 
 fn inside(r: &Region, p: V, slack: f64) -> bool {
@@ -279,24 +381,8 @@ impl App {
         !d.shapes.is_empty() || d.solids.is_empty()
     }
 
-    /// The surface places are found on: the shown one for drawn shapes, else the parts'.
-    fn place_surface(&self) -> Arc<Vec<Tri>> {
-        if self.drawn() {
-            return self.shown_tris();
-        }
-        Arc::new(
-            self.doc
-                .design
-                .solids
-                .iter()
-                .filter(|s| s.role != Role::Hole)
-                .flat_map(|s| s.part.triangles().iter().copied())
-                .collect(),
-        )
-    }
-
-    /// Sharp edges to pick: the parts' own, and the drawn surface's.
-    fn pick_edges(&self) -> Arc<Vec<[V; 2]>> {
+    /// What the parts' surfaces are, by address, to know when kept results are out of date.
+    fn surface_key(&self) -> Vec<(usize, usize)> {
         let d = &self.doc.design;
         let mut key: Vec<(usize, usize)> = d
             .solids
@@ -309,21 +395,75 @@ impl App {
                 )
             })
             .collect();
-        let drawn = self.drawn();
-        if drawn {
+        if self.drawn() {
             key.push((Arc::as_ptr(&self.scene.surface) as usize, usize::MAX));
         }
-        let mut c = self.study.edges.borrow_mut();
-        if let Some((k, e)) = c.as_ref() {
+        key
+    }
+
+    /// The surface places are found on: the shown one for drawn shapes, else the parts'
+    /// (kept until they change).
+    fn place_surface(&self) -> Arc<Vec<Tri>> {
+        if self.drawn() {
+            return self.shown_tris();
+        }
+        let key = self.surface_key();
+        if let Some((k, t)) = self.study.surface.borrow().as_ref() {
             if *k == key {
-                return e.clone();
+                return t.clone();
+            }
+        }
+        let t: Arc<Vec<Tri>> = Arc::new(
+            self.doc
+                .design
+                .solids
+                .iter()
+                .filter(|s| s.role != Role::Hole)
+                .flat_map(|s| s.part.triangles().iter().copied())
+                .collect(),
+        );
+        *self.study.surface.borrow_mut() = Some((key, t.clone()));
+        t
+    }
+
+    /// What hides edges from the camera when picking (kept until the parts change).
+    fn pick_cover(&self) -> Arc<Vec<Tri>> {
+        if self.drawn() {
+            return self.shown_tris();
+        }
+        self.place_surface()
+    }
+
+    /// Which triangles meet along each edge of a surface, kept per surface.
+    fn adjacency(&self, tris: &[Tri]) -> Arc<topo_core::mesh::Adjacency> {
+        let key = (tris.as_ptr() as usize, tris.len());
+        if let Some(a) = self.study.adjacency.borrow().get(&key) {
+            return a.clone();
+        }
+        let a = Arc::new(topo_core::mesh::Adjacency::new(tris));
+        let mut c = self.study.adjacency.borrow_mut();
+        if c.len() > 8 {
+            c.clear();
+        }
+        c.insert(key, a.clone());
+        a
+    }
+
+    /// Sharp edges to pick (the parts' own, and the drawn surface's), and their ends.
+    fn pick_edges(&self) -> (Arc<Vec<[V; 2]>>, Arc<EdgeEnds>) {
+        let d = &self.doc.design;
+        let key = self.surface_key();
+        let mut c = self.study.edges.borrow_mut();
+        if let Some((k, e, ends)) = c.as_ref() {
+            if *k == key {
+                return (e.clone(), ends.clone());
             }
         }
         let mut out: Vec<[V; 2]> = vec![];
         for s in d.solids.iter().filter(|s| s.role != Role::Hole) {
             out.extend(topo_cad::mesh::sharp_edges(s.part.triangles()));
         }
-        if drawn {
+        if self.drawn() {
             out.extend(
                 self.scene
                     .edges
@@ -331,9 +471,10 @@ impl App {
                     .map(|e| [[e[0], e[1], e[2]], [e[3], e[4], e[5]]].map(|p| p.map(f64::from))),
             );
         }
+        let ends = Arc::new(edge_ends(&out));
         let e = Arc::new(out);
-        *c = Some((key, e.clone()));
-        e
+        *c = Some((key, e.clone(), ends.clone()));
+        (e, ends)
     }
 
     /// What a place looks like on the part (kept until the part changes; only found again
@@ -341,36 +482,36 @@ impl App {
     fn patch(&self, place: &Place) -> Arc<Patch> {
         let d = &self.doc.design;
         let big = d.size.iter().fold(1e-9f64, |m, v| m.max(*v));
-        let key = match *place {
+        let surface = self.surface_key();
+        let stamp = surface.iter().fold(0u64, |a, (p, n)| {
+            a.rotate_left(13) ^ (*p as u64) ^ (*n as u64).rotate_left(29)
+        });
+        let mut key = key_of(&place.numbers());
+        key[7] = stamp
+            ^ match place {
+                Place::Faces(f) => 1 + f.solid as u64,
+                Place::Region(_) => 1 << 40,
+                Place::Edge { .. } => 2 << 40,
+                Place::Plane { .. } => 3 << 40,
+            };
+        if let Place::Plane { normal, .. } = place {
+            // The box and point fill the first nine numbers; the normal tells planes apart.
+            key[6] ^= normal
+                .iter()
+                .fold(0u64, |a, v| a.rotate_left(21) ^ v.to_bits());
+        }
+        if let Some(p) = self.study.patches.borrow().get(&key) {
+            return p.clone();
+        }
+        let h = cell(d);
+        let made = match *place {
             Place::Faces(f) => {
                 let Some(s) = d.solids.get(f.solid) else {
                     return Arc::default();
                 };
                 let tris = s.part.triangles();
-                let mut k = key_of(&[f.seed[0], f.seed[1], f.seed[2], f.angle, f.spread]);
-                k[5] = tris.as_ptr() as u64;
-                k[6] = tris.len() as u64;
-                k[7] = 1;
-                k
-            }
-            Place::Region(r) => {
-                let mut k = key_of(&[r.min[0], r.min[1], r.min[2], r.max[0], r.max[1], r.max[2]]);
-                let first = d
-                    .solids
-                    .first()
-                    .map_or(0, |s| s.part.triangles().as_ptr() as u64);
-                k[6] = Arc::as_ptr(&self.scene.surface) as u64 ^ first.rotate_left(17);
-                k[7] = 2 + d.solids.len() as u64;
-                k
-            }
-        };
-        if let Some(p) = self.study.patches.borrow().get(&key) {
-            return p.clone();
-        }
-        let made = match *place {
-            Place::Faces(f) => {
-                let tris = d.solids[f.solid].part.triangles();
-                let ids = topo_core::mesh::patch(tris, f.seed, f.angle, f.spread);
+                let start = topo_core::mesh::nearest(tris, f.seed);
+                let ids = self.adjacency(tris).patch(tris, start, f.angle, f.spread);
                 patch_from(ids.iter().map(|&i| tris[i]).collect(), big, None)
             }
             Place::Region(r) => {
@@ -386,7 +527,44 @@ impl App {
                     .collect();
                 let mut p = patch_from(tris, big, Some(r));
                 p.outline.clear();
+                p.normal = None;
                 p.centre = region_centre(&r);
+                p
+            }
+            Place::Edge { a, b } => {
+                let samples = (0..5)
+                    .map(|k| (add(a, scale(sub(b, a), (k as f64 + 0.5) / 5.0)), [0.0; 3]))
+                    .collect();
+                Patch {
+                    tris: vec![],
+                    outline: vec![[a, b]],
+                    samples,
+                    normal: None,
+                    centre: scale(add(a, b), 0.5),
+                }
+            }
+            Place::Plane {
+                region,
+                point,
+                normal,
+            } => {
+                let l = topo_core::design::Locus::Plane {
+                    region,
+                    point,
+                    normal,
+                };
+                let tris = self
+                    .place_surface()
+                    .iter()
+                    .filter(|t| {
+                        let c = scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0);
+                        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+                        l.distance(c, false) <= 0.5 * h && dot(unit(n), normal).abs() > 0.95
+                    })
+                    .copied()
+                    .collect();
+                let mut p = patch_from(tris, big, Some(region));
+                p.normal = Some(unit(normal));
                 p
             }
         };
@@ -399,9 +577,72 @@ impl App {
         p
     }
 
-    /// The outward normal of a place, from its face on the part.
+    /// The patch under the pointer: kept while the pointer stays on the same face, so moving
+    /// over a big part does not search it again every frame.
+    fn hover_patch(&self, hit: &Hit, as_point: bool) -> (Place, Arc<Patch>) {
+        let d = &self.doc.design;
+        let Hit::Face {
+            point,
+            normal,
+            solid,
+            tri,
+        } = *hit
+        else {
+            let shown = self.shown_tris();
+            let place = place_of(hit, d, &shown, as_point);
+            let p = self.patch(&place);
+            return (place, p);
+        };
+        if as_point {
+            let place = place_of(hit, d, &[], true);
+            return (place, self.patch(&place));
+        }
+        let surface = self.surface_key();
+        if let Some(c) = self.study.hover_patch.borrow().as_ref() {
+            if c.surface == surface && c.solid == solid && c.ids.contains(&tri) {
+                return (c.place, c.patch.clone());
+            }
+        }
+        let big = d.size.iter().fold(1e-9f64, |m, v| m.max(*v));
+        let shown;
+        let (tris, angle, spread): (&[Tri], f64, f64) = match solid {
+            Some(s) => (d.solids[s].part.triangles(), 30.0, 180.0),
+            None => {
+                shown = self.shown_tris();
+                (&shown[..], 30.0, 30.0)
+            }
+        };
+        if tri >= tris.len() {
+            return (place_of(hit, d, tris, false), Arc::default());
+        }
+        let ids = self.adjacency(tris).patch(tris, tri, angle, spread);
+        let picked: Vec<Tri> = ids.iter().map(|&i| tris[i]).collect();
+        let place = match solid {
+            Some(s) => Place::Faces(Faces {
+                solid: s,
+                seed: point,
+                angle,
+                spread,
+            }),
+            None => plane_place(&picked, point, normal, cell(d)),
+        };
+        let patch = Arc::new(patch_from(picked, big, None));
+        *self.study.hover_patch.borrow_mut() = Some(HoverCache {
+            surface,
+            solid,
+            ids: ids.into_iter().collect(),
+            place,
+            patch: patch.clone(),
+        });
+        (place, patch)
+    }
+
+    /// The outward normal of a place: only faces have one (edges and points do not).
     fn place_normal(&self, place: &Place) -> Option<V> {
-        self.patch(place).normal
+        match place {
+            Place::Faces(_) | Place::Plane { .. } => self.patch(place).normal,
+            Place::Region(_) | Place::Edge { .. } => None,
+        }
     }
 
     /// The places a support or load acts on, as the form lists them.
@@ -467,6 +708,15 @@ impl App {
                 .tris
                 .iter()
                 .any(|t| topo_core::mesh::distance(y.seed, t) < 1e-7 * big),
+            (Place::Edge { a: p, b: q }, Place::Edge { a: r, b: t }) => {
+                let s = 1e-6 * big;
+                let near = |u: V, v: V| dot(sub(u, v), sub(u, v)).sqrt() <= s;
+                (near(*p, *r) && near(*q, *t)) || (near(*p, *t) && near(*q, *r))
+            }
+            (Place::Plane { region: x, .. }, Place::Plane { point, normal, .. }) => {
+                let n = self.place_normal(a).unwrap_or([0.0; 3]);
+                inside(x, *point, 1e-7 * big) && dot(n, unit(*normal)) > 0.99
+            }
             (Place::Region(x), Place::Region(y)) => {
                 let s = 1e-7 * big;
                 inside(x, region_centre(y), s)
@@ -529,7 +779,8 @@ impl App {
         } else {
             Arc::default()
         };
-        let edges = self.pick_edges();
+        let (edges, ends) = self.pick_edges();
+        let cover = self.pick_cover();
         let size = self.scene.size;
         let hit = pick::pick(
             &self.camera,
@@ -538,9 +789,18 @@ impl App {
             q,
             &self.doc.design,
             &shown,
+            &cover,
             &edges,
             filter,
-        );
+        )
+        .map(|h| match h {
+            // A picked piece of an edge stands for the whole straight edge.
+            Hit::Edge { a, b } => {
+                let (a, b) = whole_edge(&edges, &ends, a, b);
+                Hit::Edge { a, b }
+            }
+            other => other,
+        });
         self.study.hover = hit;
         if hit.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -560,13 +820,7 @@ impl App {
             }
             return;
         }
-        let shown = self.shown_tris();
-        let place = place_of(
-            &hit,
-            &self.doc.design,
-            &shown,
-            matches!(e, Editing::Mass(_)),
-        );
+        let (place, _) = self.hover_patch(&hit, matches!(e, Editing::Mass(_)));
         let mut places = self.places(e);
         let before = places.len();
         places.retain(|p| !self.same_place(p, &place));
@@ -668,12 +922,14 @@ impl App {
             let label = match p {
                 Place::Faces(f) if parts > 1 => format!("Face on part {}", f.solid + 1),
                 Place::Faces(_) => "Face".to_string(),
+                Place::Edge { .. } => "Edge".into(),
+                Place::Plane { .. } => "Face (drawn part)".into(),
                 Place::Region(r) => {
                     let thin = (0..3).filter(|&a| r.max[a] - r.min[a] < 1.5 * h).count();
                     match thin {
                         3 => "Point".into(),
                         2 => "Edge".into(),
-                        _ => "Face (drawn part)".into(),
+                        _ => "Box".into(),
                     }
                 }
             };
@@ -693,8 +949,14 @@ impl App {
             p.remove(k);
             self.set_places(e, p);
         }
+        let needs = self.doc.design.needs_picks();
         if places.is_empty() {
-            ui.label(RichText::new("Nothing picked yet: the box below is used.").color(ink.accent));
+            let text = if needs {
+                "Pick places: nothing is picked yet, and the study will not run until something is."
+            } else {
+                "Nothing picked yet: the box below is used."
+            };
+            ui.label(RichText::new(text).color(ink.accent));
         }
         self.dim_text(
             ui,
@@ -703,6 +965,10 @@ impl App {
                  Turn the view to reach any side."
             ),
         );
+        if needs {
+            // A modelled part is held and loaded only where it is picked.
+            return;
+        }
         let u = self.doc.design.units;
         let two_d = self.doc.design.two_d;
         egui::CollapsingHeader::new("Advanced: box region")
@@ -742,7 +1008,31 @@ impl App {
         let ink = self.ink();
         let u = self.doc.design.units;
         let two_d = self.doc.design.two_d;
-        let face = self.places(e).iter().find_map(|p| self.place_normal(p));
+        let places = self.places(e);
+        let normals: Vec<V> = places.iter().filter_map(|p| self.place_normal(p)).collect();
+        let face = normals.first().copied();
+        // Faces turned different ways cannot share one force square to them all.
+        let mixed = normals.iter().any(|n| dot(*n, normals[0]) < 0.999);
+        let area: f64 = places
+            .iter()
+            .filter(|p| self.place_normal(p).is_some())
+            .map(|p| {
+                self.patch(p)
+                    .tris
+                    .iter()
+                    .map(|t| {
+                        0.5 * dot(
+                            cross(sub(t[1], t[0]), sub(t[2], t[0])),
+                            cross(sub(t[1], t[0]), sub(t[2], t[0])),
+                        )
+                        .sqrt()
+                    })
+                    .sum::<f64>()
+            })
+            .sum();
+        let only_edges = !places.is_empty() && normals.is_empty();
+        let gravity = matches!(e, Editing::Gravity(_));
+        let mut to_pressure = None;
         let s = &mut self.study;
         let before = s.aim;
         egui::ComboBox::from_id_salt(("aim", e_key(e)))
@@ -764,8 +1054,33 @@ impl App {
                     ui.selectable_value(&mut s.out, false, "Into the face");
                     ui.selectable_value(&mut s.out, true, "Out of it");
                 });
-                if face.is_none() {
+                if only_edges {
+                    ui.label(
+                        RichText::new(
+                            "Only edges or points are picked, and they have no normal. Pick a \
+                             face, or choose Along a picked edge or Components.",
+                        )
+                        .color(ink.accent),
+                    );
+                } else if face.is_none() {
                     ui.label(RichText::new("Pick a face of the part.").color(ink.accent));
+                } else if mixed {
+                    ui.label(
+                        RichText::new(
+                            "The picked faces point different ways; this force is square to the \
+                             first one only. A pressure pushes square to each face.",
+                        )
+                        .color(ink.accent),
+                    );
+                    if area > 0.0
+                        && ui
+                            .button("Make it a pressure")
+                            .on_hover_text("The same total, square to every picked face")
+                            .clicked()
+                    {
+                        let sign = if s.out { -1.0 } else { 1.0 };
+                        to_pressure = Some(sign * s.magnitude / area);
+                    }
                 }
             }
             Aim::Edge | Aim::Face => {
@@ -780,7 +1095,7 @@ impl App {
                 if ui.selectable_label(s.aiming, text).clicked() {
                     s.aiming = !s.aiming;
                 }
-                if s.aim == Aim::Edge {
+                if s.aim == Aim::Edge && !gravity {
                     ui.horizontal(|ui| {
                         ui.label("Turned toward the face by");
                         ui.add(
@@ -794,10 +1109,19 @@ impl App {
             }
             Aim::Down | Aim::Components => {}
         }
+        if gravity {
+            s.tilt = 0.0;
+        }
         let aim = s.aim;
         let dir = direction(s, face);
         let mut reverse = false;
         let d = &mut self.doc.design;
+        if let (Some(p), Editing::Load(i)) = (to_pressure, e) {
+            if let Some(l) = d.loads.get_mut(i) {
+                l.kind = LoadKind::Pressure(p);
+            }
+            return;
+        }
         let Some(v) = (match e {
             Editing::Load(i) | Editing::Gravity(i) => match d.loads.get_mut(i).map(|l| &mut l.kind)
             {
@@ -1037,11 +1361,15 @@ impl App {
         let twist = theme::rgb(&t.accent);
         let weight = theme::rgb(&t.success);
         let mid: V = d.size.map(|v| v * 0.5);
+        let needs = d.needs_picks();
         let places_of = |picks: &[Place], faces: Option<Faces>, region: Region| -> Vec<Place> {
             if !picks.is_empty() {
                 picks.to_vec()
             } else if let Some(f) = faces {
                 vec![Place::Faces(f)]
+            } else if needs {
+                // Nothing is picked yet, and no box stands in for it.
+                vec![]
             } else {
                 vec![Place::Region(region)]
             }
@@ -1189,11 +1517,9 @@ impl App {
         let hot = theme::rgb(&t.accent);
         match self.study.hover {
             Some(h @ Hit::Face { .. }) => {
-                let shown = self.shown_tris();
                 let as_point = matches!(self.panel, Panel::Properties(Editing::Mass(_)));
                 let aiming = self.study.aiming;
-                let place = place_of(&h, d, &shown, as_point || aiming);
-                let p = self.patch(&place);
+                let (place, p) = self.hover_patch(&h, as_point || aiming);
                 outline(out, &place, &p, hot);
                 if let Hit::Face { point, normal, .. } = h {
                     arrow(out, point, add(point, scale(normal, 0.05 * big)), 1, hot);
@@ -1450,6 +1776,7 @@ mod tests {
             rect.center(),
             &d,
             &[],
+            &pick::cover(&d, &[]),
             &[],
             PickFilter::FACES,
         )
@@ -1485,29 +1812,164 @@ mod tests {
     }
 
     #[test]
-    fn edges_and_points_become_boxes_one_cell_thick() {
+    fn edges_stay_edges_and_points_become_boxes_one_cell_across() {
         let d = box_design([0.03; 3], [0.07; 3]);
         let h = 0.1 / 50.0;
-        let e = place_of(
-            &Hit::Edge {
-                a: [0.03, 0.07, 0.07],
-                b: [0.07, 0.07, 0.07],
-            },
-            &d,
-            &[],
-            false,
-        );
-        let Place::Region(r) = e else { panic!() };
-        assert!((r.max[0] - r.min[0] - (0.04 + h)).abs() < 1e-12);
-        assert!((r.max[1] - r.min[1] - h).abs() < 1e-12 && (r.max[2] - r.min[2] - h).abs() < 1e-12);
+        let (a, b) = ([0.03, 0.07, 0.07], [0.07, 0.07, 0.03]);
+        let e = place_of(&Hit::Edge { a, b }, &d, &[], false);
+        assert_eq!(e, Place::Edge { a, b });
         let hit = Hit::Face {
             point: [0.05, 0.07, 0.05],
             normal: [0.0, 1.0, 0.0],
             solid: Some(0),
+            tri: 0,
         };
         let Place::Region(r) = place_of(&hit, &d, &[], true) else {
             panic!("a point mass takes the point")
         };
         assert!((0..3).all(|a| (r.max[a] - r.min[a] - h).abs() < 1e-12));
+    }
+
+    #[test]
+    fn a_picked_piece_of_edge_grows_to_the_whole_straight_edge() {
+        // Pieces along x, then a turn up y at the end: the turn is not the same edge.
+        let p = |x: f64, y: f64| [x, y, 0.0];
+        let edges = vec![
+            [p(0.0, 0.0), p(0.1, 0.0)],
+            [p(0.2, 0.0), p(0.1, 0.0)],
+            [p(0.2, 0.0), p(0.3, 0.0)],
+            [p(0.3, 0.0), p(0.3, 0.1)],
+        ];
+        let ends = edge_ends(&edges);
+        let (a, b) = whole_edge(&edges, &ends, p(0.1, 0.0), p(0.2, 0.0));
+        assert_eq!((a, b), (p(0.0, 0.0), p(0.3, 0.0)));
+    }
+
+    #[test]
+    fn an_edge_points_the_same_way_from_either_end() {
+        let (a, b) = ([0.0, 0.0, 0.0], [0.1, -0.02, 0.0]);
+        let one = reference_of(&Hit::Edge { a, b }).unwrap();
+        let two = reference_of(&Hit::Edge { a: b, b: a }).unwrap();
+        assert!(dot(one, two) > 1.0 - 1e-12 && one[0] > 0.0);
+    }
+
+    #[test]
+    fn a_slanted_face_of_a_drawn_part_is_a_flat_patch() {
+        let d = box_design([0.03; 3], [0.07; 3]);
+        // Two triangles of a face at 45 degrees.
+        let shown = vec![
+            [[0.0, 0.0, 0.0], [0.1, 0.1, 0.0], [0.1, 0.1, 0.1]],
+            [[0.0, 0.0, 0.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.1]],
+        ];
+        let s = 0.5f64.sqrt();
+        let hit = Hit::Face {
+            point: [0.05, 0.05, 0.05],
+            normal: [s, -s, 0.0],
+            solid: None,
+            tri: 0,
+        };
+        let Place::Plane { normal, .. } = place_of(&hit, &d, &shown, false) else {
+            panic!("a flat patch")
+        };
+        assert!(dot(normal, [s, -s, 0.0]) > 0.999, "{normal:?}");
+    }
+
+    /// Hover cost on a dense part: a filleted block at the default resolution. Run with
+    /// `cargo test --release -p toposimlite hover_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn hover_cost_on_a_dense_part() {
+        use std::time::Instant;
+        use topo_core::cad::{
+            Constraint, EndCondition, Entity, Feature, Model, Node, Plane, Sketch,
+        };
+        let line = |a, b| Entity::Line {
+            a,
+            b,
+            construction: false,
+        };
+        let node = |f| Node {
+            name: "F".into(),
+            suppressed: false,
+            feature: f,
+        };
+        let m = Model {
+            features: vec![
+                node(Feature::Sketch(Sketch {
+                    plane: Plane::front(),
+                    on: "Front".into(),
+                    points: vec![[0.0, 0.0], [0.06, 0.0], [0.06, 0.04], [0.0, 0.04]],
+                    entities: vec![line(0, 1), line(1, 2), line(2, 3), line(3, 0)],
+                    constraints: Vec::<Constraint>::new(),
+                })),
+                node(Feature::Extrude {
+                    sketch: 0,
+                    depth: 0.02,
+                    end: EndCondition::Blind,
+                    reverse: false,
+                    draft_deg: 0.0,
+                    cut: false,
+                }),
+                node(Feature::Fillet {
+                    edges: vec![[0.06, 0.04, 0.01], [0.0, 0.04, 0.01], [0.03, 0.04, 0.02]],
+                    radius: 0.006,
+                }),
+            ],
+            ..Default::default()
+        };
+        let mut d = Design::empty();
+        topo_cad::apply(&mut d, &topo_cad::rebuild(&m));
+        let tris = d.solids[0].part.triangles().to_vec();
+        println!("triangles: {}", tris.len());
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let size = d.size.map(|v| v as f32);
+        let mut c = Camera::default();
+        c.look(0.6, 0.4);
+        let t = Instant::now();
+        let cover = pick::cover(&d, &[]);
+        let edges = topo_cad::mesh::sharp_edges(&tris);
+        let ends = edge_ends(&edges);
+        let adjacency = topo_core::mesh::Adjacency::new(&tris);
+        println!(
+            "once per part (cover, edges, ends, adjacency): {:?}",
+            t.elapsed()
+        );
+        let frames = 60;
+        let (mut pick_time, mut cached, mut old) = (0.0, 0.0, 0.0);
+        let mut ids: std::collections::HashSet<usize> = Default::default();
+        for k in 0..frames {
+            let at = rect.center() + Vec2::new(k as f32 * 2.0 - 60.0, 10.0);
+            let t = Instant::now();
+            let hit = pick::pick(&c, size, rect, at, &d, &[], &cover, &edges, PickFilter::ALL);
+            let hit = hit.map(|h| match h {
+                Hit::Edge { a, b } => {
+                    let (a, b) = whole_edge(&edges, &ends, a, b);
+                    Hit::Edge { a, b }
+                }
+                o => o,
+            });
+            pick_time += t.elapsed().as_secs_f64();
+            if let Some(Hit::Face { tri, point, .. }) = hit {
+                let t = Instant::now();
+                if !ids.contains(&tri) {
+                    ids = adjacency
+                        .patch(&tris, tri, 30.0, 180.0)
+                        .into_iter()
+                        .collect();
+                }
+                cached += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let _ = pick::cover(&d, &[]);
+                let _ = topo_core::mesh::patch(&tris, point, 30.0, 180.0);
+                old += t.elapsed().as_secs_f64();
+            }
+        }
+        let ms = |s: f64| 1e3 * s / frames as f64;
+        println!(
+            "per frame: pick {:.2} ms, hover patch kept {:.3} ms (before: cover + patch {:.2} ms)",
+            ms(pick_time),
+            ms(cached),
+            ms(old)
+        );
     }
 }

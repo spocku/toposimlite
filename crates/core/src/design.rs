@@ -180,12 +180,155 @@ pub struct Support {
     pub picks: Vec<Place>,
 }
 
-/// One place a support or load acts on, picked in the 3D view: a face of a part, or a small
-/// box (around a picked edge or point, or a face of a drawn part).
+/// One place a support or load acts on, picked in the 3D view: a face of a part, a picked
+/// edge, a flat patch of a drawn part, or a small box (around a picked point).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Place {
     Faces(Faces),
     Region(Region),
+    /// The points within about half a cell of the segment from `a` to `b`.
+    Edge {
+        a: [f64; 3],
+        b: [f64; 3],
+    },
+    /// The points inside `region` within about half a cell of the plane through `point`.
+    Plane {
+        region: Region,
+        point: [f64; 3],
+        normal: [f64; 3],
+    },
+}
+
+impl Place {
+    /// Every number in it, to check they are usable.
+    pub fn numbers(&self) -> Vec<f64> {
+        match self {
+            Place::Faces(f) => vec![f.seed[0], f.seed[1], f.seed[2], f.angle, f.spread],
+            Place::Region(r) => r.min.iter().chain(&r.max).copied().collect(),
+            Place::Edge { a, b } => a.iter().chain(b).copied().collect(),
+            Place::Plane {
+                region,
+                point,
+                normal,
+            } => region
+                .min
+                .iter()
+                .chain(&region.max)
+                .chain(point)
+                .chain(normal)
+                .copied()
+                .collect(),
+        }
+    }
+
+    /// Moves it by `d`.
+    pub fn shift(&mut self, d: [f64; 3]) {
+        let add = |p: &mut [f64; 3]| (0..3).for_each(|k| p[k] += d[k]);
+        match self {
+            Place::Faces(f) => add(&mut f.seed),
+            Place::Region(r) => {
+                add(&mut r.min);
+                add(&mut r.max);
+            }
+            Place::Edge { a, b } => {
+                add(a);
+                add(b);
+            }
+            Place::Plane { region, point, .. } => {
+                add(&mut region.min);
+                add(&mut region.max);
+                add(point);
+            }
+        }
+    }
+}
+
+/// How far a point is from a picked edge or flat patch; for picking grid and mesh points.
+#[derive(Clone, Copy, Debug)]
+pub enum Locus {
+    Segment([f64; 3], [f64; 3]),
+    Plane {
+        region: Region,
+        point: [f64; 3],
+        normal: [f64; 3],
+    },
+}
+
+impl Locus {
+    pub fn of(place: &Place) -> Option<Self> {
+        match *place {
+            Place::Edge { a, b } => Some(Locus::Segment(a, b)),
+            Place::Plane {
+                region,
+                point,
+                normal,
+            } => Some(Locus::Plane {
+                region,
+                point,
+                normal,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The box around it, `pad` wider on every side.
+    pub fn bounds(&self, pad: f64) -> Region {
+        let (lo, hi) = match self {
+            Locus::Segment(a, b) => (
+                std::array::from_fn(|k| a[k].min(b[k])),
+                std::array::from_fn(|k| a[k].max(b[k])),
+            ),
+            Locus::Plane { region, .. } => (
+                std::array::from_fn(|k| region.min[k].min(region.max[k])),
+                std::array::from_fn(|k| region.min[k].max(region.max[k])),
+            ),
+        };
+        Region {
+            min: lo.map(|v: f64| v - pad),
+            max: hi.map(|v: f64| v + pad),
+        }
+    }
+
+    /// The distance from `x`. `flat`: a plate, where depth does not count.
+    pub fn distance(&self, x: [f64; 3], flat: bool) -> f64 {
+        let keep = |v: [f64; 3]| if flat { [v[0], v[1], 0.0] } else { v };
+        let x = keep(x);
+        let sub = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { std::array::from_fn(|k| a[k] - b[k]) };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        match *self {
+            Locus::Segment(a, b) => {
+                let (a, b) = (keep(a), keep(b));
+                let ab = sub(b, a);
+                let l2 = dot(ab, ab);
+                let t = if l2 > 0.0 {
+                    (dot(sub(x, a), ab) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let q: [f64; 3] = std::array::from_fn(|k| a[k] + t * ab[k]);
+                dot(sub(x, q), sub(x, q)).sqrt()
+            }
+            Locus::Plane {
+                region,
+                point,
+                normal,
+            } => {
+                let n = keep(normal);
+                let l = dot(n, n).sqrt();
+                let across = if l > 0.0 {
+                    (dot(sub(x, keep(point)), n) / l).abs()
+                } else {
+                    0.0
+                };
+                // Outside the box counts too.
+                let r = Locus::Segment(region.min, region.max).bounds(0.0);
+                let out = (0..if flat { 2 } else { 3 })
+                    .map(|k| (r.min[k] - x[k]).max(x[k] - r.max[k]).max(0.0))
+                    .fold(0.0, f64::max);
+                across.max(out)
+            }
+        }
+    }
 }
 
 /// A face of an imported part, found from a picked point: every triangle reached from the one
@@ -355,8 +498,13 @@ pub enum BuildError {
     BadNumber(String),
     /// A loaded body that nothing holds.
     LooseBody(String),
+    /// A support (`true`) or load on a modelled part with nothing picked.
+    NothingPicked(bool, String),
     Problem(ProblemError),
 }
+
+/// Points of a support and the directions held at them.
+type Held = (Vec<(usize, f64)>, [bool; 3]);
 
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -376,6 +524,11 @@ impl fmt::Display for BuildError {
             Self::LooseBody(n) => write!(
                 f,
                 "Load \"{n}\" acts on a piece that is not fully held. Connect it or add supports."
+            ),
+            Self::NothingPicked(support, n) => write!(
+                f,
+                "{} \"{n}\" has no places picked.",
+                if *support { "Fixture" } else { "Load" }
             ),
             Self::Problem(e) => e.fmt(f),
         }
@@ -621,15 +774,23 @@ impl Design {
                 .iter()
                 .chain(&s.region.max)
                 .all(|v| v.is_finite())
+                || !s
+                    .picks
+                    .iter()
+                    .all(|q| q.numbers().iter().all(|v| v.is_finite()))
             {
                 return Err(BuildError::BadNumber(s.name.clone()));
+            }
+            if self.needs_picks() && s.picks.is_empty() && s.faces.is_none() {
+                return Err(BuildError::NothingPicked(true, s.name.clone()));
             }
             let nodes = self.nodes(&p, &s.faces, &s.region, &s.picks);
             if nodes.is_empty() {
                 return Err(BuildError::SupportMisses(s.name.clone()));
             }
-            let fix = match s.kind {
-                SupportKind::Fixed | SupportKind::Pin => s.fix,
+            // What each group of points holds: a roller holds each picked place's own normal.
+            let groups: Vec<Held> = match s.kind {
+                SupportKind::Fixed | SupportKind::Pin => vec![(nodes, s.fix)],
                 SupportKind::Roller => {
                     if !roller_noted {
                         roller_noted = true;
@@ -638,14 +799,23 @@ impl Design {
                                 .into(),
                         );
                     }
-                    let axis = self.face_axis(s);
-                    std::array::from_fn(|a| a == axis)
+                    let one = |axis: usize| std::array::from_fn(|a| a == axis);
+                    if s.picks.is_empty() {
+                        vec![(nodes, one(self.face_axis(s)))]
+                    } else {
+                        s.picks
+                            .iter()
+                            .map(|q| (self.place_nodes(&p, q), one(self.place_axis(q))))
+                            .collect()
+                    }
                 }
             };
-            for (n, _) in nodes {
-                for a in 0..3 {
-                    // A 2D slab stays free to thin out; only its middle plane is held in z.
-                    p.fixed[3 * n + a] |= fix[a] && !(self.two_d && a == 2);
+            for (nodes, fix) in groups {
+                for (n, _) in nodes {
+                    for a in 0..3 {
+                        // A 2D slab stays free to thin out; only its middle plane is held in z.
+                        p.fixed[3 * n + a] |= fix[a] && !(self.two_d && a == 2);
+                    }
                 }
             }
         }
@@ -678,7 +848,11 @@ impl Design {
                     v
                 }
             };
-            if !numbers.iter().all(|v| v.is_finite()) || l.case >= p.cases.len() {
+            let places_ok = l
+                .picks
+                .iter()
+                .all(|q| q.numbers().iter().all(|v| v.is_finite()));
+            if !numbers.iter().all(|v| v.is_finite()) || !places_ok || l.case >= p.cases.len() {
                 return Err(BuildError::BadNumber(l.name.clone()));
             }
             if let LoadKind::Gravity(v) = l.kind {
@@ -701,6 +875,9 @@ impl Design {
                     omega: rpm * std::f64::consts::TAU / 60.0,
                 });
                 continue;
+            }
+            if self.needs_picks() && l.picks.is_empty() && l.faces.is_none() {
+                return Err(BuildError::NothingPicked(false, l.name.clone()));
             }
             let nodes = self.nodes(&p, &l.faces, &l.region, &l.picks);
             if nodes.is_empty() {
@@ -804,11 +981,7 @@ impl Design {
         let mut at = std::collections::HashMap::new();
         let mut out: Vec<(usize, f64)> = vec![];
         for place in picks {
-            let found = match place {
-                Place::Faces(f) => self.pick_faces(p, f),
-                Place::Region(r) => self.pick(p, r),
-            };
-            for (n, w) in found {
+            for (n, w) in self.place_nodes(p, place) {
                 match at.get(&n) {
                     Some(&k) => {
                         let old: &mut (usize, f64) = &mut out[k];
@@ -824,71 +997,103 @@ impl Design {
         out
     }
 
+    /// A modelled part's supports and loads act only where they are picked: the old box
+    /// fallback would sit in the margin around it.
+    pub fn needs_picks(&self) -> bool {
+        self.cad.is_some()
+    }
+
+    /// Points of one picked place, each with its share.
+    fn place_nodes(&self, p: &Problem, place: &Place) -> Vec<(usize, f64)> {
+        match place {
+            Place::Faces(f) => self.pick_faces(p, f),
+            Place::Region(r) => self.pick(p, r),
+            Place::Edge { .. } | Place::Plane { .. } => match Locus::of(place) {
+                Some(l) => self.pick_near(p, &l),
+                None => vec![],
+            },
+        }
+    }
+
+    /// Points of the part within about half a cell of an edge or flat patch.
+    fn pick_near(&self, p: &Problem, l: &Locus) -> Vec<(usize, f64)> {
+        let g = &p.grid;
+        let reach = 0.75 * g.h;
+        let b = l.bounds(reach);
+        let flat = self.two_d;
+        self.pick(p, &b)
+            .into_iter()
+            .filter(|(n, _)| {
+                let x = g.node_ijk(*n).map(|v| v as f64 * g.h);
+                l.distance(x, flat) <= reach
+            })
+            .collect()
+    }
+
+    /// The axis a roller holds on one picked place: nearest the face's normal; for a box, its
+    /// thinnest direction; for an edge, the direction it runs along least.
+    fn place_axis(&self, place: &Place) -> usize {
+        let used = if self.two_d { 2 } else { 3 };
+        let biggest = |n: [f64; 3]| {
+            (0..used)
+                .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
+                .unwrap_or(0)
+        };
+        let thinnest = |lo: [f64; 3], hi: [f64; 3]| {
+            (0..used)
+                .min_by(|&a, &b| (hi[a] - lo[a]).abs().total_cmp(&(hi[b] - lo[b]).abs()))
+                .unwrap_or(0)
+        };
+        match place {
+            Place::Faces(f) => {
+                let n = self.faces_normal(f);
+                if n.iter().any(|v| v.abs() > 0.0) {
+                    biggest(n)
+                } else {
+                    0
+                }
+            }
+            Place::Plane { normal, .. } => biggest(*normal),
+            Place::Region(r) => thinnest(r.min, r.max),
+            Place::Edge { a, b } => thinnest(*a, *b),
+        }
+    }
+
+    /// The area-weighted normal of a picked face (not normalised).
+    fn faces_normal(&self, f: &Faces) -> [f64; 3] {
+        let mut n = [0.0f64; 3];
+        if let Some(solid) = self.solids.get(f.solid) {
+            let tris = solid.part.triangles();
+            for i in crate::mesh::patch(tris, f.seed, f.angle, f.spread) {
+                let [a, b, c] = tris[i];
+                let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                n[0] += u[1] * v[2] - u[2] * v[1];
+                n[1] += u[2] * v[0] - u[0] * v[2];
+                n[2] += u[0] * v[1] - u[1] * v[0];
+            }
+        }
+        n
+    }
+
     /// The box around a picked place, for drawing it.
     pub fn place_box(&self, p: &Place) -> Option<Region> {
         match p {
             Place::Faces(f) => self.faces_box(f),
             Place::Region(r) => Some(*r),
+            Place::Edge { .. } | Place::Plane { .. } => Locus::of(p).map(|l| l.bounds(0.0)),
         }
     }
 
-    /// The axis a roller holds: the one nearest the average normal of its face. For a picked
-    /// face that is the mean of the triangle normals; for a box, its thinnest direction.
+    /// The axis a roller without picked places holds: nearest the normal of its face, or
+    /// the thinnest direction of its box.
     fn face_axis(&self, s: &Support) -> usize {
-        let used = if self.two_d { 2 } else { 3 };
-        let mut n = [0.0f64; 3];
-        let faces: Vec<Faces> = if s.picks.is_empty() {
-            s.faces.into_iter().collect()
-        } else {
-            s.picks
-                .iter()
-                .filter_map(|p| match p {
-                    Place::Faces(f) => Some(*f),
-                    Place::Region(_) => None,
-                })
-                .collect()
-        };
-        for f in &faces {
-            if let Some(solid) = self.solids.get(f.solid) {
-                let tris = solid.part.triangles();
-                for i in crate::mesh::patch(tris, f.seed, f.angle, f.spread) {
-                    let [a, b, c] = tris[i];
-                    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-                    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-                    // Area-weighted, so the normal needs no normalising.
-                    for (k, w) in [
-                        u[1] * v[2] - u[2] * v[1],
-                        u[2] * v[0] - u[0] * v[2],
-                        u[0] * v[1] - u[1] * v[0],
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        n[k] += w;
-                    }
-                }
-                if n.iter().any(|v| v.abs() > 0.0) {
-                    return (0..used)
-                        .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
-                        .unwrap_or(0);
-                }
+        match &s.faces {
+            Some(f) if self.faces_normal(f).iter().any(|v| v.abs() > 0.0) => {
+                self.place_axis(&Place::Faces(*f))
             }
+            _ => self.place_axis(&Place::Region(s.region)),
         }
-        let r = s
-            .picks
-            .iter()
-            .find_map(|p| match p {
-                Place::Region(r) => Some(r),
-                Place::Faces(_) => None,
-            })
-            .unwrap_or(&s.region);
-        (0..used)
-            .min_by(|&a, &b| {
-                (r.max[a] - r.min[a])
-                    .abs()
-                    .total_cmp(&(r.max[b] - r.min[b]).abs())
-            })
-            .unwrap_or(0)
     }
 
     /// Points of the part within about a cell of a picked face, each with its share.
@@ -1768,6 +1973,129 @@ mod tests {
         assert!((0..g.nodes()).any(|n| g.node_ijk(n)[0] == 0 && p.fixed[3 * n]));
         let mid = g.node(10, 5, 2);
         assert!(!p.fixed[3 * mid]);
+    }
+
+    #[test]
+    fn a_diagonal_edge_picks_only_points_near_it() {
+        let mut d = block();
+        // Across the top face from corner to corner: its box is the whole top.
+        let (a, b) = ([0.0, 0.1, 0.0], [0.2, 0.1, 0.05]);
+        d.loads[0].picks = vec![Place::Edge { a, b }];
+        let built = d.build(LIMIT).unwrap();
+        let p = &built.problem;
+        let g = p.grid;
+        let on: Vec<usize> = (0..g.nodes())
+            .filter(|&n| p.cases[0].force[3 * n + 1] != 0.0)
+            .collect();
+        assert!(on.len() >= 20, "{}", on.len());
+        let along = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let l2: f64 = along.iter().map(|v| v * v).sum();
+        for &n in &on {
+            let x = g.node_ijk(n).map(|v| v as f64 * g.h);
+            let t = (0..3).map(|k| (x[k] - a[k]) * along[k]).sum::<f64>() / l2;
+            let q: [f64; 3] = std::array::from_fn(|k| a[k] + t.clamp(0.0, 1.0) * along[k]);
+            let dist = (0..3).map(|k| (x[k] - q[k]).powi(2)).sum::<f64>().sqrt();
+            assert!(dist <= 0.76 * g.h, "{x:?} is {dist} from the edge");
+        }
+        // The top face has (nx + 1) * (nz + 1) points; the edge takes a small share.
+        assert!(on.len() < (g.nx + 1) * (g.nz + 1) / 2, "{}", on.len());
+        close(total(p, 0), [0.0, -2500.0, 0.0], 1e-9);
+    }
+
+    #[test]
+    fn a_slanted_flat_patch_picks_only_points_on_it() {
+        let mut d = block();
+        // A plane through the block's corner edge at 45 degrees, inside its box.
+        let s = 0.5f64.sqrt();
+        d.loads[0].picks = vec![Place::Plane {
+            region: Region {
+                min: [0.15, 0.05, 0.0],
+                max: [0.2, 0.1, 0.05],
+            },
+            point: [0.2, 0.05, 0.0],
+            normal: [s, s, 0.0],
+        }];
+        let built = d.build(LIMIT).unwrap();
+        let p = &built.problem;
+        let g = p.grid;
+        for n in (0..g.nodes()).filter(|&n| p.cases[0].force[3 * n + 1] != 0.0) {
+            let x = g.node_ijk(n).map(|v| v as f64 * g.h);
+            let off = (x[0] - 0.2) * s + (x[1] - 0.05) * s;
+            assert!(off.abs() <= 0.76 * g.h, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn roller_on_two_faces_holds_each_face_normal() {
+        let mut d = block();
+        d.supports[0].kind = SupportKind::Roller;
+        d.supports[0].fix = [false; 3];
+        // The x = 0 wall and the y = 0 floor: x held on the wall, y on the floor.
+        let wall = Region {
+            min: [0.0, 0.02, 0.0],
+            max: [0.0, 0.08, 0.05],
+        };
+        let floor = Region {
+            min: [0.05, 0.0, 0.0],
+            max: [0.15, 0.0, 0.05],
+        };
+        d.supports[0].picks = vec![Place::Region(wall), Place::Region(floor)];
+        d.supports.push(Support {
+            name: "Pin".into(),
+            region: Region {
+                min: [0.2, 0.1, 0.0],
+                max: [0.2, 0.1, 0.05],
+            },
+            fix: [true; 3],
+            kind: SupportKind::Pin,
+            faces: None,
+            picks: vec![],
+        });
+        let b = d.build(LIMIT).unwrap();
+        let g = b.problem.grid;
+        let fixed =
+            |i: usize, j: usize, k: usize, a: usize| b.problem.fixed[3 * g.node(i, j, k) + a];
+        assert!(fixed(0, 5, 2, 0) && !fixed(0, 5, 2, 1));
+        assert!(fixed(10, 0, 2, 1) && !fixed(10, 0, 2, 0));
+    }
+
+    #[test]
+    fn picked_places_must_be_usable_numbers() {
+        let mut d = block();
+        d.supports[0].picks = vec![Place::Region(Region {
+            min: [f64::NAN, 0.0, 0.0],
+            max: [0.0, 0.1, 0.05],
+        })];
+        assert_eq!(
+            d.build(LIMIT).err(),
+            Some(BuildError::BadNumber(d.supports[0].name.clone()))
+        );
+        let mut d = block();
+        d.loads[0].picks = vec![Place::Edge {
+            a: [0.2, 0.0, 0.0],
+            b: [0.2, f64::INFINITY, 0.0],
+        }];
+        assert_eq!(
+            d.build(LIMIT).err(),
+            Some(BuildError::BadNumber(d.loads[0].name.clone()))
+        );
+    }
+
+    #[test]
+    fn a_modelled_part_needs_places_picked() {
+        let mut d = block();
+        d.cad = Some(crate::cad::Model::default());
+        let e = d.build(LIMIT).err().unwrap();
+        assert_eq!(
+            e.to_string(),
+            format!("Fixture \"{}\" has no places picked.", d.supports[0].name)
+        );
+        d.supports[0].picks = vec![Place::Region(d.supports[0].region)];
+        let e = d.build(LIMIT).err().unwrap();
+        assert_eq!(
+            e.to_string(),
+            format!("Load \"{}\" has no places picked.", d.loads[0].name)
+        );
     }
 
     #[test]
