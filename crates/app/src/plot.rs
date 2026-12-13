@@ -36,7 +36,8 @@ fn short(v: f64) -> String {
     }
 }
 
-pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
+/// A plot with a line across it at `cursor` along x (SI), such as the moment played back.
+pub fn plot_at(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2, cursor: Option<f64>) {
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let p = ui.painter_at(rect);
     let font = FontId::proportional(t.text_size * 0.85);
@@ -96,6 +97,13 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
         ink,
     );
     if !lo[0].is_finite() {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Waiting for the first points...",
+            font.clone(),
+            dim,
+        );
         return;
     }
     for a in 0..2 {
@@ -208,6 +216,15 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
             font.clone(),
             ink,
         );
+    }
+    if let Some(x) = cursor.filter(|_| !c.log[0]) {
+        let x = to([x / kx, lo[1]]).x;
+        if (area.left()..=area.right()).contains(&x) {
+            p.line_segment(
+                [Pos2::new(x, area.top()), Pos2::new(x, area.bottom())],
+                Stroke::new(1.5, color(&t.accent)),
+            );
+        }
     }
     for (name, q) in &marks {
         let at = to(*q);

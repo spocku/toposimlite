@@ -450,6 +450,33 @@ impl App {
 
     /// The results legend on the right: title, highest value, colour bar with seven labelled
     /// ticks, lowest value, and the yield strength when stress is shown.
+    /// A plotted value with its unit, as the legend writes it.
+    pub(crate) fn legend_value(&self, v: f64) -> String {
+        let u = self.doc.design.units;
+        match (self.legend_quantity(), self.scene.mode) {
+            (Some(q), _) => u.text(q, v),
+            (None, Mode::Strain) => format!("{:.4} %", v * 100.0),
+            _ => format!("{v:.2}"),
+        }
+    }
+
+    fn legend_quantity(&self) -> Option<Quantity> {
+        match (&self.scene.legend.title, self.scene.mode) {
+            (Some((_, q)), _) => Some(*q),
+            (None, Mode::VonMises | Mode::Principal | Mode::LoadPaths) => Some(Quantity::Stress),
+            (None, Mode::Displacement) => Some(Quantity::Length),
+            _ => None,
+        }
+    }
+
+    /// What the plot shows.
+    pub(crate) fn legend_name(&self) -> String {
+        match &self.scene.legend.title {
+            Some((n, _)) => n.clone(),
+            None => self.scene.mode.label().to_owned(),
+        }
+    }
+
     pub(crate) fn legend(&self, ui: &Ui, rect: Rect) {
         let l = &self.scene.legend;
         let t = self.theme();
@@ -457,7 +484,14 @@ impl App {
         let font = FontId::proportional(t.text_size * 0.9);
         let (text, dim) = (color(&t.text), color(&t.text_dim));
         if self.scene.bend_factor > 0.0 {
-            let m = format!("Deformation shown x{:.0}", self.scene.bend_factor);
+            let k = self.scene.bend_factor;
+            let m = if (k - 1.0).abs() < 1e-6 {
+                "Deformation shown at true size (x1)".to_owned()
+            } else if k < 10.0 {
+                format!("Deformation shown x{k:.1}")
+            } else {
+                format!("Deformation shown x{k:.0}")
+            };
             p.text(
                 rect.right_bottom() - Vec2::new(16.0, 12.0),
                 Align2::RIGHT_BOTTOM,
@@ -469,22 +503,9 @@ impl App {
         if !l.present || rect.height() < 240.0 {
             return;
         }
-        let u = self.doc.design.units;
-        let quantity = match (&l.title, self.scene.mode) {
-            (Some((_, q)), _) => Some(*q),
-            (None, Mode::VonMises | Mode::Principal | Mode::LoadPaths) => Some(Quantity::Stress),
-            (None, Mode::Displacement) => Some(Quantity::Length),
-            _ => None,
-        };
-        let show = |v: f64| match (quantity, self.scene.mode) {
-            (Some(q), _) => u.text(q, v),
-            (None, Mode::Strain) => format!("{:.4} %", v * 100.0),
-            _ => format!("{v:.2}"),
-        };
-        let name = match &l.title {
-            Some((n, _)) => n.clone(),
-            None => self.scene.mode.label().to_owned(),
-        };
+        let show = |v: f64| self.legend_value(v);
+        let quantity = self.legend_quantity();
+        let name = self.legend_name();
         let stops = t.result_stops();
         let bands = t.bands();
         let small = FontId::proportional(t.text_size * 0.8);

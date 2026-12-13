@@ -8,10 +8,12 @@ mod home;
 mod icons;
 mod import;
 mod layout;
+mod live;
 mod loads;
 mod modeling;
 mod panels;
 mod pick;
+mod player;
 mod plot;
 mod power;
 mod recent;
@@ -106,7 +108,8 @@ pub struct App {
     paused: bool,
     builder: Builder,
     scene: Arc<Scene>,
-    submitted: Option<(u64, u64, usize, bool, Options)>,
+    /// What the scene was last asked to show; the last is the playback time's bits.
+    submitted: Option<(u64, u64, usize, bool, Options, u64)>,
     serial: u64,
     gpu: GpuSlot,
     solver_name: String,
@@ -184,6 +187,20 @@ pub struct App {
     pub model_built: Option<Arc<topo_cad::Built>>,
     /// Rebuilds, selection, picks and the sketch editor of the 3D model.
     modeler: modeling::Modeler,
+    /// Playback of the shown test.
+    player: player::Player,
+    /// The test result the player was set up for.
+    player_for: u64,
+    /// "Animate" on a still result: when the swing started.
+    animate: Option<Instant>,
+    /// The deformation scale chosen.
+    deform: player::Deform,
+    /// The optimization graphs under the view were closed.
+    graphs_hidden: bool,
+    /// The drawn part's triangles for the probe, by scene version and share drawn.
+    probe_tris: Option<player::ProbeTris>,
+    /// A walk-through holds the probe here instead of the pointer.
+    probe_pin: Option<Pos2>,
 }
 
 fn main() -> eframe::Result {
@@ -345,6 +362,7 @@ impl App {
                 case: 0,
                 threshold: 0.5,
                 bend: 0.0,
+                times: None,
                 yield_strength: None,
                 paths: 60,
             },
@@ -411,6 +429,13 @@ impl App {
             view_rect: Rect::NOTHING,
             model_built: None,
             modeler,
+            player: Default::default(),
+            player_for: 0,
+            animate: None,
+            deform: player::Deform::Auto,
+            graphs_hidden: false,
+            probe_tris: None,
+            probe_pin: None,
         }
     }
 
@@ -1061,8 +1086,16 @@ impl App {
         if o.mode == Mode::Safety && o.yield_strength.is_none() {
             o.mode = Mode::Solid;
         }
+        o.times = self.deform.times();
         let key = match &latest {
-            Some((n, s, _, _)) => (self.doc.revision, *n, s.iteration, final_now.is_some(), *o),
+            Some((n, s, _, _)) => (
+                self.doc.revision,
+                *n,
+                s.iteration,
+                final_now.is_some(),
+                *o,
+                0,
+            ),
             None => {
                 let shown = Options {
                     mode: Mode::Solid,
@@ -1070,8 +1103,17 @@ impl App {
                     threshold: 0.5,
                     ..*o
                 };
-                (self.doc.revision, 0, 0, false, shown)
+                (self.doc.revision, 0, 0, false, shown, 0)
             }
+        };
+        let playing_at = if has_test {
+            self.bench
+                .outcome()
+                .and_then(|o| o.view.as_ref().map(|v| !v.frames.is_empty()))
+                .unwrap_or(false)
+                .then_some(self.player.t)
+        } else {
+            None
         };
         let key = match has_test {
             true => (
@@ -1083,19 +1125,20 @@ impl App {
                     mode: Mode::VonMises,
                     ..key.4
                 },
+                playing_at.map_or(0, f64::to_bits),
             ),
             false => key,
         };
         if self.submitted != Some(key) {
             let test_view = if has_test {
-                self.bench.outcome().and_then(|o| o.view.clone())
+                self.bench.outcome().filter(|o| o.view.is_some())
             } else {
                 None
             };
             self.submitted = Some(key);
             self.serial += 1;
             let (source, depth_scale) = match (test_view, latest) {
-                (Some(v), _) => (Source::Test(Arc::new(v), self.bench.layer), 1.0),
+                (Some(o), _) => (Source::Test(o, self.bench.layer), 1.0),
                 (None, latest) => match latest {
                     Some(_) if final_now.is_some() => (Source::Final(final_now.unwrap()), 1.0),
                     Some((_, snapshot, problem, k)) => (Source::Result { problem, snapshot }, k),
@@ -1144,6 +1187,7 @@ impl App {
                 source,
                 depth_scale,
                 options: key.4,
+                at: playing_at,
             });
         }
         self.scene = self.builder.latest.lock().unwrap().clone();
@@ -1242,6 +1286,7 @@ impl App {
                 xray: false,
                 section: self.section_on.then_some(self.section),
                 style: self.style,
+                deform: self.deform_shown(),
             };
             let draw = view::Draw::new(self.scene.clone(), &marks, &look);
             ui.painter()
@@ -1254,6 +1299,7 @@ impl App {
             }
             self.plane_labels(ui, rect);
             self.legend(ui, rect);
+            self.probe(ui, &resp, rect);
         }
         self.view_chrome(ui, rect);
     }
@@ -1595,7 +1641,7 @@ impl eframe::App for App {
                     self.sketch = s;
                 }
                 Tab::Model if self.modeler.editor.is_some() => self.sketch_view(ui),
-                Tab::Model => self.viewport(ui),
+                Tab::Model => self.results_center(ui),
                 Tab::Tests => self.tests_center(ui),
             });
         });
@@ -1628,6 +1674,7 @@ impl eframe::App for App {
             }
             self.theme_check = (Instant::now(), stamp);
         }
+        self.step_player(&ctx, dt);
         let finished = self.run_shots(&ctx, dt * 1e3, frame.info().cpu_usage.unwrap_or(0.0) * 1e3);
         self.follow();
         self.autosave();

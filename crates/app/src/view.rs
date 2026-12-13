@@ -17,6 +17,7 @@ struct View {
   neon: vec4<f32>,         // line colour, on
   style: vec4<f32>,        // bands (0 smooth), signed along the ramp, plain white faces
   warm: vec4<f32>,         // tension colour when not along the ramp
+  body: vec4<f32>,         // test machine colour, share of the deformation drawn
 }
 @group(0) @binding(0) var<uniform> u: View;
 fn ramp(t: f32) -> vec3<f32> {
@@ -35,8 +36,10 @@ fn signed_color(v: f32) -> vec3<f32> {       // -1 compression .. +1 tension
 }
 struct S { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>,
            @location(1) v: f32, @location(2) w: vec3<f32> }
-@vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) v: f32) -> S {
+@vertex fn vs(@location(0) p0: vec3<f32>, @location(1) n: vec3<f32>, @location(2) v: f32,
+              @location(3) off: vec3<f32>) -> S {
   var o: S;
+  let p = p0 + off * u.body.w;
   o.pos = u.m * vec4((p - u.center.xyz) * u.center.w, 1.0);
   o.n = n; o.v = v; o.w = p;
   return o;
@@ -48,7 +51,9 @@ struct S { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>,
   let key = max(dot(n, normalize(u.eye.xyz + vec3(0.3, 0.7, 0.2))), 0.0);
   let rim = pow(1.0 - max(dot(n, u.eye.xyz), 0.0), 3.0);
   var c = u.solid.rgb;
-  if (u.solid.w > 0.5) {
+  if (i.v < -5.0) {
+    c = u.body.rgb;
+  } else if (u.solid.w > 0.5) {
     if (u.cold.w > 0.5) { c = signed_color(i.v * 2.0 - 1.0); } else { c = ramp(i.v); }
   }
   if (u.style.z > 0.5 && u.solid.w < 0.5) {
@@ -203,6 +208,8 @@ pub struct Look<'a> {
     /// Axis and position in 0..1.
     pub section: Option<(usize, f32)>,
     pub style: Style,
+    /// Share of the scene's deformation drawn (1 normally; 0..1 while animating).
+    pub deform: f32,
 }
 
 struct Gpu {
@@ -236,9 +243,9 @@ pub fn install(rs: &egui_wgpu::RenderState) {
         source: wgpu::ShaderSource::Wgsl(SHADER.into()),
     });
     let mesh_layout = wgpu::VertexBufferLayout {
-        array_stride: 28,
+        array_stride: 40,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32],
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32x3],
     };
     let line_layout = wgpu::VertexBufferLayout {
         array_stride: 40,
@@ -323,8 +330,15 @@ pub fn edge_color(t: &Theme, style: Style) -> Option<[f32; 3]> {
     }
 }
 
+/// The test machine's steel: a neutral grey that stands apart from the results colours.
+pub fn body_color(t: &Theme) -> [f32; 3] {
+    let d = rgb(&t.text_dim);
+    let grey = (d[0] + d[1] + d[2]) / 3.0;
+    [grey * 0.82, grey * 0.85, grey * 0.9]
+}
+
 /// Floats in the shader's `View`.
-const UNIFORM: usize = 72;
+const UNIFORM: usize = 76;
 
 pub struct Draw {
     scene: Arc<Scene>,
@@ -375,6 +389,8 @@ impl Draw {
         u[66] = (look.style == Style::HiddenLines && t.neon.is_none()) as u8 as f32;
         // The tension end of a signed plot in theme colours, as in version 1.2.
         u[68..71].copy_from_slice(&rgb(&t.ramp[2]));
+        u[72..75].copy_from_slice(&body_color(t));
+        u[75] = look.deform;
         let from = |q: &Segment| [q[0], q[1], q[2], q[3], q[4], q[5], q[6], -1.0, 0.0, 0.0];
         let mut lines: Vec<[f32; 10]> = scene.segments.iter().map(from).collect();
         let edge_color = edge_color(t, look.style);
