@@ -150,11 +150,11 @@ const WALKS: [(&str, &[&str]); 15] = [
         &[
             "0-part",
             "6-aluminium",
-            "p-charpy-swing",
-            "p-charpy-broken",
             "p-tension-ramp",
             "p-optimize-live",
             "p-probe",
+            "p-charpy-swing",
+            "p-charpy-broken",
         ],
     ),
     ("window", &["w-main", "w-window", "w-panel", "w-docked"]),
