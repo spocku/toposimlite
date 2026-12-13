@@ -151,6 +151,8 @@ pub struct Scene {
     pub raw: Vec<f32>,
     /// Indices of the part; machine bodies come after them.
     pub part: usize,
+    /// The part's triangles in a grid, for the probe; only when `raw` has values.
+    pub probe: Option<Arc<crate::probe::Grid>>,
 }
 
 /// Highest values over the shown part, for one load case.
@@ -180,6 +182,7 @@ impl Scene {
             thin: None,
             raw: vec![],
             part: 0,
+            probe: None,
         }
     }
 }
@@ -367,6 +370,15 @@ pub fn build(job: &Job) -> Scene {
 }
 
 pub fn build_cached(job: &Job, cache: &mut Cache) -> Scene {
+    let mut scene = build_inner(job, cache);
+    if !scene.raw.is_empty() {
+        let grid = crate::probe::Grid::build(&scene.vertices, &scene.indices[..scene.part]);
+        scene.probe = Some(Arc::new(grid));
+    }
+    scene
+}
+
+fn build_inner(job: &Job, cache: &mut Cache) -> Scene {
     let version = job.serial;
     let o = &job.options;
     let (grid, density): (Grid, Vec<f32>) = match &job.source {
@@ -676,7 +688,13 @@ struct Moment {
     values: Vec<f64>,
     alive: Option<Arc<Vec<bool>>>,
     poses: Vec<[f64; 12]>,
+    /// Whether `values` belong to this moment. When not, they are the end of the run's,
+    /// shown only as such.
+    own: bool,
 }
+
+/// What the legend says after the layer's name when the colours are the end of the run's.
+pub const END_OF_RUN: &str = " (end of run)";
 
 fn moment(v: &topo_tests::View, layer: usize, at: Option<f64>) -> Moment {
     use crate::player::{lerp, lerp_pose, locate};
@@ -691,8 +709,10 @@ fn moment(v: &topo_tests::View, layer: usize, at: Option<f64>) -> Moment {
             values: finals.clone(),
             alive: last.and_then(|f| f.alive.clone()),
             poses: last.map_or_else(rest, |f| f.poses.clone()),
+            own: true,
         };
     };
+    let at_end = t >= frames[frames.len() - 1].t;
     let (i, j, f) = locate(frames, t);
     let (a, b) = (&frames[i], &frames[j]);
     let poses: Vec<[f64; 12]> = (0..v.bodies.len())
@@ -704,7 +724,8 @@ fn moment(v: &topo_tests::View, layer: usize, at: Option<f64>) -> Moment {
         .collect();
     if v.timeline == Timeline::Ramp {
         let s = t.clamp(0.0, 1.0);
-        let values = if layer == 0 && v.linear_layer {
+        let linear = layer == 0 && v.linear_layer;
+        let values = if linear {
             finals.iter().map(|x| x * s).collect()
         } else {
             finals.clone()
@@ -714,6 +735,7 @@ fn moment(v: &topo_tests::View, layer: usize, at: Option<f64>) -> Moment {
             values,
             alive: None,
             poses,
+            own: linear || at_end || s >= 1.0,
         };
     }
     let displacement = if a.displacement.is_empty() {
@@ -721,14 +743,15 @@ fn moment(v: &topo_tests::View, layer: usize, at: Option<f64>) -> Moment {
     } else {
         lerp(&a.displacement, &b.displacement, f)
     };
-    let values = match (layer, &a.values, &b.values) {
-        (0, Some(x), Some(y)) => lerp(x, y, f),
-        (0, Some(x), None) => x.clone(),
-        _ => finals.clone(),
+    let (values, own) = match (layer, &a.values, &b.values) {
+        (0, Some(x), Some(y)) => (lerp(x, y, f), true),
+        (0, Some(x), None) if f <= 0.0 => (x.clone(), true),
+        _ => (finals.clone(), at_end),
     };
     Moment {
         displacement,
         values,
+        own,
         // The crack opens at the frame it opened in.
         alive: if f >= 1.0 {
             b.alive.clone()
@@ -766,6 +789,13 @@ fn build_test(job: &Job, o: &Arc<topo_tests::Outcome>, layer: usize, cache: &mut
     );
     scene.legend.title = Some((l.name.clone(), l.quantity));
     let now = moment(v, layer, job.at);
+    if !now.own {
+        // Colours from the end of the run on an earlier moment: say so, and keep the probe
+        // from reading them as this moment's values.
+        if let Some(t) = &mut scene.legend.title {
+            t.0.push_str(END_OF_RUN);
+        }
+    }
     let top = (0..m.corners)
         .map(|n| {
             (0..3)
@@ -805,7 +835,7 @@ fn build_test(job: &Job, o: &Arc<topo_tests::Outcome>, layer: usize, cache: &mut
             vertex(*p, *n, t, off)
         })
         .collect();
-    scene.raw = raw;
+    scene.raw = if now.own { raw } else { vec![] };
     scene.indices = shown.surface.triangles.iter().flatten().copied().collect();
     scene.part = scene.indices.len();
     // The machine: on a load ramp its movement is drawn at the part's scale, so grips stay on
@@ -1033,6 +1063,10 @@ mod tests {
 
     /// Two tetrahedra, one body, and frames: a run in time that breaks, or a load ramp.
     fn played(timeline: topo_tests::Timeline) -> Arc<topo_tests::Outcome> {
+        played_with(timeline, true)
+    }
+
+    fn played_with(timeline: topo_tests::Timeline, linear: bool) -> Arc<topo_tests::Outcome> {
         use topo_solver::tet::{fem::Model, mesh::TetMesh};
         use topo_tests::{Body, Frame, Layer, View, REST};
         let points = vec![
@@ -1110,7 +1144,7 @@ mod tests {
             }]),
             frames: Arc::new(frames),
             timeline,
-            linear_layer: true,
+            linear_layer: linear,
         });
         Arc::new(o)
     }
@@ -1148,6 +1182,31 @@ mod tests {
         assert_eq!(cache.alive.len(), 1);
         // The probe's values follow the drawn surface.
         assert_eq!(end.raw.len(), end.surface.points.len());
+    }
+
+    #[test]
+    fn end_of_run_colours_are_labelled_and_not_probed() {
+        let title = |s: &Scene| s.legend.title.as_ref().unwrap().0.clone();
+        // A load ramp whose layer does not grow with the load (plastic stress, safety).
+        let o = played_with(topo_tests::Timeline::Ramp, false);
+        let mut cache = Cache::default();
+        let half = build_cached(&test_job(&o, Some(0.5)), &mut cache);
+        assert_eq!(title(&half), format!("Stress{END_OF_RUN}"));
+        assert!(half.raw.is_empty(), "no probe on end values at half load");
+        let end = build_cached(&test_job(&o, Some(1.0)), &mut cache);
+        assert_eq!(title(&end), "Stress");
+        assert!(!end.raw.is_empty());
+        // A linear layer is this moment's own.
+        let o = played(topo_tests::Timeline::Ramp);
+        let half = build_cached(&test_job(&o, Some(0.5)), &mut cache);
+        assert_eq!(title(&half), "Stress");
+        assert!(!half.raw.is_empty());
+        // A run in time without values per frame: only its end is its own.
+        let o = played(topo_tests::Timeline::Time);
+        let mid = build_cached(&test_job(&o, Some(0.5)), &mut cache);
+        assert!(title(&mid).ends_with(END_OF_RUN) && mid.raw.is_empty());
+        let end = build_cached(&test_job(&o, Some(1.0)), &mut cache);
+        assert_eq!(title(&end), "Stress");
     }
 
     #[test]
@@ -1189,6 +1248,67 @@ mod tests {
             assert_eq!(s.segments.is_empty(), mode != Mode::LoadPaths);
             assert_eq!(s.revision, 7);
         }
+    }
+
+    #[test]
+    fn probe_grid_matches_a_full_scan_on_a_result() {
+        let s = build(&result(Mode::VonMises));
+        let g = s.probe.as_ref().expect("a plotted result has a probe grid");
+        let tris: Vec<[[f64; 3]; 3]> = (0..s.part / 3).map(|i| g.tri(i)).collect();
+        let c = s.size.map(|v| v as f64 / 2.0);
+        let mut met = 0;
+        for k in 0..300 {
+            let a = k as f64 * 0.917;
+            let from = [
+                c[0] + 0.4 * a.cos(),
+                c[1] + 0.3 * (1.7 * a).sin(),
+                c[2] + 0.4 * a.sin(),
+            ];
+            // Aim at a vertex of the part, as the walk's probe does.
+            let v = s.vertices[(k * 7919) % s.surface.points.len()];
+            let to = [v[0] as f64, v[1] as f64, v[2] as f64];
+            let d = crate::pick::unit(crate::pick::sub(to, from));
+            let want = crate::pick::hit_tri(&tris, from, d).map(|h| h.0);
+            let got = g
+                .hit(from, d)
+                .map(|(t, _)| [from[0] + d[0] * t, from[1] + d[1] * t, from[2] + d[2] * t]);
+            match (want, got) {
+                (Some(p), Some(q)) => {
+                    let e = crate::pick::sub(p, q);
+                    assert!(crate::pick::dot(e, e).sqrt() < 1e-6, "ray {k}");
+                    met += 1;
+                }
+                (None, None) => {}
+                (w, g) => panic!("ray {k}: scan {w:?}, grid {g:?}"),
+            }
+        }
+        assert!(met > 250, "{met}");
+    }
+
+    #[test]
+    fn probe_finds_the_pinned_peak() {
+        use eframe::egui::{Pos2, Rect};
+        let mut j = result(Mode::VonMises);
+        j.options.bend = 0.0;
+        let s = build(&j);
+        let g = s.probe.as_ref().unwrap();
+        let tris: Vec<[[f64; 3]; 3]> = (0..s.part / 3).map(|i| g.tri(i)).collect();
+        let rect = Rect::from_min_max(Pos2::new(334.0, 145.8), Pos2::new(780.5, 523.8));
+        let cam = crate::view::Camera::default();
+        let i = (0..s.raw.len())
+            .max_by(|&a, &b| s.raw[a].total_cmp(&s.raw[b]))
+            .unwrap();
+        let v = s.vertices[i];
+        let p = [v[0] as f64, v[1] as f64, v[2] as f64];
+        let at = crate::pick::project(&cam, s.size, rect, p).unwrap();
+        let (o, d) = crate::pick::ray(&cam, s.size, rect, at);
+        let scan = crate::pick::hit_tri(&tris, o, d);
+        let grid = g.hit(o, d);
+        assert_eq!(
+            scan.is_some(),
+            grid.is_some(),
+            "scan {scan:?} grid {grid:?} at {p:?}"
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod pick;
 mod player;
 mod plot;
 mod power;
+mod probe;
 mod recent;
 mod scene;
 mod shell;
@@ -197,8 +198,10 @@ pub struct App {
     deform: player::Deform,
     /// The optimization graphs under the view were closed.
     graphs_hidden: bool,
-    /// The drawn part's triangles for the probe, by scene version and share drawn.
-    probe_tris: Option<player::ProbeTris>,
+    /// Bending shown for a test's playback, or for Animate and a chosen scale on a still
+    /// result, without turning on the user's Deformed toggle.
+    test_bend: bool,
+    still_bend: bool,
     /// A walk-through holds the probe here instead of the pointer.
     probe_pin: Option<Pos2>,
 }
@@ -434,7 +437,8 @@ impl App {
             animate: None,
             deform: player::Deform::Auto,
             graphs_hidden: false,
-            probe_tris: None,
+            test_bend: false,
+            still_bend: false,
             probe_pin: None,
         }
     }
@@ -683,7 +687,7 @@ impl App {
             Action::Tests => self.tab == Tab::Tests,
             Action::XRay => self.style == view::Style::Wireframe,
             Action::Section => self.section_on,
-            Action::Bend => self.options.bend > 0.0,
+            Action::Bend => self.options.bend > 0.0 || self.local_bend(),
             Action::Grid => self.marks,
             Action::Effects => self.effects,
             Action::LowPower => self.power.low,
@@ -826,7 +830,12 @@ impl App {
             }
             Action::Section => self.section_on = !self.section_on,
             Action::Bend => {
-                self.options.bend = if self.options.bend > 0.0 { 0.0 } else { 0.08 };
+                if self.is_on(Action::Bend) {
+                    self.options.bend = 0.0;
+                    self.set_local_bend(false);
+                } else {
+                    self.options.bend = 0.08;
+                }
             }
             Action::Grid => self.marks = !self.marks,
             Action::NextTheme => self.set_theme(ctx, (self.theme_index + 1) % self.themes.len()),
@@ -987,6 +996,8 @@ impl App {
             self.paused = false;
             self.options.mode = Mode::Solid;
             self.options.bend = 0.0;
+            self.still_bend = false;
+            self.animate = None;
             self.say(
                 Level::Info,
                 "The design changed, so the old results were cleared.",
@@ -1075,6 +1086,11 @@ impl App {
                 r.depth_scale,
             ))
         });
+        let local = if has_test {
+            self.test_bend
+        } else {
+            self.still_bend
+        };
         let o = &mut self.options;
         o.yield_strength = self
             .doc
@@ -1087,13 +1103,18 @@ impl App {
             o.mode = Mode::Solid;
         }
         o.times = self.deform.times();
+        // The user's toggle, or the playback's own bending.
+        let o = Options {
+            bend: if o.bend > 0.0 || !local { o.bend } else { 0.08 },
+            ..*o
+        };
         let key = match &latest {
             Some((n, s, _, _)) => (
                 self.doc.revision,
                 *n,
                 s.iteration,
                 final_now.is_some(),
-                *o,
+                o,
                 0,
             ),
             None => {
@@ -1101,7 +1122,7 @@ impl App {
                     mode: Mode::Solid,
                     bend: 0.0,
                     threshold: 0.5,
-                    ..*o
+                    ..o
                 };
                 (self.doc.revision, 0, 0, false, shown, 0)
             }

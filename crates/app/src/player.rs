@@ -92,6 +92,7 @@ pub fn locate(frames: &[Frame], t: f64) -> (usize, usize, f64) {
 }
 
 pub fn lerp(a: &[f64], b: &[f64], f: f64) -> Vec<f64> {
+    debug_assert_eq!(a.len(), b.len(), "frames of one run have one layout");
     if b.len() != a.len() || f <= 0.0 {
         return a.to_vec();
     }
@@ -239,10 +240,24 @@ pub enum Bar {
 
 const BAR: f32 = 38.0;
 
-/// The drawn part's triangles, by scene version and share of the deformation drawn.
-pub type ProbeTris = ((u64, u32), Arc<Vec<topo_core::mesh::Tri>>);
-
 impl App {
+    /// The playback's own bending, for the tab shown.
+    pub(crate) fn local_bend(&self) -> bool {
+        if self.tab == Tab::Tests {
+            self.test_bend
+        } else {
+            self.still_bend
+        }
+    }
+
+    pub(crate) fn set_local_bend(&mut self, on: bool) {
+        if self.tab == Tab::Tests {
+            self.test_bend = on;
+        } else {
+            self.still_bend = on;
+        }
+    }
+
     /// Share of the deformation drawn this frame.
     pub(crate) fn deform_shown(&self) -> f32 {
         self.animate
@@ -269,9 +284,7 @@ impl App {
                 self.player.playing = true;
                 self.animate = None;
                 // Something should be seen moving: a load ramp needs its bending on.
-                if self.options.bend <= 0.0 {
-                    self.options.bend = 0.08;
-                }
+                self.test_bend = true;
             }
             if self.player.playing {
                 self.player.step(dt.min(0.1) as f64, sp);
@@ -408,8 +421,8 @@ impl App {
                 self.deform = Deform::Custom(k);
             }
         }
-        if self.deform != before && self.deform != Deform::Auto && self.options.bend <= 0.0 {
-            self.options.bend = 0.08;
+        if self.deform != before && self.deform != Deform::Auto {
+            self.set_local_bend(true);
         }
     }
 
@@ -423,8 +436,8 @@ impl App {
                 .on_hover_text("Grow the deformation from nothing to full and back, over and over");
             if r.clicked() {
                 self.animate = if on { None } else { Some(Instant::now()) };
-                if !on && self.options.bend <= 0.0 {
-                    self.options.bend = 0.08;
+                if !on {
+                    self.set_local_bend(true);
                 }
             }
             ui.separator();
@@ -545,32 +558,17 @@ impl App {
         {
             return;
         }
-        let deform = self.deform_shown();
-        let key = (sc.version, deform.to_bits());
-        let tris = match &self.probe_tris {
-            Some((k, t)) if *k == key => t.clone(),
-            _ => {
-                let place = |i: u32| -> [f64; 3] {
-                    let v = &sc.vertices[i as usize];
-                    std::array::from_fn(|a| (v[a] + v[7 + a] * deform) as f64)
-                };
-                let t: Arc<Vec<topo_core::mesh::Tri>> = Arc::new(
-                    sc.indices[..sc.part]
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|c| [place(c[0]), place(c[1]), place(c[2])])
-                        .collect(),
-                );
-                self.probe_tris = Some((key, t.clone()));
-                t
-            }
+        // The grid comes with the scene, built on the builder thread.
+        let Some(grid) = sc.probe.clone() else {
+            return;
         };
         let (origin, dir) = crate::pick::ray(&self.camera, sc.size, rect, at);
         let section = self.section_on.then_some(self.section);
-        let Some((hit, _, i)) = crate::pick::hit_tri(&tris, origin, dir) else {
+        let Some((d, i)) = grid.hit(origin, dir) else {
             return;
         };
+        let hit: [f64; 3] = std::array::from_fn(|a| origin[a] + dir[a] * d);
+        let tri = grid.tri(i);
         if let Some((axis, s)) = section {
             if hit[axis] as f32 > s * sc.size[axis] {
                 return;
@@ -581,7 +579,7 @@ impl App {
         let near = (0..3)
             .min_by(|&a, &b| {
                 let d = |k: usize| {
-                    let p = tris[i][k];
+                    let p = tri[k];
                     (0..3).map(|j| (p[j] - hit[j]).powi(2)).sum::<f64>()
                 };
                 d(a).total_cmp(&d(b))

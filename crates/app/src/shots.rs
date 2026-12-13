@@ -282,7 +282,22 @@ impl App {
         };
         let v = sc.vertices[i];
         let p = [0, 1, 2].map(|a| (v[a] + v[7 + a]) as f64);
-        self.probe_pin = crate::pick::project(&self.camera, sc.size, self.view_rect, p);
+        let (rect, size) = (self.view_rect, sc.size);
+        let Some(at) = crate::pick::project(&self.camera, size, rect, p) else {
+            return;
+        };
+        // The peak often sits on the outline, where a ray can just miss: step in a little.
+        let meets = |q: Pos2| {
+            let (o, d) = crate::pick::ray(&self.camera, size, rect, q);
+            sc.probe.as_ref().is_some_and(|g| g.hit(o, d).is_some())
+        };
+        let near = (0..6).flat_map(|r| {
+            (0..8).map(move |k| {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                at + egui::Vec2::new(a.cos(), a.sin()) * (2.0 * r as f32)
+            })
+        });
+        self.probe_pin = near.into_iter().find(|q| meets(*q)).or(Some(at));
     }
 
     fn start_named_test(&mut self, ctx: &egui::Context, id: &str) {
