@@ -20,7 +20,7 @@ Needs Windows 10 or 11. A dedicated graphics card is fastest (tested on an NVIDI
 
 - Draw in 2D and extrude, or work on a plate; holes and must-stay regions; materials with their sources
 - Import STL and OBJ parts as the solid, a must-stay region or a hole; put supports and loads on their curved faces
-- Supports, forces, pressure, torque, gravity, spin; several load cases
+- Supports (fixed, roller, pin), forces, pressure, torque, point masses, gravity, spin; several load cases. Faces, edges and points are picked on the part in the 3D view from any side; a force points normal to its face, along a picked edge or face normal, or by components
 - Stress, strain, deflection, safety factor and load paths, live on the graphics card
 - Topology optimization: stiffest or lightest, stress limits, bone-like infill, printing without supports, with an honest converged / stopped / impossible verdict
 - Verify: the smooth final shape analysed on a curved tetrahedral mesh with an error estimate
@@ -33,7 +33,6 @@ Results are study-grade estimates. They are not certification for safety-critica
 
 ## Not done yet
 
-- Faces of imported parts are picked from the front only
 - Drawings dimension round holes and overall sizes only; the section shows the cut face, not the edges behind it
 - Anisotropic materials (printed PLA, bone), self-contact while crushing
 

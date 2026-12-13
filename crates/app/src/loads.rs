@@ -1,5 +1,6 @@
 //! Fixtures and loads on the part in the 3D view: picking faces, edges and points from any
 //! side, the Properties forms with a direction for each load, and the marks that show them.
+use crate::icons::Icon;
 use crate::panels::{any, number};
 use crate::pick::{self, add, cross, dot, scale, sub, unit, Hit, PickFilter, V};
 use crate::shell::{Editing, Panel};
@@ -79,7 +80,11 @@ pub struct Study {
     /// The parts' sharp edges, by the parts' triangle addresses.
     edges: RefCell<Option<EdgeCache>>,
     patches: RefCell<HashMap<[u64; 8], Arc<Patch>>>,
+    /// The part's centre of mass and box, by the parts' addresses.
+    mass: RefCell<Option<MassCache>>,
 }
+
+type MassCache = ((usize, usize), (V, [V; 2]));
 
 /// The direction a load points along, or `None` when it is typed as components or its face
 /// or edge is not picked yet. `face` is the first picked face's outward normal.
@@ -331,11 +336,12 @@ impl App {
         e
     }
 
-    /// What a place looks like on the part (kept until the part changes).
+    /// What a place looks like on the part (kept until the part changes; only found again
+    /// when it is not kept).
     fn patch(&self, place: &Place) -> Arc<Patch> {
         let d = &self.doc.design;
         let big = d.size.iter().fold(1e-9f64, |m, v| m.max(*v));
-        let (key, make): ([u64; 8], Box<dyn Fn() -> Patch>) = match *place {
+        let key = match *place {
             Place::Faces(f) => {
                 let Some(s) = d.solids.get(f.solid) else {
                     return Arc::default();
@@ -345,44 +351,46 @@ impl App {
                 k[5] = tris.as_ptr() as u64;
                 k[6] = tris.len() as u64;
                 k[7] = 1;
-                let tris = tris.to_vec();
-                (
-                    k,
-                    Box::new(move || {
-                        let ids = topo_core::mesh::patch(&tris, f.seed, f.angle, f.spread);
-                        patch_from(ids.iter().map(|&i| tris[i]).collect(), big, None)
-                    }),
-                )
+                k
             }
             Place::Region(r) => {
-                let surface = self.place_surface();
                 let mut k = key_of(&[r.min[0], r.min[1], r.min[2], r.max[0], r.max[1], r.max[2]]);
-                k[6] = Arc::as_ptr(&self.scene.surface) as u64 ^ d.solids.len() as u64;
-                k[7] = 2;
-                let slack = 1e-6 * big;
-                (
-                    k,
-                    Box::new(move || {
-                        let tris = surface
-                            .iter()
-                            .filter(|t| {
-                                let c = scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0);
-                                inside(&r, c, slack)
-                            })
-                            .copied()
-                            .collect();
-                        let mut p = patch_from(tris, big, Some(r));
-                        p.outline.clear();
-                        p.centre = region_centre(&r);
-                        p
-                    }),
-                )
+                let first = d
+                    .solids
+                    .first()
+                    .map_or(0, |s| s.part.triangles().as_ptr() as u64);
+                k[6] = Arc::as_ptr(&self.scene.surface) as u64 ^ first.rotate_left(17);
+                k[7] = 2 + d.solids.len() as u64;
+                k
             }
         };
         if let Some(p) = self.study.patches.borrow().get(&key) {
             return p.clone();
         }
-        let p = Arc::new(make());
+        let made = match *place {
+            Place::Faces(f) => {
+                let tris = d.solids[f.solid].part.triangles();
+                let ids = topo_core::mesh::patch(tris, f.seed, f.angle, f.spread);
+                patch_from(ids.iter().map(|&i| tris[i]).collect(), big, None)
+            }
+            Place::Region(r) => {
+                let slack = 1e-6 * big;
+                let tris = self
+                    .place_surface()
+                    .iter()
+                    .filter(|t| {
+                        let c = scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0);
+                        inside(&r, c, slack)
+                    })
+                    .copied()
+                    .collect();
+                let mut p = patch_from(tris, big, Some(r));
+                p.outline.clear();
+                p.centre = region_centre(&r);
+                p
+            }
+        };
+        let p = Arc::new(made);
         let mut c = self.study.patches.borrow_mut();
         if c.len() > 256 {
             c.clear();
@@ -496,15 +504,19 @@ impl App {
     /// Hover and clicks on the part while a fixture or load form is open.
     pub fn study_pointer(&mut self, ui: &Ui, resp: &egui::Response, rect: Rect) {
         self.study.hover = None;
-        let Panel::Properties(e) = self.panel else {
-            return;
+        let e = match self.panel {
+            Panel::Properties(
+                e @ (Editing::Fixture(_)
+                | Editing::Load(_)
+                | Editing::Gravity(_)
+                | Editing::Mass(_)),
+            ) => e,
+            _ => {
+                // The form closed: the next one starts afresh, even on the same item.
+                self.study.open = None;
+                return;
+            }
         };
-        if !matches!(
-            e,
-            Editing::Fixture(_) | Editing::Load(_) | Editing::Gravity(_) | Editing::Mass(_)
-        ) {
-            return;
-        }
         let filter = self.study_filter(e);
         if filter == PickFilter::NONE {
             return;
@@ -565,7 +577,7 @@ impl App {
     }
 
     /// Sets the form's state when a different fixture or load opens.
-    fn study_open(&mut self, e: Editing) {
+    pub(crate) fn study_open(&mut self, e: Editing) {
         if self.study.open == Some(e) {
             return;
         }
@@ -666,11 +678,11 @@ impl App {
                 }
             };
             ui.horizontal(|ui| {
-                if ui
-                    .small_button("✕")
-                    .on_hover_text("Take this off the list")
-                    .clicked()
-                {
+                let size = egui::vec2(22.0, 20.0);
+                let gone =
+                    crate::shell::icon_button(ui, ink, Icon::Cancel, None, size, false, true)
+                        .on_hover_text("Take this off the list");
+                if gone.clicked() {
                     remove = Some(k);
                 }
                 ui.label(format!("{}. {label}", k + 1));
@@ -824,7 +836,7 @@ impl App {
                 *v = w;
             }
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Reverse")
                 .on_hover_text("Point the other way")
@@ -1063,7 +1075,7 @@ impl App {
                 outline(out, &place, &p, fixture);
                 for (at, n) in p.samples.iter().take(16) {
                     let n = outward(&p, *at, *n);
-                    ground(out, *at, n, 0.028 * big, s.kind, fixture);
+                    ground(out, *at, n, 0.04 * big, s.kind, fixture);
                 }
             }
         }
@@ -1071,10 +1083,30 @@ impl App {
             match l.kind {
                 LoadKind::Gravity(g) => {
                     if dot(g, g) > 0.0 {
-                        let c = self.centre_of_mass();
+                        // Outside the part on the side it is pulled from, pointing at the
+                        // centre of mass, so it shows from any usual view.
+                        let (c, [lo, hi]) = self.centre_of_mass();
                         let dir = unit(g);
-                        let half = scale(dir, 0.16 * big);
-                        arrow(out, sub(c, half), add(c, half), 1, weight);
+                        let reach = (0..8)
+                            .map(|i| {
+                                let p: V = std::array::from_fn(|a| {
+                                    if i >> a & 1 == 1 {
+                                        hi[a]
+                                    } else {
+                                        lo[a]
+                                    }
+                                });
+                                dot(sub(c, p), dir)
+                            })
+                            .fold(0.0, f64::max);
+                        let tip = sub(c, scale(dir, reach + 0.04 * big));
+                        arrow(out, sub(tip, scale(dir, 0.2 * big)), tip, 1, weight);
+                        let s = 0.015 * big;
+                        for k in 0..3 {
+                            let mut e = [0.0; 3];
+                            e[k] = s;
+                            out.push(line(sub(c, e), add(c, e), weight));
+                        }
                     }
                     continue;
                 }
@@ -1184,8 +1216,22 @@ impl App {
         }
     }
 
-    /// The middle of the part's volume (of its closed surface).
-    fn centre_of_mass(&self) -> V {
+    /// The middle of the part's volume (of its closed surface) and the corners of the box
+    /// around it, kept until the part changes.
+    fn centre_of_mass(&self) -> (V, [V; 2]) {
+        let d = &self.doc.design;
+        let key = (
+            Arc::as_ptr(&self.scene.surface) as usize,
+            d.solids
+                .iter()
+                .map(|s| s.part.triangles().as_ptr() as usize ^ s.part.triangles().len())
+                .fold(0usize, |a, b| a.rotate_left(7) ^ b),
+        );
+        if let Some((k, c)) = *self.study.mass.borrow() {
+            if k == key {
+                return c;
+            }
+        }
         let surface = self.place_surface();
         let mut v = 0.0;
         let mut m = [0.0; 3];
@@ -1194,11 +1240,19 @@ impl App {
             v += w;
             m = add(m, scale(add(add(t[0], t[1]), t[2]), w / 4.0));
         }
-        if v.abs() > 1e-18 {
+        let c = if v.abs() > 1e-18 {
             scale(m, 1.0 / v)
         } else {
-            self.doc.design.size.map(|s| s * 0.5)
-        }
+            d.size.map(|s| s * 0.5)
+        };
+        let corners = if surface.is_empty() {
+            [[0.0; 3], d.size]
+        } else {
+            let (lo, hi) = topo_core::mesh::bounds(&surface);
+            [lo, hi]
+        };
+        *self.study.mass.borrow_mut() = Some((key, (c, corners)));
+        (c, corners)
     }
 }
 

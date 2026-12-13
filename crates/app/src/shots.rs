@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 13] = [
+const WALKS: [(&str, &[&str]); 14] = [
     (
         "modeling",
         &[
@@ -160,6 +160,19 @@ const WALKS: [(&str, &[&str]); 13] = [
             "s-features-1024",
             "s-hidden-1280",
             "s-wire-1280",
+        ],
+    ),
+    (
+        "loads",
+        &[
+            "m-new",
+            "m-sketch",
+            "m-extrude",
+            "l-fixture",
+            "l-force-behind",
+            "l-mass",
+            "l-gravity",
+            "l-stress",
         ],
     ),
 ];
@@ -776,6 +789,112 @@ impl App {
                     // Zoomed well out: the edges must still sit on the part, not show through.
                     self.camera.distance = 6.0;
                 }
+                "l-fixture" => {
+                    use crate::pick::PickFilter;
+                    use crate::shell::{Add, Editing, FormResult, Ribbon};
+                    self.close_properties(FormResult::Ok);
+                    self.set_ribbon(Ribbon::Simulation);
+                    self.doc.design.supports.clear();
+                    self.doc.design.loads.clear();
+                    // Hold the left end: looked at from the left, the face in the middle.
+                    let h = std::f32::consts::FRAC_PI_2;
+                    self.add_item(Add::Fixture);
+                    if let Some(hit) = self.walk_pick(-h, 0.0, PickFilter::FACES) {
+                        s.notes.push(format!("l-fixture: picked {hit:?}"));
+                        self.study_click(Editing::Fixture(0), hit);
+                    }
+                    self.camera
+                        .look(crate::viewtools::ISO.0, crate::viewtools::ISO.1);
+                }
+                "l-force-behind" => {
+                    use crate::loads::{reference_of, Aim};
+                    use crate::pick::{Hit, PickFilter};
+                    use crate::shell::{Add, Editing, FormResult};
+                    self.close_properties(FormResult::Ok);
+                    self.add_item(Add::Force);
+                    let e = Editing::Load(self.doc.design.loads.len() - 1);
+                    self.study_open(e);
+                    // Seen from behind and a little above: the back face, picked there.
+                    let (yaw, pitch) = (std::f32::consts::PI + 0.5, 0.35);
+                    let face = self.walk_pick(yaw, pitch, PickFilter::FACES);
+                    if let Some(hit) = face {
+                        s.notes.push(format!("l-force-behind: face {hit:?}"));
+                        self.study_click(e, hit);
+                    }
+                    // Along the face's long top edge, turned 30 degrees into the face.
+                    let edge = face.and_then(|f| self.walk_edge_of(f));
+                    if let Some(edge) = edge {
+                        s.notes.push(format!("l-force-behind: edge {edge:?}"));
+                        self.study.aim = Aim::Edge;
+                        self.study.reference = reference_of(&edge);
+                        self.study.tilt = 30.0;
+                        self.study.magnitude = 800.0;
+                        self.study.hover = Some(edge);
+                    }
+                    if let Some(Hit::Face { .. }) = face {
+                        self.camera.look(yaw, pitch);
+                    }
+                }
+                "l-mass" => {
+                    use crate::pick::Hit;
+                    use crate::shell::{Add, Editing, FormResult};
+                    self.close_properties(FormResult::Ok);
+                    self.add_item(Add::Mass);
+                    let e = Editing::Mass(self.doc.design.loads.len() - 1);
+                    if let topo_core::design::LoadKind::Mass { kg } =
+                        &mut self.doc.design.loads[e_index(e)].kind
+                    {
+                        *kg = 25.0;
+                    }
+                    // The top right front corner, seen from the usual view.
+                    self.camera
+                        .look(crate::viewtools::ISO.0, crate::viewtools::ISO.1);
+                    let corner = self.walk_corner();
+                    if let Some(c) = corner {
+                        s.notes.push(format!("l-mass: corner {c:?}"));
+                        self.study_click(e, Hit::Vertex(c));
+                    }
+                    self.camera
+                        .look(crate::viewtools::ISO.0, crate::viewtools::ISO.1);
+                }
+                "l-gravity" => {
+                    use crate::loads::{reference_of, Aim};
+                    use crate::pick::PickFilter;
+                    use crate::shell::{Add, FormResult};
+                    self.close_properties(FormResult::Ok);
+                    self.add_item(Add::Gravity);
+                    self.study_open(crate::shell::Editing::Gravity(
+                        self.doc.design.loads.len() - 1,
+                    ));
+                    // Along the normal of the front face (as if the part lay on its back).
+                    let front = self.walk_pick(0.0, 0.0, PickFilter::FACES);
+                    if let Some(f) = front {
+                        s.notes.push(format!("l-gravity: face {f:?}"));
+                        self.study.aim = Aim::Face;
+                        self.study.reference = reference_of(&f);
+                        self.study.flip = true;
+                        self.study.aiming = false;
+                    }
+                    self.camera
+                        .look(crate::viewtools::ISO.0, crate::viewtools::ISO.1);
+                }
+                "l-stress" => {
+                    self.close_properties(crate::shell::FormResult::Ok);
+                    let d = &self.doc.design;
+                    for l in &d.loads {
+                        s.notes.push(format!(
+                            "l-stress: {} {:?} on {:?}",
+                            l.name, l.kind, l.picks
+                        ));
+                    }
+                    for f in &d.supports {
+                        s.notes
+                            .push(format!("l-stress: {} on {:?}", f.name, f.picks));
+                    }
+                    self.show_tab(Tab::Model);
+                    self.do_action(ctx, Action::Analyze);
+                    self.options.mode = Mode::VonMises;
+                }
                 "7-drawn-bar" => {
                     // The ISO 148 bar's size, drawn, without its notch.
                     let mut d = Design::examples().remove(0);
@@ -848,6 +967,12 @@ impl App {
             "1-tour" => !busy && self.run.is_some(),
             n if n.starts_with("m-") => !self.modeler.busy(),
             "z-results-light" | "z-results-dark" => !busy && self.run.is_some(),
+            "l-stress" => {
+                !busy
+                    && self.run.is_some()
+                    && self.scene.totals.is_some()
+                    && self.scene.revision == self.doc.revision
+            }
             "4-report" => s.folder.join("report.html").exists(),
             "i-exports" => s.folder.join("report.pdf").exists(),
             n if n.starts_with("test-") || n == "9-fatigue-optimized" => self.test_shown(),
@@ -942,5 +1067,74 @@ impl App {
         }
         self.shots = Some(s);
         false
+    }
+}
+
+fn e_index(e: crate::shell::Editing) -> usize {
+    use crate::shell::Editing;
+    match e {
+        Editing::Fixture(i) | Editing::Load(i) | Editing::Gravity(i) | Editing::Mass(i) => i,
+        _ => 0,
+    }
+}
+
+impl App {
+    /// Turns the camera and picks at the middle of the view, as a click there would.
+    fn walk_pick(
+        &mut self,
+        yaw: f32,
+        pitch: f32,
+        filter: crate::pick::PickFilter,
+    ) -> Option<crate::pick::Hit> {
+        self.camera.look(yaw, pitch);
+        let rect = if self.view_rect.is_positive() {
+            self.view_rect
+        } else {
+            egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))
+        };
+        crate::pick::pick(
+            &self.camera,
+            self.scene.size,
+            rect,
+            rect.center(),
+            &self.doc.design,
+            &[],
+            &[],
+            filter,
+        )
+    }
+
+    /// The longest sharp edge of the part that lies on the face hit, nearest its top.
+    fn walk_edge_of(&self, face: crate::pick::Hit) -> Option<crate::pick::Hit> {
+        use crate::pick::{dot, sub, Hit};
+        let Hit::Face {
+            point,
+            normal,
+            solid: Some(i),
+        } = face
+        else {
+            return None;
+        };
+        let tris = self.doc.design.solids.get(i)?.part.triangles();
+        topo_cad::mesh::sharp_edges(tris)
+            .into_iter()
+            .filter(|[a, b]| {
+                dot(sub(*a, point), normal).abs() < 1e-4 && dot(sub(*b, point), normal).abs() < 1e-4
+            })
+            .max_by(|x, y| {
+                let k = |e: &[[f64; 3]; 2]| {
+                    let d = sub(e[1], e[0]);
+                    dot(d, d).sqrt() + 10.0 * (e[0][1] + e[1][1])
+                };
+                k(x).total_cmp(&k(y))
+            })
+            .map(|[a, b]| Hit::Edge { a, b })
+    }
+
+    /// The part's highest corner toward +x and +z.
+    fn walk_corner(&self) -> Option<[f64; 3]> {
+        let s = self.doc.design.solids.first()?;
+        let (_, hi) = topo_core::mesh::bounds(s.part.triangles());
+        Some(hi)
     }
 }
