@@ -95,7 +95,7 @@ pub fn templates(test: &str) -> Vec<Curve> {
 pub fn optimizer_curves(history: &[(f64, f64)]) -> Vec<Curve> {
     let step = |i: usize| (i + 1) as f64;
     let mut objective = Curve::new(
-        "Objective: compliance (lower is stiffer)",
+        "Objective (lower is stiffer)",
         ("Step", Quantity::Number),
         ("Compliance", Quantity::Energy),
     );

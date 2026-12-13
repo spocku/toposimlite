@@ -195,10 +195,7 @@ pub fn lerp_pose(a: &[f64; 12], b: &[f64; 12], f: f64) -> [f64; 12] {
 /// What a moment of the run means, for the bar under the view.
 pub fn label(timeline: Timeline, t: f64, units: topo_core::Units) -> String {
     match timeline {
-        Timeline::Ramp => format!(
-            "Load ramp: {:.0} % of the load (not a time history)",
-            100.0 * t
-        ),
+        Timeline::Ramp => format!("Load ramp: {:.0} % of full load", 100.0 * t),
         Timeline::Share => format!("Pull: {:.0} %", 100.0 * t),
         Timeline::Time => units.text(topo_core::Quantity::Time, t),
     }
@@ -318,19 +315,28 @@ impl App {
         } else {
             (full.y * 0.34).clamp(170f32.min(full.y * 0.45), 320.0)
         };
-        let bar_h = if bar == Bar::None { 0.0 } else { BAR };
+        // A narrow view puts the bar's tools on a second row.
+        let narrow = full.x < 820.0;
+        let rows = match bar {
+            Bar::None => 0.0,
+            Bar::Player(_) if narrow => 2.0,
+            Bar::Still if narrow && self.animate.is_some() => 2.0,
+            _ => 1.0,
+        };
+        let bar_h = rows * BAR;
         let view_h = (full.y - plots - bar_h).max(60.0);
         ui.allocate_ui(Vec2::new(full.x, view_h), |ui| self.viewport(ui));
         if bar != Bar::None {
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(full.x, BAR), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(full.x, bar_h), egui::Sense::hover());
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(rect.shrink2(Vec2::new(6.0, 3.0)))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    .max_rect(rect.shrink2(Vec2::new(6.0, 0.0)))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            child.spacing_mut().item_spacing.y = 0.0;
             match bar {
-                Bar::Player(timeline) => self.player_bar(&mut child, timeline),
-                Bar::Still => self.still_bar(&mut child),
+                Bar::Player(timeline) => self.player_bar(&mut child, timeline, narrow),
+                Bar::Still => self.still_bar(&mut child, narrow),
                 Bar::None => {}
             }
         }
@@ -354,6 +360,16 @@ impl App {
         }
     }
 
+    /// One row of a bar under the view.
+    fn bar_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            Vec2::new(w, BAR),
+            egui::Layout::left_to_right(egui::Align::Center),
+            add,
+        );
+    }
+
     fn scale_menu(&mut self, ui: &mut Ui, moving: bool) {
         let auto = if moving {
             "Auto (true size)"
@@ -361,15 +377,16 @@ impl App {
             "Auto (exaggerated)"
         };
         let text = match self.deform {
-            Deform::Auto => auto.to_owned(),
-            Deform::True => "1x (true size)".to_owned(),
-            Deform::Custom(k) => format!("x{k}"),
+            Deform::Auto => "Auto",
+            Deform::True => "1x",
+            Deform::Custom(_) => "Custom",
         };
-        ui.label("Scale");
+        ui.label("Scale")
+            .on_hover_text("How much the deformation is enlarged to be seen");
         let before = self.deform;
         egui::ComboBox::from_id_salt("deformation scale")
             .selected_text(text)
-            .width(130.0)
+            .width(74.0)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.deform, Deform::Auto, auto);
                 ui.selectable_value(&mut self.deform, Deform::True, "1x (true size)");
@@ -397,81 +414,104 @@ impl App {
     }
 
     /// Animate and the deformation scale, for a result that does not move by itself.
-    fn still_bar(&mut self, ui: &mut Ui) {
+    fn still_bar(&mut self, ui: &mut Ui, narrow: bool) {
         let on = self.animate.is_some();
-        let r = ui
-            .selectable_label(on, "Animate")
-            .on_hover_text("Grow the deformation from nothing to full and back, over and over");
-        if r.clicked() {
-            self.animate = if on { None } else { Some(Instant::now()) };
-            if !on && self.options.bend <= 0.0 {
-                self.options.bend = 0.08;
-            }
-        }
-        ui.separator();
-        self.scale_menu(ui, false);
-        if let Some(r) = &self.run {
-            if !r.analyze && self.tab == Tab::Model {
-                ui.separator();
-                let mut shown = !self.graphs_hidden;
-                if ui
-                    .toggle_value(&mut shown, "Graphs")
-                    .on_hover_text("Objective and material share per step, under the view")
-                    .changed()
-                {
-                    self.graphs_hidden = !shown;
+        let note = "Load ramp 0 -> full -> 0: not a time history";
+        Self::bar_row(ui, |ui| {
+            let r = ui
+                .selectable_label(on, "Animate")
+                .on_hover_text("Grow the deformation from nothing to full and back, over and over");
+            if r.clicked() {
+                self.animate = if on { None } else { Some(Instant::now()) };
+                if !on && self.options.bend <= 0.0 {
+                    self.options.bend = 0.08;
                 }
             }
-        }
-        if on {
             ui.separator();
-            let dim = color(&self.theme().text_dim);
-            ui.label(
-                egui::RichText::new("Load ramp 0 -> full -> 0: not a time history").color(dim),
-            );
+            self.scale_menu(ui, false);
+            if let Some(r) = &self.run {
+                if !r.analyze && self.tab == Tab::Model {
+                    ui.separator();
+                    let mut shown = !self.graphs_hidden;
+                    if ui
+                        .toggle_value(&mut shown, "Graphs")
+                        .on_hover_text("Objective and material share per step, under the view")
+                        .changed()
+                    {
+                        self.graphs_hidden = !shown;
+                    }
+                }
+            }
+            if on && !narrow {
+                ui.separator();
+                self.dim_text(ui, note);
+            }
+        });
+        if on && narrow {
+            Self::bar_row(ui, |ui| self.dim_text(ui, note));
         }
     }
 
     /// Play, scrub, speed, loop and the moment shown.
-    fn player_bar(&mut self, ui: &mut Ui, timeline: Timeline) {
+    fn player_bar(&mut self, ui: &mut Ui, timeline: Timeline, narrow: bool) {
         let Some(frames) = self.test_frames() else {
             return;
         };
         let sp = span(&frames);
-        let ink = self.theme().clone();
-        let playing = self.player.playing;
-        let r =
-            play_button(ui, playing, &ink).on_hover_text(if playing { "Pause" } else { "Play" });
-        if r.clicked() {
-            if playing {
-                self.player.playing = false;
-            } else {
-                self.player.play(sp);
-            }
-        }
         let units = self.doc.design.units;
         let label = label(timeline, self.player.t, units);
-        let label_w = 250.0;
-        let tools_w = 128.0 + 56.0 + 70.0 + 190.0;
-        let scrub_w = (ui.available_width() - label_w - tools_w).max(80.0);
-        ui.spacing_mut().slider_width = scrub_w;
-        let mut t = self.player.t;
-        let r = ui.add(egui::Slider::new(&mut t, sp.0..=sp.1).show_value(false));
-        if r.changed() {
-            self.player.t = t;
-            self.player.playing = false;
-        }
-        ui.add_sized(
-            Vec2::new(label_w, BAR - 8.0),
-            egui::Label::new(egui::RichText::new(label).monospace()).truncate(),
-        )
-        .on_hover_text(match timeline {
-            Timeline::Ramp => {
-                "A still answer shown growing with the load: a load ramp, not a history in time"
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let label_w = ui
+            .painter()
+            .layout_no_wrap(label.clone(), font, color(&self.theme().text))
+            .size()
+            .x
+            + 12.0;
+        // Speed, loop and scale take about this much when they share the row.
+        let tools_w = if narrow { 0.0 } else { 330.0 };
+        let theme = self.theme().clone();
+        Self::bar_row(ui, |ui| {
+            let playing = self.player.playing;
+            let r = play_button(ui, playing, &theme).on_hover_text(if playing {
+                "Pause"
+            } else {
+                "Play"
+            });
+            if r.clicked() {
+                if playing {
+                    self.player.playing = false;
+                } else {
+                    self.player.play(sp);
+                }
             }
-            Timeline::Share => "The share of the pull done, not seconds",
-            Timeline::Time => "Time since the start of the run",
+            let scrub_w = (ui.available_width() - label_w - tools_w - 16.0).max(60.0);
+            ui.spacing_mut().slider_width = scrub_w;
+            let mut t = self.player.t;
+            let r = ui
+                .add(egui::Slider::new(&mut t, sp.0..=sp.1).show_value(false))
+                .on_hover_text("Drag to any moment");
+            if r.changed() {
+                self.player.t = t;
+                self.player.playing = false;
+            }
+            ui.label(egui::RichText::new(label).monospace())
+                .on_hover_text(match timeline {
+                Timeline::Ramp => {
+                    "A still answer shown growing with the load: a load ramp, not a history in time"
+                }
+                Timeline::Share => "The share of the pull done, not seconds",
+                Timeline::Time => "Time since the start of the run",
+            });
+            if !narrow {
+                self.player_tools(ui, timeline);
+            }
         });
+        if narrow {
+            Self::bar_row(ui, |ui| self.player_tools(ui, timeline));
+        }
+    }
+
+    fn player_tools(&mut self, ui: &mut Ui, timeline: Timeline) {
         let speed = self.player.speed;
         egui::ComboBox::from_id_salt("play speed")
             .selected_text(format!("{speed}x"))
@@ -480,7 +520,9 @@ impl App {
                 for s in SPEEDS {
                     ui.selectable_value(&mut self.player.speed, s, format!("{s}x"));
                 }
-            });
+            })
+            .response
+            .on_hover_text("Playback speed");
         ui.toggle_value(&mut self.player.looping, "Loop")
             .on_hover_text("Play over and over");
         ui.separator();
@@ -498,7 +540,7 @@ impl App {
             || sc.raw.is_empty()
             || !sc.segments.is_empty()
             || self.animate.is_some()
-            || self.player.playing
+            || (self.player.playing && self.tab == Tab::Tests)
             || !rect.contains(at)
         {
             return;

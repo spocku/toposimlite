@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 14] = [
+const WALKS: [(&str, &[&str]); 15] = [
     (
         "modeling",
         &[
@@ -145,6 +145,18 @@ const WALKS: [(&str, &[&str]); 14] = [
         &["7-drawn-bar", "test-charpy-drawn", "test-izod-drawn"],
     ),
     ("faces", &["i-dialog", "f-faces", "f-sketch", "f-stress"]),
+    (
+        "playback",
+        &[
+            "0-part",
+            "6-aluminium",
+            "p-charpy-swing",
+            "p-charpy-broken",
+            "p-tension-ramp",
+            "p-optimize-live",
+            "p-probe",
+        ],
+    ),
     ("window", &["w-main", "w-window", "w-panel", "w-docked"]),
     (
         "shell",
@@ -235,6 +247,42 @@ impl App {
             && self.bench.outcome().is_none_or(|o| {
                 o.view.is_none() || self.submitted.is_some_and(|k| k.1 == self.bench.key())
             })
+    }
+
+    /// Holds the test's playback at a share of the run, or at the striker's peak force when
+    /// `None`. True once held.
+    fn pin_player(&mut self, share: Option<f64>) -> bool {
+        let Some(o) = self.bench.outcome() else {
+            // Ended without a result: go on, the notes say why.
+            return !self.bench.running() && self.bench.run.is_some();
+        };
+        let Some(v) = o.view.as_ref().filter(|v| !v.frames.is_empty()) else {
+            return true;
+        };
+        let (a, b) = crate::player::span(&v.frames);
+        let t = match share {
+            Some(s) => a + s * (b - a),
+            None => o
+                .curves
+                .first()
+                .and_then(|c| c.lines.first())
+                .and_then(|l| l.1.iter().max_by(|p, q| p[1].total_cmp(&q[1])))
+                .map_or(a + 0.5 * (b - a), |p| p[0]),
+        };
+        self.player.playing = false;
+        self.player.t = t.clamp(a, b);
+        true
+    }
+
+    /// Holds the probe over the highest value shown.
+    fn pin_probe(&mut self) {
+        let sc = self.scene.clone();
+        let Some(i) = (0..sc.raw.len()).max_by(|&a, &b| sc.raw[a].total_cmp(&sc.raw[b])) else {
+            return;
+        };
+        let v = sc.vertices[i];
+        let p = [0, 1, 2].map(|a| (v[a] + v[7 + a]) as f64);
+        self.probe_pin = crate::pick::project(&self.camera, sc.size, self.view_rect, p);
     }
 
     fn start_named_test(&mut self, ctx: &egui::Context, id: &str) {
@@ -947,6 +995,14 @@ impl App {
                     self.show_tab(Tab::Model);
                     self.do_action(ctx, Action::Optimize);
                 }
+                "p-charpy-swing" => self.start_named_test(ctx, "charpy"),
+                "p-tension-ramp" => self.start_named_test(ctx, "tension"),
+                "p-optimize-live" => {
+                    self.show_tab(Tab::Model);
+                    self.do_action(ctx, Action::Optimize);
+                    self.options.mode = Mode::Density;
+                }
+                "p-probe" => self.options.mode = Mode::VonMises,
                 "9-fatigue-optimized" => {
                     self.bench.optimized = true;
                     self.start_named_test(ctx, "fatigue");
@@ -964,6 +1020,17 @@ impl App {
                 !busy && self.run.is_some()
             }
             "7-solving" => t > 8.0,
+            "p-charpy-swing" => self.test_shown() && self.pin_player(None),
+            "p-charpy-broken" => self.pin_player(Some(1.0)),
+            "p-tension-ramp" => self.test_shown() && self.pin_player(Some(0.5)),
+            "p-optimize-live" => t > 4.0,
+            "p-probe" => {
+                let shown = !busy && self.run.is_some() && self.scene.legend.present;
+                if shown && self.probe_pin.is_none() && self.scene_is_current() {
+                    self.pin_probe();
+                }
+                shown && self.probe_pin.is_some()
+            }
             "1-verify" | "i-verify" => {
                 if !busy && self.run.is_some() && self.final_run.is_none() {
                     self.do_action(ctx, Action::Verify);
@@ -989,7 +1056,9 @@ impl App {
             _ => true,
         };
         // Nonlinear tests can take many minutes; other steps give up sooner.
-        let patience = if name.starts_with("test-") || name.starts_with('9') {
+        let testish =
+            name.starts_with("test-") || matches!(name, "p-charpy-swing" | "p-tension-ramp");
+        let patience = if testish || name.starts_with('9') {
             1500.0
         } else {
             400.0
@@ -1002,7 +1071,7 @@ impl App {
             s.step_gaps.clear();
             s.step_work.clear();
             s.saved = Arc::default();
-            if name.starts_with("test-") || name == "9-fatigue-optimized" {
+            if testish || name == "9-fatigue-optimized" {
                 match self.bench.run.as_ref().map(|r| r.task.result()) {
                     Some(Some(o)) => {
                         let rows: Vec<String> = o
@@ -1071,6 +1140,7 @@ impl App {
             }
         }
         if s.asked && s.saved.load(Ordering::Relaxed) {
+            self.probe_pin = None;
             s.asked = false;
             s.entered = false;
             s.step += 1;

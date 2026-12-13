@@ -4,9 +4,15 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Ui, Vec2};
 use topo_core::Units;
 use topo_tests::Curve;
 
-/// Round tick spacing for a span.
+/// Round tick spacing for a span, about five ticks.
+#[cfg(test)]
 fn step(span: f64) -> f64 {
-    let raw = span / 5.0;
+    step_n(span, 5.0)
+}
+
+/// Round tick spacing for a span, about `n` ticks.
+fn step_n(span: f64, n: f64) -> f64 {
+    let raw = span / n;
     let p = 10f64.powf(raw.log10().floor());
     let m = raw / p;
     p * if m < 1.5 {
@@ -128,7 +134,17 @@ pub fn plot_at(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2, curs
     };
     let grid = Stroke::new(1.0, dim.gamma_multiply(0.25));
     for a in 0..2 {
-        let s = if c.log[a] { 1.0 } else { step(hi[a] - lo[a]) };
+        // A narrow plot gets fewer ticks along x, so their labels never run together.
+        let room = if a == 0 {
+            (area.width() / 64.0).clamp(2.0, 5.0) as f64
+        } else {
+            (area.height() / 26.0).clamp(2.0, 5.0) as f64
+        };
+        let s = if c.log[a] {
+            1.0
+        } else {
+            step_n(hi[a] - lo[a], room)
+        };
         let mut v = (lo[a] / s).ceil() * s;
         while v <= hi[a] + 1e-9 * s {
             let label = if c.log[a] {
@@ -254,6 +270,7 @@ mod tests {
         assert_eq!(step(10.0), 2.0);
         assert_eq!(step(0.37), 0.05);
         assert_eq!(step(1234.0), 200.0);
+        assert_eq!(step_n(2.5, 2.5), 1.0);
         assert_eq!(short(0.25), "0.250");
         assert_eq!(short(250.0), "250");
         assert_eq!(short(1.5e6), "1.5e6");

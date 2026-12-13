@@ -312,14 +312,21 @@ impl Cache {
         }
         let v = o.view.as_ref().expect("a test scene has a view");
         let Some(alive) = alive.filter(|a| a.iter().any(|x| !x)) else {
+            // `View::surface` is the part as it ended; when it broke, the part before the
+            // break is the whole model's surface.
+            let broke = v.frames.iter().any(|f| f.alive.is_some());
             return self
                 .whole
                 .get_or_insert_with(|| {
-                    Arc::new(Shown {
-                        normals: v.surface.normals(),
-                        surface: v.surface.clone(),
-                        from: Arc::new(v.from.clone()),
-                    })
+                    if broke {
+                        Arc::new(Self::rebuilt(&v.model, None))
+                    } else {
+                        Arc::new(Shown {
+                            normals: v.surface.normals(),
+                            surface: v.surface.clone(),
+                            from: Arc::new(v.from.clone()),
+                        })
+                    }
                 })
                 .clone();
         };
@@ -327,26 +334,30 @@ impl Cache {
         if let Some((_, s)) = self.alive.get(&key) {
             return s.clone();
         }
-        let m = &v.model;
+        let shown = Arc::new(Self::rebuilt(&v.model, Some(alive)));
+        self.alive.insert(key, (alive.clone(), shown.clone()));
+        shown
+    }
+
+    /// The outer surface of the model's elements, or of the living ones.
+    fn rebuilt(m: &topo_solver::tet::fem::Model, alive: Option<&Arc<Vec<bool>>>) -> Shown {
         let mesh = topo_solver::tet::mesh::TetMesh {
             points: m.points[..m.corners].to_vec(),
             tets: m
                 .tets
                 .iter()
-                .zip(alive.iter())
-                .filter(|(_, a)| **a)
-                .map(|(t, _)| [t[0], t[1], t[2], t[3]])
+                .enumerate()
+                .filter(|(e, _)| alive.is_none_or(|a| a.get(*e).copied().unwrap_or(true)))
+                .map(|(_, t)| [t[0], t[1], t[2], t[3]])
                 .collect(),
             spacing: m.spacing,
         };
         let (surface, from) = mesh.surface();
-        let shown = Arc::new(Shown {
+        Shown {
             normals: surface.normals(),
             surface: Arc::new(surface),
             from: Arc::new(from),
-        });
-        self.alive.insert(key, (alive.clone(), shown.clone()));
-        shown
+        }
     }
 }
 
@@ -1037,7 +1048,16 @@ mod tests {
             tets: tets4.clone(),
             spacing: 1.0,
         };
-        let (surface, from) = mesh.surface();
+        // As a run that broke leaves it: the view's surface is of the piece left.
+        let (surface, from) = TetMesh {
+            tets: if timeline == topo_tests::Timeline::Ramp {
+                tets4.clone()
+            } else {
+                vec![tets4[0]]
+            },
+            ..mesh
+        }
+        .surface();
         let model = Model {
             points,
             corners: 5,
