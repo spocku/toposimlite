@@ -62,9 +62,9 @@ goes, then exports a PDF that holds only those runs.
 ## Non-goals
 
 Assemblies and mates, sheet metal, weldments, surface modelling, equations and
-configurations, STEP or Parasolid exchange, exact boundary-representation geometry, cloud sync,
-accounts, analytics. "Every SolidWorks feature" is not attempted; the set above is what
-students use in a first CAD course.
+configurations, STEP or other exact-geometry exchange, exact boundary-representation geometry,
+cloud sync, accounts, analytics. Matching every feature of a full commercial CAD package is not
+attempted; the set above is what students use in a first CAD course.
 
 ## Anti-goals
 

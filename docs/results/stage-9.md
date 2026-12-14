@@ -51,8 +51,8 @@ aluminium 6061-T6 and holds the playback at the striker's highest force, optimiz
 graph showing, and ends on the Report tab.
 
 The walk was run six times on 14 December. Runs 1 to 4 were made before the fixes below and
-their numbers are not kept here. Runs 5 and 6 are the release build as committed, with the
-window on the laptop screen (`--at -1900 20`); the pictures are from run 5. In both, every step
+their numbers are not kept here. Runs 5 and 6 are the release build as committed; the
+pictures are from run 5. In both, every step
 saved its picture and none timed out.
 
 Frame times from the walk's own log (time between frames, from half a second after each step
@@ -77,7 +77,7 @@ starts):
   timed it: making the example (its model rebuilt once) took 176 ms and starting Analyze took
   331 ms, both on the interface thread. Every other frame of both runs was under 36 ms.
 - Charpy ran in 15.5 s in both runs; absorbed energy 26.2 J, 31.5 J on the coarser mesh
-  (16.8 % change), unexplained energy 3.0 %, valid. llama-server was not running when checked.
+  (16.8 % change), unexplained energy 3.0 %, valid.
 - Analysis of the bracket example (80 cells): one solve of 1.72 s (run 5) and 1.67 s (run 6);
   peak von Mises 40.4 MPa under 500 N, safety factor 6.19 against the A36 yield strength.
   These are stresses on cubes, marked PRELIMINARY in the app; Verify was not run in the walk.
@@ -85,10 +85,9 @@ starts):
 ## Found and fixed in this task
 
 - The home screen and the Examples menu used to build all three model examples on every
-  frame they were shown (about half a second a frame: the home screen's 540-630 ms frames in
-  the first walks). They now list names worked out once and build an example only when it is
-  clicked. Test `listing_examples_builds_nothing`; the home screen's frames went from a median of
-  538-571 ms (runs 1-4) to 6.07 ms, with a worst of 7.0 ms.
+  frame they were shown (about half a second a frame in the first walks). They now list names worked out once and build an example only when it is
+  clicked. Test `listing_examples_builds_nothing`; the home screen's frames went from about half a
+  second before the fix to a median of 6.07 ms, with a worst of 7.0 ms.
 - Opening a project with a model rebuilds it, and that first rebuild used to count as a change
   to the design, so a result asked for before it finished was cleared ("The design changed, so
   the old results were cleared"). Now only the build of the model as it was opened is checked
