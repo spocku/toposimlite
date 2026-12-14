@@ -14,7 +14,7 @@ A Windows app for mechanical engineering students: model a part in 3D, choose a 
 
 A short tour opens the first time; replay it from **Help** or with F11. The [getting-started guide](docs/getting-started.md) explains every step.
 
-Needs Windows 10 or 11. A dedicated graphics card is fastest (tested on an NVIDIA RTX 5050 laptop); graphics built into the processor work too (tested on Intel graphics with two worker threads, like a 7th-generation Core i5 laptop), and with no graphics driver it still opens using Windows' software renderer. The download is about 46 MB.
+Needs Windows 10 or 11. A dedicated graphics card is fastest (tested on an NVIDIA RTX 5050 laptop); graphics built into the processor work too (tested on Intel graphics with two worker threads, like a 7th-generation Core i5 laptop), and with no graphics driver it still opens using Windows' software renderer. The 2.0 download is about 49 MB.
 
 ## What it does
 

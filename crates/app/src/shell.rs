@@ -845,7 +845,7 @@ impl App {
     }
 
     pub fn examples_menu(&mut self, ui: &mut Ui) {
-        for d in Design::examples() {
+        for d in crate::home::examples() {
             if ui.button(&d.name).clicked() {
                 self.load(d);
                 ui.close();

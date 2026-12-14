@@ -1055,6 +1055,9 @@ impl App {
                     self.show_tab(Tab::Model);
                     self.camera
                         .look(crate::viewtools::ISO.0, crate::viewtools::ISO.1);
+                    // Asked for at once, before the part's first build: the result must stay.
+                    self.do_action(ctx, Action::Analyze);
+                    self.options.mode = Mode::VonMises;
                 }
                 "wb-report" => self.set_ribbon(crate::shell::Ribbon::Report),
                 "7-drawn-bar" => {
@@ -1147,11 +1150,6 @@ impl App {
             | "i-optimize" | "f-stress" | "w-main" => !busy && self.run.is_some(),
             "1-tour" => !busy && self.run.is_some(),
             "wb-example" => {
-                // Opening the part rebuilds it, which clears a result asked for too early.
-                if !busy && !self.modeler.busy() && self.run.is_none() {
-                    self.do_action(ctx, Action::Analyze);
-                    self.options.mode = Mode::VonMises;
-                }
                 !busy
                     && self.run.is_some()
                     && !self.modeler.busy()

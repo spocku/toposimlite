@@ -628,12 +628,15 @@ impl Modeler {
     }
 
     /// Sends a changed model to be rebuilt and puts each finished build into the design.
-    pub fn follow(&mut self, doc: &mut Doc, out: &mut Option<Arc<Built>>) {
+    /// True when a build arrived that only the view needs (its edges): the first build of a
+    /// part opened with its solid already made. The design and its revision are left alone,
+    /// so results asked for meanwhile are kept.
+    pub fn follow(&mut self, doc: &mut Doc, out: &mut Option<Arc<Built>>) -> bool {
         let Some(model) = doc.design.cad.as_ref() else {
             *out = None;
             self.submitted = None;
             self.editor = None;
-            return;
+            return false;
         };
         let same = self.submitted.as_ref().is_some_and(|(_, m)| m == model);
         if !same {
@@ -650,7 +653,7 @@ impl Modeler {
                 if self.fresh {
                     // A saved part already holds this mesh; only the scene needs the edges.
                     self.fresh = false;
-                    doc.revision += 1;
+                    return true;
                 } else {
                     let before = doc.design.clone();
                     apply(&mut doc.design, &built);
@@ -660,6 +663,7 @@ impl Modeler {
                 }
             }
         }
+        false
     }
 }
 
@@ -696,7 +700,10 @@ impl App {
     /// Sends a changed model to be rebuilt and puts each finished build into the design.
     /// Runs before the frame's undo snapshot, so a build is part of the change that caused it.
     pub fn model_follow(&mut self) {
-        self.modeler.follow(&mut self.doc, &mut self.model_built);
+        if self.modeler.follow(&mut self.doc, &mut self.model_built) {
+            // Draw the part again with its edges; the design itself did not change.
+            self.submitted = None;
+        }
     }
 
     fn info(&self, i: usize) -> Info {
@@ -2698,6 +2705,41 @@ mod tests {
             if (hi[2] - lo[2] - 0.02).abs() < 2e-3 {
                 break;
             }
+            assert!(t.elapsed().as_secs() < 30, "the edit was not built");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn opening_a_built_part_keeps_its_revision() {
+        // A model example comes with its solid made: its first build only adds the edges, so
+        // an analysis asked for before that build finishes is not cleared by it.
+        let d = topo_cad::examples().remove(0);
+        let mut m = Modeler::new(|| {});
+        let mut doc = Doc::new(d.clone());
+        m.reset(true);
+        let (design, revision) = (doc.design.clone(), doc.revision);
+        let mut out = None;
+        let t = std::time::Instant::now();
+        let mut view_only = false;
+        while out.is_none() {
+            view_only |= m.follow(&mut doc, &mut out);
+            assert!(t.elapsed().as_secs() < 30, "no build");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(view_only, "the first build is for the view only");
+        assert_eq!(doc.revision, revision);
+        assert_eq!(doc.design, design);
+        assert!(!m.busy());
+        // A later edit still changes the design and its revision.
+        if let Some(Feature::Extrude { depth, .. }) =
+            doc.design.cad.as_mut().map(|c| &mut c.features[1].feature)
+        {
+            *depth = 0.04;
+        }
+        let t = std::time::Instant::now();
+        while doc.revision == revision {
+            assert!(!m.follow(&mut doc, &mut out));
             assert!(t.elapsed().as_secs() < 30, "the edit was not built");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

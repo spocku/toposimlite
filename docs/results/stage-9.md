@@ -51,22 +51,24 @@ and holds the playback at the striker's highest force, optimizes with the live g
 and ends on the Report tab. In the final run every step saved its picture and none timed out.
 
 Frame times from the walk's own log (time between frames, half a second after each step
-starts). The walk was run three times; the third run is the one whose pictures are shown.
+starts). The walk was run four times; the pictures are from run 3. Run 4 was made after the
+rebuild fix, with the window on the laptop screen.
 
 | Run | Idle frames, median / 99 % / worst | Solving frames, median / 99 % / worst |
 |---|---|---|
 | 1 | 6.07 / 9.80 / 628 ms (68 777 frames) | 5.98 / 8.10 / 865 ms (3 539 frames) |
 | 2 | 6.07 / 10.55 / 591 ms (2 988 frames) | 5.96 / 8.08 / 329 ms (3 731 frames) |
 | 3 | 12.00 / 15.30 / 555 ms (1 846 frames) | 11.31 / 14.96 / 319 ms (2 324 frames) |
+| 4 | 6.07 / 9.52 / 594 ms (2 989 frames) | 5.97 / 8.17 / 876 ms (3 710 frames) |
 
 - Run 1 counts 65 000 extra idle frames because the bracket step waited until its time limit
-  (see below). Run 3's medians are about twice runs 1 and 2's; its window opened at a different
+  (the result was cleared by the first rebuild; see below). Run 3's medians are about twice runs 1 and 2's; its window opened at a different
   size and scale (1280 x 800 pictures instead of 1602 x 1002), so it was most likely on a
   different screen with a slower refresh. The processor time per frame was 0.7-2.3 ms median
   in every step of every run.
 - The worst frames come from the first step (the home screen, 5 frames of 540-590 ms while the
   window, fonts and graphics start) and from opening the bracket example (one frame of
-  510-865 ms). Every other step's worst frame was under 35 ms.
+  510-876 ms). Every other step's worst frame was under 35 ms.
 - Charpy ran in 15.6-16.8 s; absorbed energy 26.2 J, 31.5 J on the coarser mesh (16.8 %
   change), unexplained energy 3.0 %, valid. The GPU was not shared during these runs.
 - Analysis of the bracket example (80 cells): one solve of 1.56-1.82 s; peak von Mises
@@ -75,15 +77,21 @@ starts). The walk was run three times; the third run is the one whose pictures a
 
 ## Found and fixed in this task
 
-- Opening a project with a model rebuilds it, and that rebuild clears results asked for before
-  it finished. The walk now waits for the rebuild before analysing. The app does the same to a
-  user who presses Analyze within the first moment after opening a model project; they see
-  "The design changed, so the old results were cleared" and press Analyze again.
+- Opening a project with a model rebuilds it, and that first rebuild used to count as a change
+  to the design, so a result asked for before it finished was cleared ("The design changed, so
+  the old results were cleared"). The first rebuild of a part opened with its solid already
+  made now only refreshes the view; the design and its revision stay as they were. The test
+  `opening_a_built_part_keeps_its_revision` checks it, and the walk's bracket step now presses
+  Analyze the moment the example opens (run 4 below: the result was kept).
 - A study's picture is taken from the 3D view without its tools for three frames; the walk now
   waits for it, so its pictures keep the legend and the view tools.
+
+## Download size
+
+`cargo build --profile dist -p toposimlite` makes `toposimlite.exe` of 48 683 520 bytes
+(48.7 MB). The ordinary release build is 62 833 664 bytes.
 
 ## Not measured
 
 - Rebuild times inside the app while editing (the walk does not log them separately).
-- The download's size for 2.0 (the `dist` build was not made in this task).
 - Integrated graphics and the software renderer were not tried for 2.0.
