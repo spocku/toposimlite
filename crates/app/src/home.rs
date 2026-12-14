@@ -6,6 +6,14 @@ use crate::{recent, App};
 use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, RichText, Sense, Ui, Vec2};
 use topo_core::Design;
 
+/// Every ready-made example: the drawn ones, then the parts made from a feature tree.
+pub fn examples() -> Vec<Design> {
+    Design::examples()
+        .into_iter()
+        .chain(topo_cad::examples())
+        .collect()
+}
+
 /// What a recent-work card asks for.
 enum CardAction {
     Open(String),
@@ -113,7 +121,7 @@ impl App {
         ui.add_space(14.0);
         ui.label(RichText::new("Examples").strong().color(ink.dim));
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-            for d in Design::examples() {
+            for d in examples() {
                 let name = d.name.clone();
                 let r = ui
                     .selectable_label(false, &name)
@@ -341,5 +349,24 @@ impl App {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn examples_list_has_drawn_and_model_parts() {
+        let all = super::examples();
+        let names: Vec<&str> = all.iter().map(|d| d.name.as_str()).collect();
+        for want in ["Bracket with holes", "Flanged shaft", "Shelled box"] {
+            assert!(names.contains(&want), "{want} missing from {names:?}");
+        }
+        assert_eq!(
+            all.len(),
+            topo_core::Design::examples().len() + topo_cad::examples().len()
+        );
+        // Opening a model example shows its part: the model and its built solid are there.
+        let shaft = all.iter().find(|d| d.name == "Flanged shaft").unwrap();
+        assert!(shaft.cad.is_some() && shaft.solids.iter().any(|s| s.from_model));
     }
 }

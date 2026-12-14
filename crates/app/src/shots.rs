@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 16] = [
+const WALKS: [(&str, &[&str]); 17] = [
     (
         "modeling",
         &[
@@ -195,6 +195,25 @@ const WALKS: [(&str, &[&str]); 16] = [
             "l-mass",
             "l-gravity",
             "l-stress",
+        ],
+    ),
+    (
+        "workbench",
+        &[
+            "wb-home",
+            "m-new",
+            "m-sketch",
+            "m-extrude",
+            "m-fillet",
+            "l-fixture",
+            "l-force-behind",
+            "l-stress",
+            "wb-example",
+            "0-part",
+            "6-aluminium",
+            "p-charpy-swing",
+            "p-optimize-live",
+            "wb-report",
         ],
     ),
 ];
@@ -682,13 +701,19 @@ impl App {
                     self.do_action(ctx, Action::Optimize);
                     self.options.mode = Mode::Density;
                 }
-                "h-home-1280" => {
+                "h-home-1280" | "wb-home" => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                         1280.0, 800.0,
                     )));
                     self.go_home();
                     if let Some(i) = self.themes.iter().position(|t| t.name == "Workbench") {
                         self.set_theme(ctx, i);
+                    }
+                    if name == "wb-home" {
+                        // Smooth blue-to-red results, whatever the saved choice is.
+                        self.layout = Default::default();
+                        self.ramp_choice = Some((crate::theme::ResultsRamp::Rainbow, false));
+                        self.apply_ramp_choice();
                     }
                     // Pretend recent work: two that exist and one that was moved away.
                     let entry = |path: &str, name: &str, tests: &[&str]| crate::recent::Entry {
@@ -1017,6 +1042,21 @@ impl App {
                     self.do_action(ctx, Action::Analyze);
                     self.options.mode = Mode::VonMises;
                 }
+                "wb-example" => {
+                    // A ready-made part from the feature tree, analysed as it opens.
+                    self.close_properties(crate::shell::FormResult::Ok);
+                    match crate::home::examples()
+                        .into_iter()
+                        .find(|d| d.name == "Bracket with holes")
+                    {
+                        Some(d) => self.load(d),
+                        None => s.notes.push("wb-example: no bracket example".into()),
+                    }
+                    self.show_tab(Tab::Model);
+                    self.camera
+                        .look(crate::viewtools::ISO.0, crate::viewtools::ISO.1);
+                }
+                "wb-report" => self.set_ribbon(crate::shell::Ribbon::Report),
                 "7-drawn-bar" => {
                     // The ISO 148 bar's size, drawn, without its notch.
                     let mut d = Design::examples().remove(0);
@@ -1106,6 +1146,21 @@ impl App {
             "8-optimize" | "s-model-800" | "s-stress-1280" | "s-stress-1920" | "i-stress"
             | "i-optimize" | "f-stress" | "w-main" => !busy && self.run.is_some(),
             "1-tour" => !busy && self.run.is_some(),
+            "wb-example" => {
+                // Opening the part rebuilds it, which clears a result asked for too early.
+                if !busy && !self.modeler.busy() && self.run.is_none() {
+                    self.do_action(ctx, Action::Analyze);
+                    self.options.mode = Mode::VonMises;
+                }
+                !busy
+                    && self.run.is_some()
+                    && !self.modeler.busy()
+                    && self.scene.legend.present
+                    && self.scene.revision == self.doc.revision
+                    // The study's picture is taken without the view tools: wait for it.
+                    && self.picture_due.is_empty()
+                    && self.bare_view == 0
+            }
             n if n.starts_with("m-") => !self.modeler.busy(),
             "z-results-light" | "z-results-dark" => !busy && self.run.is_some(),
             "l-stress" => {
