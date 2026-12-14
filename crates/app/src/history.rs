@@ -193,6 +193,11 @@ pub fn test_inputs(
     for p in test.params(design) {
         let v = values.get(p.key);
         let text = match &p.kind {
+            // A zero that means "use the default" says so, in the test's own words.
+            Kind::Number(_, _) if v == 0.0 && p.hint.contains(". 0 ") => {
+                let meaning = p.hint.split(". 0 ").nth(1).unwrap_or_default();
+                format!("0 ({meaning})")
+            }
             Kind::Number(q, _) => value_text(u, &Value::Si(v, *q)),
             Kind::Choice(list) => list.get(v as usize).cloned().unwrap_or_default(),
             Kind::Switch => if v != 0.0 { "on" } else { "off" }.to_string(),

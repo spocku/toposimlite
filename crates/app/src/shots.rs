@@ -29,7 +29,7 @@ pub struct Shots {
 }
 
 /// Walks by name; `--walk` picks one.
-const WALKS: [(&str, &[&str]); 15] = [
+const WALKS: [(&str, &[&str]); 16] = [
     (
         "modeling",
         &[
@@ -158,6 +158,7 @@ const WALKS: [(&str, &[&str]); 15] = [
         ],
     ),
     ("window", &["w-main", "w-window", "w-panel", "w-docked"]),
+    ("studies", &["r-analyze", "r-tension", "r-report", "r-home"]),
     (
         "shell",
         &[
@@ -499,6 +500,41 @@ impl App {
                     self.options.mode = Mode::Principal;
                 }
                 "3-no-left-panel" => self.layout.steps.shown = false,
+                "r-analyze" => {
+                    self.load(Design::examples().remove(1));
+                    self.show_tab(Tab::Model);
+                    self.do_action(ctx, Action::Analyze);
+                    self.options.mode = Mode::VonMises;
+                }
+                "r-tension" => self.start_named_test(ctx, "tension"),
+                "r-report" => {
+                    self.set_ribbon(crate::shell::Ribbon::Report);
+                    let d = &self.doc.design;
+                    let page = crate::history::report_html(d, &[]);
+                    let _ = std::fs::write(s.folder.join("studies.html"), page);
+                    match crate::history::report_pdf(d, &[]) {
+                        Ok(b) => {
+                            let _ = std::fs::write(s.folder.join("studies.pdf"), b);
+                        }
+                        Err(e) => s.notes.push(format!("r-report: PDF: {e}")),
+                    }
+                    let kept: Vec<String> = d
+                        .history
+                        .iter()
+                        .map(|h| {
+                            format!(
+                                "{} '{}' rows {} curves {} picture {}",
+                                h.kind,
+                                h.title,
+                                h.rows.len(),
+                                h.curves.len(),
+                                h.picture_png.as_ref().map_or(0, |p| p.len())
+                            )
+                        })
+                        .collect();
+                    s.notes.push(format!("r-report: {}", kept.join(" / ")));
+                }
+                "r-home" => self.go_home(),
                 "4-report" => {
                     self.layout.steps.shown = true;
                     let path = s.folder.join("report.html");
@@ -1066,6 +1102,22 @@ impl App {
                     && self.scene.revision == self.doc.revision
             }
             "4-report" => s.folder.join("report.html").exists(),
+            // Kept, with its picture.
+            "r-analyze" | "r-tension" => {
+                let kind = if name == "r-analyze" {
+                    crate::history::ANALYSIS
+                } else {
+                    crate::history::TEST
+                };
+                !busy
+                    && self.picture_due.is_none()
+                    && self
+                        .doc
+                        .design
+                        .history
+                        .last()
+                        .is_some_and(|h| h.kind == kind && h.picture_png.is_some())
+            }
             "i-exports" => s.folder.join("report.pdf").exists(),
             n if n.starts_with("test-") || n == "9-fatigue-optimized" => self.test_shown(),
             _ => true,
