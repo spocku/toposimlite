@@ -260,4 +260,8 @@ pub struct StudyCurve {
     pub x_label: String,
     pub y_label: String,
     pub lines: Vec<(String, Vec<[f64; 2]>)>,
+    /// Whether the x and y axes are drawn on a log scale (an S-N curve). Absent in files
+    /// saved before it: linear.
+    #[serde(default)]
+    pub log: [bool; 2],
 }

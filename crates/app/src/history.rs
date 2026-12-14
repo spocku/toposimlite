@@ -77,6 +77,7 @@ pub fn study_of(
                         (name.clone(), pts)
                     })
                     .collect(),
+                log: c.log,
             }
         })
         .collect();
@@ -165,6 +166,17 @@ pub fn report_html(d: &Design, ticks: &[bool]) -> String {
 /// The PDF report of the ticked studies.
 pub fn report_pdf(d: &Design, ticks: &[bool]) -> Result<Vec<u8>, String> {
     project::project_pdf(d, &features(d), &ticked(ticks, d.history.len()))
+}
+
+/// What the status line says when a report will hold no study, and why.
+pub fn no_studies_note(d: &Design, ticks: &[bool]) -> Option<&'static str> {
+    if d.history.is_empty() {
+        Some("Making the report: no studies recorded yet, so it holds only the part.")
+    } else if ticked(ticks, d.history.len()).is_empty() {
+        Some("Making the report: no studies ticked, so it holds only the part.")
+    } else {
+        None
+    }
 }
 
 /// Removes study `i` and its tick.
@@ -680,7 +692,10 @@ impl App {
             return;
         };
         let (d, ticks) = (self.doc.design.clone(), self.report_ticks.clone());
-        self.say(crate::Level::Info, "Making the report...");
+        match no_studies_note(&d, &ticks) {
+            Some(note) => self.say(crate::Level::Warn, note),
+            None => self.say(crate::Level::Info, "Making the report..."),
+        }
         self.write_file_later(ctx, path, move || {
             if pdf {
                 report_pdf(&d, &ticks)
@@ -713,7 +728,10 @@ impl App {
         else {
             return;
         };
-        self.say(crate::Level::Info, "Making the report...");
+        match no_studies_note(&d, &[]) {
+            Some(note) => self.say(crate::Level::Warn, note),
+            None => self.say(crate::Level::Info, "Making the report..."),
+        }
         self.write_file_later(ctx, path, move || report_pdf(&d, &[]));
     }
 }
@@ -739,6 +757,29 @@ mod tests {
         o.warnings.push("Coarse mesh".into());
         o.assumptions.push("Linear until yield".into());
         o
+    }
+
+    #[test]
+    fn a_log_curve_stays_log_in_its_study() {
+        let mut o = tension();
+        o.curves[0].log = [true, true];
+        let s = study_of(Units::SiMm, TEST, &o, None);
+        assert_eq!(s.curves[0].log, [true, true]);
+        let s = study_of(Units::SiMm, TEST, &tension(), None);
+        assert_eq!(s.curves[0].log, [false, false]);
+    }
+
+    #[test]
+    fn exporting_with_no_studies_says_so() {
+        let mut d = Design::empty();
+        assert!(no_studies_note(&d, &[])
+            .unwrap()
+            .contains("no studies recorded"));
+        record(&mut d, &tension(), None);
+        assert_eq!(no_studies_note(&d, &[true]), None);
+        assert!(no_studies_note(&d, &[false])
+            .unwrap()
+            .contains("no studies ticked"));
     }
 
     #[test]

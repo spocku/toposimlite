@@ -81,11 +81,34 @@ pub(crate) fn nice_ticks(lo: f64, hi: f64) -> Vec<f64> {
         .collect()
 }
 
-/// The data range of a curve plot, widened a little when flat.
+/// Every line of a curve in plot space: log10 of the value on a log axis (where values
+/// that are not positive cannot be drawn and are left out), the value itself otherwise.
+fn plotted(c: &StudyCurve) -> Vec<Vec<[f64; 2]>> {
+    let at = |v: f64, log: bool| {
+        if !log {
+            Some(v)
+        } else if v > 0.0 {
+            Some(v.log10())
+        } else {
+            None
+        }
+    };
+    c.lines
+        .iter()
+        .map(|(_, pts)| {
+            pts.iter()
+                .filter(|p| p[0].is_finite() && p[1].is_finite())
+                .filter_map(|p| Some([at(p[0], c.log[0])?, at(p[1], c.log[1])?]))
+                .collect()
+        })
+        .collect()
+}
+
+/// The data range of a curve plot in plot space, widened a little when flat.
 fn bounds(c: &StudyCurve) -> [f64; 4] {
     let mut b = [f64::MAX, f64::MIN, f64::MAX, f64::MIN];
-    for (_, pts) in &c.lines {
-        for p in pts.iter().filter(|p| p[0].is_finite() && p[1].is_finite()) {
+    for pts in plotted(c) {
+        for p in pts {
             b = [
                 b[0].min(p[0]),
                 b[1].max(p[0]),
@@ -107,23 +130,69 @@ fn bounds(c: &StudyCurve) -> [f64; 4] {
     b
 }
 
+/// Ticks of one axis between plot-space `lo` and `hi`: (place in plot space, value shown).
+/// A log axis is ticked at each power of ten, or at its ends when it spans less than one.
+fn axis_ticks(lo: f64, hi: f64, log: bool) -> Vec<(f64, f64)> {
+    if !log {
+        return nice_ticks(lo, hi).into_iter().map(|v| (v, v)).collect();
+    }
+    let decades: Vec<(f64, f64)> = (lo.ceil() as i64..=hi.floor() as i64)
+        .map(|k| (k as f64, 10f64.powi(k as i32)))
+        .collect();
+    if decades.is_empty() {
+        vec![(lo, 10f64.powf(lo)), (hi, 10f64.powf(hi))]
+    } else {
+        decades
+    }
+}
+
+/// An axis label, saying when the axis is a log scale.
+fn axis_label(label: &str, log: bool) -> String {
+    if log {
+        format!("{label} (log scale)")
+    } else {
+        label.to_string()
+    }
+}
+
+/// Points kept from a long line for drawing: the lowest and highest of each run of points,
+/// in order, so the drawn line still reaches every peak and dip.
+fn thinned(pts: &[[f64; 2]], most: usize) -> Vec<[f64; 2]> {
+    if pts.len() <= most {
+        return pts.to_vec();
+    }
+    let run = pts.len().div_ceil(most / 2).max(1);
+    let mut out = Vec::with_capacity(most + 2);
+    for (k, chunk) in pts.chunks(run).enumerate() {
+        let lo = (0..chunk.len())
+            .min_by(|&a, &b| chunk[a][1].total_cmp(&chunk[b][1]))
+            .unwrap_or(0);
+        let hi = (0..chunk.len())
+            .max_by(|&a, &b| chunk[a][1].total_cmp(&chunk[b][1]))
+            .unwrap_or(0);
+        let mut keep = vec![lo, hi];
+        if k == 0 {
+            keep.push(0);
+        }
+        if (k + 1) * run >= pts.len() {
+            keep.push(chunk.len() - 1);
+        }
+        keep.sort_unstable();
+        keep.dedup();
+        out.extend(keep.into_iter().map(|i| chunk[i]));
+    }
+    out
+}
+
 /// Every line of a curve as points in a box of `w` by `h`, y upwards flipped to the page.
 fn scaled(c: &StudyCurve, w: f64, h: f64) -> Vec<Vec<[f64; 2]>> {
     let b = bounds(c);
-    c.lines
+    plotted(c)
         .iter()
-        .map(|(_, pts)| {
-            let pts: Vec<[f64; 2]> = pts
+        .map(|pts| {
+            thinned(pts, 400)
                 .iter()
-                .filter(|p| p[0].is_finite() && p[1].is_finite())
-                .copied()
-                .collect();
-            let stride = pts.len().div_ceil(400).max(1);
-            let last = pts.len().saturating_sub(1);
-            pts.iter()
-                .enumerate()
-                .filter(|(i, _)| i % stride == 0 || *i == last)
-                .map(|(_, p)| {
+                .map(|p| {
                     [
                         (p[0] - b[0]) / (b[1] - b[0]) * w,
                         h - (p[1] - b[2]) / (b[3] - b[2]) * h,
@@ -232,6 +301,17 @@ fn chosen<'a>(d: &'a Design, studies: &[usize]) -> Vec<&'a Study> {
     studies.iter().filter_map(|&i| d.history.get(i)).collect()
 }
 
+/// Why a report holds no study, when it holds none.
+fn no_studies(d: &Design, studies: &[usize]) -> Option<&'static str> {
+    if !chosen(d, studies).is_empty() {
+        None
+    } else if d.history.is_empty() {
+        Some("No studies recorded: run an analysis or a test to add its results here.")
+    } else {
+        Some("No studies ticked: tick studies on the Report tab to add their results here.")
+    }
+}
+
 // ---------- HTML ----------
 
 fn esc(s: &str) -> String {
@@ -284,23 +364,23 @@ fn html_plot(c: &StudyCurve) -> String {
     s += &format!(
         "<rect x=\"{l}\" y=\"{t}\" width=\"{w}\" height=\"{h}\" fill=\"none\" stroke=\"#888\"/>"
     );
-    for x in nice_ticks(b[0], b[1]) {
+    for (x, shown) in axis_ticks(b[0], b[1], c.log[0]) {
         let px = l + (x - b[0]) / (b[1] - b[0]) * w;
         s += &format!(
             "<line x1=\"{px:.1}\" y1=\"{t}\" x2=\"{px:.1}\" y2=\"{}\" stroke=\"#ddd\"/><text x=\"{px:.1}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
             t + h,
             t + h + 14.0,
-            num(x)
+            num(shown)
         );
     }
-    for y in nice_ticks(b[2], b[3]) {
+    for (y, shown) in axis_ticks(b[2], b[3], c.log[1]) {
         let py = t + h - (y - b[2]) / (b[3] - b[2]) * h;
         s += &format!(
             "<line x1=\"{l}\" y1=\"{py:.1}\" x2=\"{}\" y2=\"{py:.1}\" stroke=\"#ddd\"/><text x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
             l + w,
             l - 4.0,
             py + 4.0,
-            num(y)
+            num(shown)
         );
     }
     for (i, pts) in scaled(c, w, h).iter().enumerate() {
@@ -318,13 +398,13 @@ fn html_plot(c: &StudyCurve) -> String {
         "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
         l + w / 2.0,
         t + h + 30.0,
-        esc(&c.x_label)
+        esc(&axis_label(&c.x_label, c.log[0]))
     );
     s += &format!(
         "<text x=\"4\" y=\"{}\" transform=\"rotate(-90 4 {})\" text-anchor=\"middle\">{}</text>",
         t + h / 2.0,
         t + h / 2.0,
-        esc(&c.y_label)
+        esc(&axis_label(&c.y_label, c.log[1]))
     );
     if c.lines.len() > 1 {
         for (i, (name, _)) in c.lines.iter().enumerate() {
@@ -376,6 +456,9 @@ h2{border-bottom:1px solid #999;margin-top:1.8em}.banner{background:#b3261e;colo
     } else {
         html_table(&f.loads)
     };
+    if let Some(note) = no_studies(d, studies) {
+        s += &format!("<h2>Studies</h2><p class=\"none\">{}</p>", esc(note));
+    }
     for st in chosen(d, studies) {
         s += &format!(
             "<h2>{}</h2><p class=\"sub\">{} &middot; {}</p>",
@@ -388,7 +471,8 @@ h2{border-bottom:1px solid #999;margin-top:1.8em}.banner{background:#b3261e;colo
         }
         if let Some(p) = &st.picture_png {
             s += &format!(
-                "<p><img alt=\"\" src=\"data:image/png;base64,{}\"></p>",
+                "<p><img alt=\"{}\" src=\"data:image/png;base64,{}\"></p>",
+                esc(&format!("View of {}", st.title)),
                 esc(p)
             );
         }
@@ -456,7 +540,7 @@ fn typ_plot(c: &StudyCurve) -> String {
         oy,
         format!("rect(width: {w}pt, height: {h}pt, stroke: 0.6pt + luma(120))"),
     );
-    for x in nice_ticks(b[0], b[1]) {
+    for (x, shown) in axis_ticks(b[0], b[1], c.log[0]) {
         let px = ox + (x - b[0]) / (b[1] - b[0]) * w;
         s += &at(
             px,
@@ -468,11 +552,11 @@ fn typ_plot(c: &StudyCurve) -> String {
             oy + h + 3.0,
             format!(
                 "box(width: 40pt, align(center, text(7pt, {})))",
-                lit(&num(x))
+                lit(&num(shown))
             ),
         );
     }
-    for y in nice_ticks(b[2], b[3]) {
+    for (y, shown) in axis_ticks(b[2], b[3], c.log[1]) {
         let py = oy + h - (y - b[2]) / (b[3] - b[2]) * h;
         s += &at(
             ox,
@@ -485,7 +569,7 @@ fn typ_plot(c: &StudyCurve) -> String {
             format!(
                 "box(width: {}pt, align(right, text(7pt, {})))",
                 ox - 4.0,
-                lit(&num(y))
+                lit(&num(shown))
             ),
         );
     }
@@ -511,7 +595,7 @@ fn typ_plot(c: &StudyCurve) -> String {
         oy + h + 16.0,
         format!(
             "box(width: {w}pt, align(center, text(8pt, {})))",
-            lit(&c.x_label)
+            lit(&axis_label(&c.x_label, c.log[0]))
         ),
     );
     s += &at(
@@ -520,7 +604,7 @@ fn typ_plot(c: &StudyCurve) -> String {
         format!(
             "box(width: {}pt, align(left, text(8pt, fill: luma(90), {})))",
             ox + 40.0,
-            lit(&format!("y: {}", c.y_label))
+            lit(&format!("y: {}", axis_label(&c.y_label, c.log[1])))
         ),
     );
     if c.lines.len() > 1 {
@@ -568,6 +652,10 @@ fn typst_source(
     s += &typ_table(&f.fixtures);
     s += "#heading(level: 3, \"Loads\")\n";
     s += &typ_table(&f.loads);
+    if let Some(note) = no_studies(d, studies) {
+        s += "#heading(level: 2, \"Studies\")\n";
+        s += &format!("#text(fill: luma(110), {})\n", lit(note));
+    }
     for (n, st) in chosen(d, studies).into_iter().enumerate() {
         s += "#pagebreak(weak: true)\n";
         s += &format!("#heading(level: 2, {})\n", lit(&st.title));
@@ -638,6 +726,7 @@ mod tests {
                         ),
                         ("b".into(), vec![[0.0, 5.0], [49.0, 1000.0]]),
                     ],
+                    log: [false; 2],
                 }]
             } else {
                 vec![]
@@ -690,6 +779,14 @@ mod tests {
         let d = design(0, false);
         assert!(project_pdf(&d, &[], &[]).unwrap().starts_with(b"%PDF"));
         assert!(project_html(&d, &[], &[]).contains("Study-grade estimates"));
+        // The reader is told why there are no results.
+        assert!(project_html(&d, &[], &[]).contains("No studies recorded"));
+        let mut files = HashMap::new();
+        assert!(typst_source(&d, &[], &[], &mut files).contains("No studies recorded"));
+        let d = design(2, false);
+        assert!(project_html(&d, &[], &[]).contains("No studies ticked"));
+        assert!(typst_source(&d, &[], &[], &mut files).contains("No studies ticked"));
+        assert!(!project_html(&d, &[], &[0]).contains("No studies"));
     }
 
     #[test]
@@ -706,7 +803,70 @@ mod tests {
         let mut d = design(1, true);
         d.history[0].picture_png = Some(topo_core::mesh::base64::encode(&png));
         assert!(project_html(&d, &[], &[0]).contains("data:image/png;base64,"));
+        assert!(project_html(&d, &[], &[0]).contains("alt=\"View of Study_A\""));
         assert!(project_pdf(&d, &[], &[0]).unwrap().starts_with(b"%PDF"));
+    }
+
+    fn curve(lines: Vec<(String, Vec<[f64; 2]>)>, log: [bool; 2]) -> StudyCurve {
+        StudyCurve {
+            title: "Stress and life".into(),
+            x_label: "Cycles".into(),
+            y_label: "Stress amplitude (MPa)".into(),
+            lines,
+            log,
+        }
+    }
+
+    #[test]
+    fn log_curves_are_drawn_on_log_axes_with_decade_ticks() {
+        // An S-N line: a straight line on log-log axes.
+        let pts: Vec<[f64; 2]> = (0..=40)
+            .map(|i| {
+                let n = 10f64.powf(3.0 + 6.0 * i as f64 / 40.0);
+                [n, 900.0 * (2.0 * n).powf(-0.1)]
+            })
+            .collect();
+        let c = curve(vec![("Life".into(), pts)], [true, true]);
+        let line = &scaled(&c, 400.0, 200.0)[0];
+        // Straight on the page: every point on the line through the ends.
+        let (a, b) = (line[0], line[line.len() - 1]);
+        for p in line {
+            let t = (p[0] - a[0]) / (b[0] - a[0]);
+            let y = a[1] + t * (b[1] - a[1]);
+            assert!((p[1] - y).abs() < 1e-6, "{p:?} off the straight line");
+        }
+        // The x ticks are the decades 1e3 .. 1e9.
+        let ticks = axis_ticks(bounds(&c)[0], bounds(&c)[1], true);
+        let labels: Vec<f64> = ticks.iter().map(|t| t.1).collect();
+        assert_eq!(labels, vec![1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]);
+        let html = project_html(&design_with(c.clone()), &[], &[0]);
+        assert!(html.contains("(log scale)"), "the axis says it is log");
+        assert!(project_pdf(&design_with(c), &[], &[0])
+            .unwrap()
+            .starts_with(b"%PDF"));
+    }
+
+    #[test]
+    fn a_single_sample_spike_survives_thinning() {
+        let mut pts: Vec<[f64; 2]> = (0..10_000).map(|i| [i as f64, 1.0]).collect();
+        pts[5_001][1] = 100.0;
+        pts[7_333][1] = -50.0;
+        let c = curve(vec![("Force".into(), pts)], [false, false]);
+        let line = &scaled(&c, 400.0, 200.0)[0];
+        assert!(line.len() <= 1_000, "{} points", line.len());
+        // y is flipped to the page: the peak is at the top, the dip at the bottom.
+        let top = line.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let bottom = line.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        assert!(top.abs() < 1e-9, "peak drawn at {top}");
+        assert!((bottom - 200.0).abs() < 1e-9, "dip drawn at {bottom}");
+        // Still in order along x.
+        assert!(line.windows(2).all(|w| w[0][0] <= w[1][0]));
+    }
+
+    fn design_with(c: StudyCurve) -> Design {
+        let mut d = design(1, false);
+        d.history[0].curves = vec![c];
+        d
     }
 
     #[test]

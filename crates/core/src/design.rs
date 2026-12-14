@@ -1032,7 +1032,7 @@ impl Design {
 
     /// The axis a roller holds on one picked place: nearest the face's normal; for a box, its
     /// thinnest direction; for an edge, the direction it runs along least.
-    fn place_axis(&self, place: &Place) -> usize {
+    pub fn place_axis(&self, place: &Place) -> usize {
         let used = if self.two_d { 2 } else { 3 };
         let biggest = |n: [f64; 3]| {
             (0..used)
@@ -1087,7 +1087,7 @@ impl Design {
 
     /// The axis a roller without picked places holds: nearest the normal of its face, or
     /// the thinnest direction of its box.
-    fn face_axis(&self, s: &Support) -> usize {
+    pub fn face_axis(&self, s: &Support) -> usize {
         match &s.faces {
             Some(f) if self.faces_normal(f).iter().any(|v| v.abs() > 0.0) => {
                 self.place_axis(&Place::Faces(*f))
@@ -2188,6 +2188,7 @@ mod tests {
                 x_label: "x".into(),
                 y_label: "y".into(),
                 lines: vec![("a".into(), vec![[0.0, 1.0]])],
+                log: [true, false],
             }],
             warnings: vec![],
             assumptions: vec![],
@@ -2204,5 +2205,13 @@ mod tests {
         assert_eq!(back.history, d.history);
         assert_eq!(back.version, 3);
         assert!(back.solids[0].from_model);
+    }
+
+    #[test]
+    fn study_curves_saved_before_log_axes_load_as_linear() {
+        let json = r#"{"title":"t","x_label":"x","y_label":"y","lines":[["a",[[1.0,2.0]]]]}"#;
+        let c: crate::cad::StudyCurve = serde_json::from_str(json).unwrap();
+        assert_eq!(c.log, [false, false]);
+        assert_eq!(c.lines[0].1, vec![[1.0, 2.0]]);
     }
 }
