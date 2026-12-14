@@ -112,12 +112,11 @@ impl Doc {
         }
     }
 
-    /// Replaces the project; the old one can be undone back to.
+    /// Replaces the project with another document. Undo and redo start afresh, so undo can
+    /// never bring back the old design under the new one's file name and studies.
     pub fn replace(&mut self, d: Design, path: Option<PathBuf>) {
-        let mut old = std::mem::replace(&mut self.design, d);
-        // Undo keeps the studies that are open, as every undo does.
-        old.history = vec![];
-        self.undo.push(old);
+        self.design = d;
+        self.undo.clear();
         self.redo.clear();
         self.pending = None;
         self.saved = self.design.clone();
@@ -223,6 +222,40 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn undo_never_crosses_an_open() {
+        let dir = std::env::temp_dir().join(format!("topo-undo-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fa, fb) = (dir.join("a.topo"), dir.join("b.topo"));
+        let mut a = Design::empty();
+        a.name = "A".into();
+        std::fs::write(&fa, a.to_json()).unwrap();
+        let mut b = Design::empty();
+        b.name = "B".into();
+        b.cells = 33;
+        b.history.push(with_a_study("B"));
+        std::fs::write(&fb, b.to_json()).unwrap();
+
+        let mut doc = Doc::new(Design::empty());
+        doc.open(&fa).unwrap();
+        change(&mut doc, true, |d| d.cells = 44);
+        doc.open(&fb).unwrap();
+        let opened = doc.design.clone();
+        let revision = doc.revision;
+        doc.undo();
+        assert_eq!(doc.design, opened, "undo must not bring back A");
+        assert_eq!(doc.revision, revision);
+        assert_eq!(doc.path.as_deref(), Some(fb.as_path()));
+        assert_eq!(doc.design.history.len(), 1);
+        assert!(!doc.can_undo() && !doc.can_redo() && !doc.dirty());
+        // B's own edits still undo, and only back to B.
+        change(&mut doc, true, |d| d.cells = 50);
+        doc.undo();
+        assert_eq!(doc.design, opened);
+        assert!(!doc.can_undo());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn with_a_study(picture: &str) -> topo_core::cad::Study {
         topo_core::cad::Study {
             kind: "test".into(),
@@ -246,10 +279,6 @@ mod tests {
             change(&mut doc, false, |d| d.cells = 40 + i);
             change(&mut doc, true, |d| d.size[0] = 0.1 + i as f64 * 0.01);
         }
-        // Opening another project keeps the old one to undo back to.
-        let mut other = Design::empty();
-        other.history.push(with_a_study("B"));
-        doc.replace(other, None);
         doc.undo();
         doc.undo();
         assert!(!doc.undo.is_empty() && !doc.redo.is_empty());
