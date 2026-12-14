@@ -16,13 +16,15 @@ pub struct Doc {
     pending: Option<Design>,
 }
 
-/// Everything results depend on. Names, units and optimizer settings do not invalidate them.
+/// Everything results depend on. Names, units, optimizer settings and the saved studies do not
+/// invalidate them.
 fn key(d: &Design) -> Design {
     let empty = Design::empty();
     Design {
         name: String::new(),
         units: empty.units,
         optimize: empty.optimize,
+        history: vec![],
         ..d.clone()
     }
 }
@@ -46,7 +48,9 @@ impl Doc {
 
     /// Call after the interface may have changed the design. `settled` is false during a drag,
     /// so one drag becomes one undo step.
-    pub fn commit(&mut self, before: Design, settled: bool) {
+    pub fn commit(&mut self, mut before: Design, settled: bool) {
+        // Saved studies are a record of what was run, not an edit: undo never takes them away.
+        before.history.clone_from(&self.design.history);
         if self.design != before {
             if key(&self.design) != key(&before) {
                 self.revision += 1;
@@ -54,7 +58,8 @@ impl Doc {
             self.pending.get_or_insert(before);
         }
         if settled {
-            if let Some(p) = self.pending.take() {
+            if let Some(mut p) = self.pending.take() {
+                p.history.clone_from(&self.design.history);
                 if p != self.design {
                     self.undo.push(p);
                     if self.undo.len() > UNDO_LIMIT {
@@ -66,7 +71,8 @@ impl Doc {
         }
     }
 
-    fn swap(&mut self, to: Design) -> Design {
+    fn swap(&mut self, mut to: Design) -> Design {
+        to.history.clone_from(&self.design.history);
         if key(&to) != key(&self.design) {
             self.revision += 1;
         }

@@ -33,6 +33,17 @@ pub const VIEWS: [(&str, f32, f32); 7] = [
     ("Isometric", ISO.0, ISO.1),
 ];
 
+/// The action of a standard view, for its shortcut.
+pub fn view_action(name: &str) -> Option<Action> {
+    match name {
+        "Front" => Some(Action::ViewFront),
+        "Top" => Some(Action::ViewTop),
+        "Right" => Some(Action::ViewSide),
+        "Isometric" => Some(Action::ViewIso),
+        _ => None,
+    }
+}
+
 /// The camera angles that look along `-d`, from the side `d` points to.
 pub fn look_from(d: [f32; 3]) -> (f32, f32) {
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
@@ -150,7 +161,7 @@ impl App {
         let ui = &mut child;
         ui.spacing_mut().item_spacing.x = 2.0;
         let size = Vec2::splat(30.0);
-        if icon_button(ui, ink, Icon::Fit, None, size, false, true)
+        if icon_button(ui, ink, Icon::Fit, None, "Zoom to fit", size, false, true)
             .on_hover_text("Zoom to fit: the whole part in view")
             .clicked()
         {
@@ -158,11 +169,29 @@ impl App {
             self.camera.distance = c.distance;
             self.camera.pan = c.pan;
         }
-        let r = icon_button(ui, ink, Icon::Views, None, size, false, true)
-            .on_hover_text("Standard views");
+        let r = icon_button(
+            ui,
+            ink,
+            Icon::Views,
+            None,
+            "Standard views",
+            size,
+            false,
+            true,
+        )
+        .on_hover_text("Standard views");
         egui::Popup::menu(&r).show(|ui| self.views_menu(ui));
-        let r = icon_button(ui, ink, Icon::Display, None, size, false, true)
-            .on_hover_text(format!("Display style: {}", self.style.label()));
+        let r = icon_button(
+            ui,
+            ink,
+            Icon::Display,
+            None,
+            "Display style",
+            size,
+            false,
+            true,
+        )
+        .on_hover_text(format!("Display style: {}", self.style.label()));
         egui::Popup::menu(&r).show(|ui| self.style_menu(ui));
         for (icon, a) in [
             (Icon::Section, Action::Section),
@@ -171,10 +200,19 @@ impl App {
         ] {
             let i = crate::actions::get(a);
             let tip = format!("{}: {}", i.label, i.hint);
-            if icon_button(ui, ink, icon, None, size, self.is_on(a), self.enabled(a))
-                .on_hover_text(&tip)
-                .on_disabled_hover_text(&tip)
-                .clicked()
+            if icon_button(
+                ui,
+                ink,
+                icon,
+                None,
+                i.label,
+                size,
+                self.is_on(a),
+                self.enabled(a),
+            )
+            .on_hover_text(&tip)
+            .on_disabled_hover_text(&tip)
+            .clicked()
             {
                 self.queue.push(a);
             }
@@ -187,9 +225,18 @@ impl App {
         } else {
             "A test's results are always shown; pick what they show in the plot menu"
         };
-        let r = icon_button(ui, ink, Icon::Results, None, size, shows && can, can)
-            .on_hover_text("Results on or off")
-            .on_disabled_hover_text(why);
+        let r = icon_button(
+            ui,
+            ink,
+            Icon::Results,
+            None,
+            "Results",
+            size,
+            shows && can,
+            can,
+        )
+        .on_hover_text("Results on or off")
+        .on_disabled_hover_text(why);
         if r.clicked() {
             if self.options.mode == Mode::Solid {
                 self.options.mode = self.plot_before;
@@ -284,7 +331,12 @@ impl App {
 
     pub(crate) fn views_menu(&mut self, ui: &mut Ui) {
         for (name, yaw, pitch) in VIEWS {
-            if ui.button(name).clicked() {
+            let mut b = egui::Button::new(name);
+            if let Some(a) = view_action(name) {
+                let s = crate::actions::get(a).shortcut;
+                b = b.shortcut_text(ui.ctx().format_shortcut(&s));
+            }
+            if ui.add(b).clicked() {
                 if name == "Isometric" {
                     self.queue.push(Action::ViewIso);
                 } else {
@@ -300,11 +352,12 @@ impl App {
 
     pub(crate) fn style_menu(&mut self, ui: &mut Ui) {
         for s in Style::ALL {
-            let hint = if s == Style::Wireframe { " (X)" } else { "" };
-            if ui
-                .selectable_label(self.style == s, format!("{}{hint}", s.label()))
-                .clicked()
-            {
+            let mut b = egui::Button::selectable(self.style == s, s.label());
+            if s == Style::Wireframe {
+                let k = crate::actions::get(Action::XRay).shortcut;
+                b = b.shortcut_text(ui.ctx().format_shortcut(&k));
+            }
+            if ui.add(b).clicked() {
                 self.style = s;
                 ui.close();
             }
@@ -409,6 +462,13 @@ impl App {
                 p.text(c, Align2::CENTER_CENTER, label, font, ink.text);
             }
         }
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                "View cube: look from a face, edge or corner (keys 1 to 4: standard views)",
+            )
+        });
         let resp = resp.on_hover_text("Click a face, edge or corner to look from there");
         if hover_dir.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

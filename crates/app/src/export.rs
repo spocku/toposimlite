@@ -126,6 +126,19 @@ impl App {
             .save_file()
     }
 
+    pub(crate) fn pick_file(&self, what: &str, ext: &str) -> Option<PathBuf> {
+        self.pick(what, ext)
+    }
+
+    pub(crate) fn write_file_later(
+        &self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        make: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    ) {
+        self.write_later(ctx, path, make)
+    }
+
     fn write_later(
         &self,
         ctx: &egui::Context,

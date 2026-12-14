@@ -295,6 +295,44 @@ const REPORT: &[&[Button]] = &[
     ],
 ];
 
+/// The commands of each menu that run an action; other menu entries (recent files, examples,
+/// themes) are lists, not commands.
+/// Each shows its keyboard shortcut beside it.
+#[rustfmt::skip]
+pub const MENUS: &[(&str, &[Action])] = &[
+    ("File", &[Action::New, Action::Open, Action::Save, Action::SaveAs]),
+    ("Import", &[Action::ImportPart]),
+    ("Export", &[Action::ExportStl, Action::ExportObj, Action::ExportDxf, Action::ExportDrawing, Action::ExportCsv]),
+    ("Report", &[Action::ExportPdf, Action::ExportReport]),
+    ("Edit", &[Action::Undo, Action::Redo, Action::Delete]),
+    ("Go to", &[Action::Model, Action::Sketch, Action::Tests]),
+    ("Panels", &[Action::LeftPanel, Action::RightPanel]),
+    ("Show", &[Action::Section, Action::Bend, Action::Grid]),
+    ("Standard views", &[Action::ViewFront, Action::ViewTop, Action::ViewSide, Action::ViewIso]),
+    ("Display style", &[Action::XRay]),
+    ("Theme", &[Action::NextTheme]),
+    ("Screen", &[Action::Effects, Action::LowPower]),
+    ("Tools", &[Action::Analyze, Action::Optimize, Action::Verify, Action::RunTest, Action::Pause, Action::Stop]),
+    ("Help", &[Action::Tour]),
+];
+
+/// The actions of one list of [`MENUS`].
+pub fn menu(name: &str) -> &'static [Action] {
+    MENUS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(&[], |(_, list)| list)
+}
+
+/// The command bar buttons the Insert menu repeats: every feature, then the study items.
+pub fn insert_menu_buttons() -> impl Iterator<Item = &'static Button> {
+    FEATURES
+        .iter()
+        .flat_map(|g| g.iter())
+        .filter(|b| matches!(b.cmd, Feature(_)))
+        .chain(SIMULATION[0].iter())
+}
+
 /// The buttons of a command bar tab, in groups.
 pub fn ribbon_buttons(r: Ribbon) -> &'static [&'static [Button]] {
     match r {
@@ -336,12 +374,15 @@ impl Ink {
     }
 }
 
-/// A painted button: an icon, with its label under it when `label` is given.
+/// A painted button: an icon, with its label under it when `label` is given. `name` is what
+/// screen readers say when only the icon is painted.
+#[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     ui: &mut Ui,
     ink: Ink,
     icon: Icon,
     label: Option<&str>,
+    name: &str,
     size: Vec2,
     on: bool,
     enabled: bool,
@@ -352,7 +393,8 @@ pub fn icon_button(
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let name = label.unwrap_or_default().to_owned();
+    // Screen readers and keyboard users hear the name even when only the icon is painted.
+    let name = label.unwrap_or(name).to_owned();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, name.clone()));
     if !ui.is_rect_visible(rect) {
         return resp;
@@ -616,7 +658,9 @@ impl App {
 
     pub(crate) fn close_properties(&mut self, r: FormResult) {
         if r == FormResult::Cancel {
-            if let Some(d) = self.editing_before.take() {
+            if let Some(mut d) = self.editing_before.take() {
+                // Studies kept while the form was open stay.
+                d.history = std::mem::take(&mut self.doc.design.history);
                 self.doc.design = d;
             }
         }
@@ -656,7 +700,8 @@ impl App {
             ];
             for (icon, a) in quick {
                 let enabled = a.is_none_or(|a| self.enabled(a));
-                let r = icon_button(ui, ink, icon, None, Vec2::splat(28.0), false, enabled);
+                let name = a.map_or("Home", |a| actions::get(a).label);
+                let r = icon_button(ui, ink, icon, None, name, Vec2::splat(28.0), false, enabled);
                 let tip = match a {
                     Some(a) => {
                         let i = actions::get(a);
@@ -682,6 +727,7 @@ impl App {
                 ink,
                 Icon::Rebuild,
                 None,
+                "Rebuild",
                 Vec2::splat(28.0),
                 self.modeler.busy(),
                 can,
@@ -724,16 +770,12 @@ impl App {
     /// File, Edit, View, Insert, Tools and Help.
     fn menus(&mut self, ui: &mut Ui) {
         ui.menu_button("File", |ui| self.file_menu(ui));
-        ui.menu_button("Edit", |ui| {
-            for a in [Action::Undo, Action::Redo, Action::Delete] {
-                self.menu_action(ui, a);
-            }
-        });
+        ui.menu_button("Edit", |ui| self.menu_list(ui, "Edit"));
         ui.menu_button("View", |ui| self.view_menu(ui));
         ui.menu_button("Insert", |ui| self.insert_menu(ui));
         ui.menu_button("Tools", |ui| self.tools_menu(ui));
         ui.menu_button("Help", |ui| {
-            self.menu_action(ui, Action::Tour);
+            self.menu_list(ui, "Help");
             ui.hyperlink_to("Guide and source", "https://github.com/spocku/toposimlite");
             ui.separator();
             self.dim_text(ui, format!("TopoSimLite {}", env!("CARGO_PKG_VERSION")));
@@ -746,7 +788,14 @@ impl App {
         self.drawer = None;
     }
 
-    fn menu_action(&mut self, ui: &mut Ui, a: Action) {
+    /// Every action of one list of [`MENUS`].
+    fn menu_list(&mut self, ui: &mut Ui, name: &str) {
+        for &a in menu(name) {
+            self.menu_action(ui, a);
+        }
+    }
+
+    pub(crate) fn menu_action(&mut self, ui: &mut Ui, a: Action) {
         let i = actions::get(a);
         let label = match a {
             Action::Pause if self.paused => "Resume",
@@ -769,9 +818,7 @@ impl App {
             self.go_home();
             ui.close();
         }
-        for a in [Action::New, Action::Open, Action::Save, Action::SaveAs] {
-            self.menu_action(ui, a);
-        }
+        self.menu_list(ui, "File");
         ui.menu_button("Recent", |ui| {
             let list = self.recent.clone();
             if list.is_empty() {
@@ -791,23 +838,9 @@ impl App {
         });
         ui.menu_button("Examples", |ui| self.examples_menu(ui));
         ui.separator();
-        self.menu_action(ui, Action::ImportPart);
-        ui.menu_button("Export", |ui| {
-            for a in [
-                Action::ExportStl,
-                Action::ExportObj,
-                Action::ExportDxf,
-                Action::ExportDrawing,
-                Action::ExportCsv,
-            ] {
-                self.menu_action(ui, a);
-            }
-        });
-        ui.menu_button("Report", |ui| {
-            for a in [Action::ExportPdf, Action::ExportReport] {
-                self.menu_action(ui, a);
-            }
-        });
+        self.menu_list(ui, "Import");
+        ui.menu_button("Export", |ui| self.menu_list(ui, "Export"));
+        ui.menu_button("Report", |ui| self.menu_list(ui, "Report"));
     }
 
     pub fn examples_menu(&mut self, ui: &mut Ui) {
@@ -820,17 +853,17 @@ impl App {
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
-        for a in [Action::LeftPanel, Action::RightPanel] {
-            self.menu_action(ui, a);
-        }
+        self.menu_list(ui, "Go to");
+        ui.separator();
+        self.menu_list(ui, "Panels");
         ui.separator();
         ui.menu_button("Standard views", |ui| self.views_menu(ui));
         ui.menu_button("Display style", |ui| self.style_menu(ui));
-        for a in [Action::Section, Action::Bend, Action::Grid] {
-            self.menu_action(ui, a);
-        }
+        self.menu_list(ui, "Show");
         ui.separator();
         ui.menu_button("Theme", |ui| {
+            self.menu_list(ui, "Theme");
+            ui.separator();
             let names: Vec<String> = self.themes.iter().map(|t| t.name.clone()).collect();
             for (i, n) in names.iter().enumerate() {
                 if ui.selectable_label(i == self.theme_index, n).clicked() {
@@ -840,9 +873,7 @@ impl App {
             }
         });
         ui.menu_button("Results colours", |ui| self.ramp_menu(ui));
-        for a in [Action::Effects, Action::LowPower] {
-            self.menu_action(ui, a);
-        }
+        self.menu_list(ui, "Screen");
         ui.menu_button("Interface size", |ui| {
             for (z, name) in [
                 (0.0, "Fit the window"),
@@ -891,22 +922,18 @@ impl App {
     }
 
     fn insert_menu(&mut self, ui: &mut Ui) {
-        for group in FEATURES {
-            for b in group.iter() {
-                let enabled = self.cmd_enabled(b.cmd);
-                let r = ui
-                    .add_enabled(enabled, egui::Button::new(b.label))
-                    .on_hover_text(b.tip)
-                    .on_disabled_hover_text(b.tip);
-                if r.clicked() {
-                    self.run_cmd(b.cmd);
-                    ui.close();
-                }
+        let mut features = true;
+        for b in insert_menu_buttons() {
+            if features && !matches!(b.cmd, Feature(_)) {
+                features = false;
+                ui.separator();
             }
-        }
-        ui.separator();
-        for b in SIMULATION[0] {
-            if ui.button(b.label).on_hover_text(b.tip).clicked() {
+            let enabled = self.cmd_enabled(b.cmd);
+            let r = ui
+                .add_enabled(enabled, egui::Button::new(b.label))
+                .on_hover_text(b.tip)
+                .on_disabled_hover_text(b.tip);
+            if r.clicked() {
                 self.run_cmd(b.cmd);
                 ui.close();
             }
@@ -914,16 +941,7 @@ impl App {
     }
 
     fn tools_menu(&mut self, ui: &mut Ui) {
-        for a in [
-            Action::Analyze,
-            Action::Optimize,
-            Action::Verify,
-            Action::RunTest,
-            Action::Pause,
-            Action::Stop,
-        ] {
-            self.menu_action(ui, a);
-        }
+        self.menu_list(ui, "Tools");
         ui.separator();
         ui.menu_button("Units", |ui| {
             for u in Units::ALL {
@@ -1051,7 +1069,7 @@ impl App {
                             } else {
                                 format!("{label}\n{}", self.tip(ui, b))
                             };
-                            let r = icon_button(ui, ink, b.icon, text, size, on, enabled)
+                            let r = icon_button(ui, ink, b.icon, text, label, size, on, enabled)
                                 .on_hover_text(&tip)
                                 .on_disabled_hover_text(&tip);
                             if r.clicked() {
@@ -1378,13 +1396,23 @@ impl App {
             );
         });
         ui.horizontal(|ui| {
-            let ok = icon_button(ui, ink, Icon::Ok, None, Vec2::new(40.0, 30.0), true, true)
-                .on_hover_text("OK: keep the changes (Enter)");
+            let ok = icon_button(
+                ui,
+                ink,
+                Icon::Ok,
+                None,
+                "OK",
+                Vec2::new(40.0, 30.0),
+                true,
+                true,
+            )
+            .on_hover_text("OK: keep the changes (Enter)");
             let cancel = icon_button(
                 ui,
                 ink,
                 Icon::Cancel,
                 None,
+                "Cancel",
                 Vec2::new(40.0, 30.0),
                 false,
                 true,
@@ -1631,5 +1659,100 @@ mod tests {
         ] {
             assert!(on_tabs.contains(&a), "{a:?} is on no tab");
         }
+    }
+    #[test]
+    fn every_menu_command_has_a_shortcut_or_is_reachable_by_keyboard() {
+        let in_menus: Vec<Action> = MENUS
+            .iter()
+            .flat_map(|(_, list)| list.iter().copied())
+            .collect();
+        let ctx = egui::Context::default();
+        for i in crate::actions::ACTIONS {
+            assert!(in_menus.contains(&i.action), "{} is in no menu", i.label);
+            assert!(
+                !ctx.format_shortcut(&i.shortcut).is_empty(),
+                "{} has no shortcut",
+                i.label
+            );
+        }
+        // Every command bar button is an action of the menus, a feature or study item of the
+        // Insert menu, or a tool of the open sketch, which the keyboard reaches on the bar.
+        for r in Ribbon::ALL {
+            for b in ribbon_buttons(r).iter().flat_map(|g| g.iter()) {
+                match b.cmd {
+                    Act(a) => assert!(in_menus.contains(&a), "{} is in no menu", b.label),
+                    Feature(_) | Insert(_) => assert!(
+                        insert_menu_buttons().any(|m| m.cmd == b.cmd),
+                        "{} is not in the Insert menu",
+                        b.label
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        // The standard views and display styles show the shortcuts of their actions.
+        for &a in menu("Standard views") {
+            assert!(
+                crate::viewtools::VIEWS
+                    .iter()
+                    .any(|v| crate::viewtools::view_action(v.0) == Some(a)),
+                "{a:?} is not a standard view"
+            );
+        }
+        // The bar's painted buttons take keyboard focus with Tab, say their name, and
+        // Enter presses them.
+        let mut clicked = vec![];
+        let mut focus_names = vec![];
+        let ink = Ink::of(&crate::theme::load().0[0]);
+        let names = ["Analyze", "Verify", "Stop"];
+        let frame = |events: Vec<egui::Event>, clicked: &mut Vec<&str>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| {
+                    for n in names {
+                        // Icons only, as on a narrow window: the name is still given.
+                        let r = icon_button(
+                            ui,
+                            ink,
+                            Icon::Analyze,
+                            None,
+                            n,
+                            Vec2::splat(36.0),
+                            false,
+                            true,
+                        );
+                        if r.clicked() {
+                            clicked.push(n);
+                        }
+                    }
+                });
+            })
+        };
+        let key = |k: egui::Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(vec![], &mut clicked);
+        for _ in 0..2 {
+            let out = frame(vec![key(egui::Key::Tab)], &mut clicked);
+            for e in &out.platform_output.events {
+                if let egui::output::OutputEvent::FocusGained(info) = e {
+                    focus_names.push(info.label.clone().unwrap_or_default());
+                }
+            }
+        }
+        assert_eq!(focus_names, ["Analyze", "Verify"]);
+        frame(vec![key(egui::Key::Enter)], &mut clicked);
+        assert_eq!(clicked, ["Verify"]);
     }
 }

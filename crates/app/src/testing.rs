@@ -28,6 +28,10 @@ pub struct TestRun {
     pub task: Task<Outcome>,
     pub revision: u64,
     pub name: &'static str,
+    /// What was asked for, for the project's studies.
+    pub inputs: Vec<(String, String)>,
+    /// The user pressed Stop: nothing of it goes into the studies.
+    pub cancelled: bool,
 }
 
 impl Default for Bench {
@@ -99,6 +103,12 @@ impl App {
             .entry(id)
             .or_insert_with(|| Values::defaults(test.as_ref(), &input.design))
             .clone();
+        let inputs = crate::history::test_inputs(
+            test.as_ref(),
+            &input.design,
+            &values,
+            input.density.is_some(),
+        );
         let wake = ctx.clone();
         let (live, tx) = Live::new(id);
         let ping = ctx.clone();
@@ -132,6 +142,8 @@ impl App {
             task,
             revision: self.doc.revision,
             name,
+            inputs,
+            cancelled: false,
         });
         b.layer = 0;
         b.number += 1;

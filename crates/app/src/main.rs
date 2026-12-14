@@ -4,6 +4,7 @@ mod actions;
 mod crt;
 mod dock;
 mod export;
+mod history;
 mod home;
 mod icons;
 mod import;
@@ -78,6 +79,8 @@ pub struct Run {
     revision: u64,
     number: u64,
     reported: bool,
+    /// The user pressed Stop: nothing of it goes into the studies.
+    cancelled: bool,
 }
 
 /// The final-shape analysis of a run's result.
@@ -204,6 +207,13 @@ pub struct App {
     still_bend: bool,
     /// A walk-through holds the probe here instead of the pointer.
     probe_pin: Option<Pos2>,
+    /// Finished runs and pictures on their way into the project's studies.
+    studies: (Sender<history::Mail>, Receiver<history::Mail>),
+    /// A study waiting for its picture of the view.
+    picture_due: Option<history::Due>,
+    /// Which studies go into the report (Report tab), and the one selected.
+    report_ticks: Vec<bool>,
+    report_pick: Option<usize>,
 }
 
 fn main() -> eframe::Result {
@@ -440,6 +450,10 @@ impl App {
             test_bend: false,
             still_bend: false,
             probe_pin: None,
+            studies: channel(),
+            picture_due: None,
+            report_ticks: vec![],
+            report_pick: None,
         }
     }
 
@@ -457,6 +471,8 @@ impl App {
     pub fn open_path(&mut self, p: &std::path::Path) {
         match self.doc.open(p) {
             Ok(()) => {
+                self.report_ticks.clear();
+                self.report_pick = None;
                 self.sketch = Default::default();
                 self.options.mode = Mode::Solid;
                 self.space = Space::Part;
@@ -640,6 +656,8 @@ impl App {
         let cad = d.cad.is_some();
         let built = d.solids.iter().any(|s| s.from_model);
         self.doc.replace(d, None);
+        self.report_ticks.clear();
+        self.report_pick = None;
         self.space = Space::Part;
         self.panel = Panel::Tree;
         self.editing_before = None;
@@ -798,14 +816,16 @@ impl App {
                 }
             }
             Action::Stop => {
-                if let Some(r) = &self.run {
+                if let Some(r) = &mut self.run {
                     r.handle.cancel();
+                    r.cancelled = r.handle.state() == RunState::Running;
                 }
                 if let Some(f) = &self.final_run {
                     f.task.cancel();
                 }
-                if let Some(t) = &self.bench.run {
+                if let Some(t) = &mut self.bench.run {
                     t.task.cancel();
+                    t.cancelled = t.task.running();
                 }
             }
             Action::ExportStl => self.export_stl(ctx),
@@ -899,6 +919,7 @@ impl App {
             revision: self.doc.revision,
             number: self.runs,
             reported: false,
+            cancelled: false,
         });
         self.show_model_view();
         if !self.options.mode.needs_result() || !analyze {
@@ -985,7 +1006,7 @@ impl App {
     }
 
     /// Results of an older design are dropped, and the scene follows what should be shown.
-    fn follow(&mut self) {
+    fn follow(&mut self, ctx: &egui::Context) {
         if self
             .run
             .as_ref()
@@ -1016,6 +1037,9 @@ impl App {
                     self.step_rate = Some(s.step_time.as_secs_f64() / cells);
                 }
             }
+        }
+        if done.is_some() {
+            self.record_run(Some(ctx));
         }
         match done {
             Some((RunState::Failed(m) | RunState::Infeasible(m), _)) => self.say(Level::Bad, m),
@@ -1049,7 +1073,12 @@ impl App {
         }
         if let Some(r) = &mut self.bench.run {
             let name = r.name;
-            match r.task.news() {
+            let news = r.task.news();
+            if let Some(o) = history::finished(news.as_ref(), r.cancelled) {
+                let (inputs, revision) = (r.inputs.clone(), r.revision);
+                self.record_test(&o, inputs, revision);
+            }
+            match news {
                 Some(Ok(o)) => {
                     for w in &o.warnings {
                         self.say(Level::Warn, format!("{name}: {w}"));
@@ -1697,7 +1726,8 @@ impl eframe::App for App {
         }
         self.step_player(&ctx, dt);
         let finished = self.run_shots(&ctx, dt * 1e3, frame.info().cpu_usage.unwrap_or(0.0) * 1e3);
-        self.follow();
+        self.follow(&ctx);
+        self.follow_history(&ctx);
         self.autosave();
         if (self.busy() && !self.paused) || self.verifying() || self.bench.running() {
             match self.power.busy_frame_ms {

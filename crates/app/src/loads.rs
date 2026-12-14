@@ -935,9 +935,17 @@ impl App {
             };
             ui.horizontal(|ui| {
                 let size = egui::vec2(22.0, 20.0);
-                let gone =
-                    crate::shell::icon_button(ui, ink, Icon::Cancel, None, size, false, true)
-                        .on_hover_text("Take this off the list");
+                let gone = crate::shell::icon_button(
+                    ui,
+                    ink,
+                    Icon::Cancel,
+                    None,
+                    "Remove",
+                    size,
+                    false,
+                    true,
+                )
+                .on_hover_text("Take this off the list");
                 if gone.clicked() {
                     remove = Some(k);
                 }

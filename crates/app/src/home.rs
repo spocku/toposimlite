@@ -9,6 +9,7 @@ use topo_core::Design;
 /// What a recent-work card asks for.
 enum CardAction {
     Open(String),
+    Report(String),
     Remove(String),
 }
 
@@ -142,7 +143,7 @@ impl App {
             return;
         }
         let list = self.recent.clone();
-        let card = Vec2::new(220.0, 214.0);
+        let card = Vec2::new(220.0, 246.0);
         let gap = 14.0;
         let columns = ((ui.available_width() + gap) / (card.x + gap))
             .floor()
@@ -166,6 +167,10 @@ impl App {
             });
         match asked {
             Some(CardAction::Open(p)) => self.open_path(std::path::Path::new(&p)),
+            Some(CardAction::Report(p)) => {
+                let ctx = ui.ctx().clone();
+                self.export_project_report(&ctx, &p);
+            }
             Some(CardAction::Remove(p)) => {
                 recent::remove(&p);
                 self.recent = recent::checked();
@@ -297,6 +302,29 @@ impl App {
         if exists {
             if resp.on_hover_text(&e.path).clicked() {
                 out = Some(CardAction::Open(e.path.clone()));
+            }
+            let br = Rect::from_min_max(
+                egui::pos2(rect.left() + 8.0, rect.bottom() - 32.0),
+                rect.right_bottom() - Vec2::new(8.0, 6.0),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(br)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            if child
+                .button("Open")
+                .on_hover_text(format!("Open {}", e.name))
+                .clicked()
+            {
+                out = Some(CardAction::Open(e.path.clone()));
+            }
+            if child
+                .button("Export report")
+                .on_hover_text("A PDF report of this project with all its saved studies")
+                .clicked()
+            {
+                out = Some(CardAction::Report(e.path.clone()));
             }
         } else {
             let br = Rect::from_min_size(

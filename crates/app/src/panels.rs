@@ -440,6 +440,9 @@ impl App {
     }
 
     pub fn right(&mut self, ui: &mut Ui) {
+        if self.ribbon == crate::shell::Ribbon::Report && self.tab != Tab::Tests {
+            self.report_panel(ui);
+        }
         if self.tab == Tab::Tests {
             self.tests_right(ui);
             return;
