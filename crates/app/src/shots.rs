@@ -263,6 +263,11 @@ fn summary(name: &str, v: &[f32]) -> String {
 }
 
 impl App {
+    /// The theme walks use for their everyday pictures: Workbench, or the one `--theme` names.
+    fn light_walk_theme(&self) -> &str {
+        self.walk_theme.as_deref().unwrap_or("Workbench")
+    }
+
     /// The final shape has been asked of the scene builder, so a current scene shows it.
     fn final_requested(&self) -> bool {
         self.submitted.is_some_and(|k| k.3)
@@ -706,7 +711,11 @@ impl App {
                         1280.0, 800.0,
                     )));
                     self.go_home();
-                    if let Some(i) = self.themes.iter().position(|t| t.name == "Workbench") {
+                    if let Some(i) = self
+                        .themes
+                        .iter()
+                        .position(|t| t.name == self.light_walk_theme())
+                    {
                         self.set_theme(ctx, i);
                     }
                     if name == "wb-home" {
@@ -763,7 +772,10 @@ impl App {
                         }
                         "s-part-1280" => {
                             self.layout = Default::default();
-                            if let Some(i) = self.themes.iter().position(|t| t.name == "Workbench")
+                            if let Some(i) = self
+                                .themes
+                                .iter()
+                                .position(|t| t.name == self.light_walk_theme())
                             {
                                 self.set_theme(ctx, i);
                             }
@@ -798,6 +810,8 @@ impl App {
                             } else {
                                 ("White Paper", crate::view::Style::Wireframe)
                             };
+                            // `--theme` shows the line styles in that theme instead.
+                            let theme = self.walk_theme.clone().unwrap_or(theme.into());
                             if let Some(i) = self.themes.iter().position(|t| t.name == theme) {
                                 self.set_theme(ctx, i);
                             }
@@ -820,7 +834,11 @@ impl App {
                         1280.0, 800.0,
                     )));
                     self.layout = Default::default();
-                    if let Some(i) = self.themes.iter().position(|t| t.name == "Workbench") {
+                    if let Some(i) = self
+                        .themes
+                        .iter()
+                        .position(|t| t.name == self.light_walk_theme())
+                    {
                         self.set_theme(ctx, i);
                     }
                     self.new_part();

@@ -159,6 +159,8 @@ pub struct App {
     toured: bool,
     /// A walk-through wants the tour on screen.
     tour_shown_in_walk: bool,
+    /// `--theme name`: the theme walks switch to where they would pick Workbench.
+    walk_theme: Option<String>,
     /// When theme files were last looked at, and their newest change then.
     theme_check: (Instant, u64),
     /// The home screen or a part.
@@ -232,6 +234,8 @@ fn main() -> eframe::Result {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_default();
+    // `--theme name` starts in that theme without saving it, for example for a walk.
+    let start_theme = after("--theme").and_then(|i| args.get(i + 1)).cloned();
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     // Half the logical processors: with every one busy, the interface shares a core with a
     // worker and Verify made frames late (13 of 1,089 over 16 ms with 14 workers, none with 8,
@@ -310,6 +314,14 @@ fn main() -> eframe::Result {
             if app.scripted {
                 app.space = Space::Part;
             }
+            if let Some(i) = start_theme
+                .as_ref()
+                .and_then(|n| app.themes.iter().position(|t| &t.name == n))
+            {
+                app.theme_index = i;
+                app.font = app.themes[i].apply(&cc.egui_ctx);
+                app.walk_theme = start_theme;
+            }
             if let Some(p) = open {
                 app.open_path(&p);
             }
@@ -334,11 +346,11 @@ impl App {
         let modeler = modeling::Modeler::new(move || wake.request_repaint());
         let (themes, problems) = theme::load();
         let settings = load_settings().unwrap_or(serde_json::Value::Null);
-        // New installs start with the light Workbench theme.
+        // New installs start with the dark Amber theme.
         let theme_index = settings["theme"]
             .as_str()
             .and_then(|name| themes.iter().position(|t| t.name == name))
-            .or_else(|| themes.iter().position(|t| t.name == "Workbench"))
+            .or_else(|| themes.iter().position(|t| t.name == theme::DEFAULT_THEME))
             .unwrap_or(0);
         let ramp_choice = match (
             settings["results_ramp"].as_str(),
@@ -423,6 +435,7 @@ impl App {
             tour: (!toured).then_some(0),
             toured,
             tour_shown_in_walk: false,
+            walk_theme: None,
             theme_check: (Instant::now(), theme::stamp()),
             tube: Default::default(),
             log: problems.into_iter().map(|p| (Level::Warn, p)).collect(),

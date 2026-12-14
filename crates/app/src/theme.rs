@@ -116,6 +116,9 @@ pub enum ResultsRamp {
     Theme,
 }
 
+/// The theme a new install starts in.
+pub const DEFAULT_THEME: &str = "Amber";
+
 /// Number of bands in a banded plot.
 pub const BANDS: u32 = 12;
 
@@ -222,6 +225,7 @@ pub fn load() -> (Vec<Theme>, Vec<String>) {
         include_str!("../../../assets/themes/blueprint.json"),
         include_str!("../../../assets/themes/paper.json"),
         include_str!("../../../assets/themes/workbench.json"),
+        include_str!("../../../assets/themes/amber.json"),
     ]
     .iter()
     .map(|t| serde_json::from_str(t).expect("built-in theme is valid"))
@@ -486,9 +490,9 @@ mod tests {
     #[test]
     fn built_in_themes_load_with_valid_colours() {
         let (t, _) = load();
-        assert!(t.len() >= 4);
+        assert!(t.len() >= 6);
         assert_eq!(t[0].name, "CRT");
-        for t in &t[..4] {
+        for t in &t[..6] {
             let mut all = vec![
                 &t.background,
                 &t.phosphor,
@@ -506,7 +510,15 @@ mod tests {
                 &t.danger,
                 &t.info,
             ];
-            for c in [&t.data, &t.geometry, &t.ring, &t.neon, &t.floor_glow] {
+            for c in [
+                &t.data,
+                &t.geometry,
+                &t.ring,
+                &t.neon,
+                &t.floor_glow,
+                &t.part,
+                &t.edges,
+            ] {
                 all.extend(c);
             }
             all.extend(&t.card);
@@ -528,8 +540,12 @@ mod tests {
 
     #[test]
     fn every_preset_uses_the_vcr_font_for_all_text() {
-        // Workbench uses the system font, or the built-in one.
-        for t in load().0.iter().filter(|t| t.name != "Workbench") {
+        // Workbench and Amber use the system font, or the built-in one.
+        for t in load()
+            .0
+            .iter()
+            .filter(|t| t.name != "Workbench" && t.name != "Amber")
+        {
             assert_eq!(
                 t.fonts.first().map(String::as_str),
                 Some("VCR_OSD_MONO_1.001.ttf"),
@@ -620,6 +636,57 @@ mod tests {
         // Black on white is the largest contrast there is.
         assert!((contrast(Color32::BLACK, Color32::WHITE) - 21.0).abs() < 1e-6);
         assert_eq!(t.results_ramp, ResultsRamp::Rainbow);
+    }
+
+    #[test]
+    fn amber_theme_contrast() {
+        let t = load().0.into_iter().find(|t| t.name == "Amber").unwrap();
+        // The CRT colours, without the tube.
+        assert_eq!(t.background, "#000000");
+        assert_eq!(t.accent, "#fd5b00");
+        assert_eq!(t.text, "#ffa062");
+        assert_eq!(t.fonts[0], "segoeui.ttf");
+        assert!(!t.effects.any(), "no screen effects");
+        assert_eq!(t.results_ramp, ResultsRamp::Rainbow);
+        assert!(t.part.is_some() && t.edges.is_some() && t.viewport.is_some());
+        let c = |s: &str| color(s);
+        let (back, card) = (c(&t.background), c(&t.card[1]));
+        let (widget, hover) = (c(&t.widget), c(&t.widget_hover));
+        // Normal text: 4.5 to 1 on everything it is drawn on.
+        for (name, fg) in [
+            ("text", &t.text),
+            ("text_dim", &t.text_dim),
+            ("heading", &t.heading),
+            ("accent", &t.accent),
+            ("success", &t.success),
+            ("warning", &t.warning),
+            ("danger", &t.danger),
+            ("info", &t.info),
+        ] {
+            for (on, bg) in [
+                ("background", back),
+                ("card", card),
+                ("widget", widget),
+                ("hover", hover),
+            ] {
+                let r = contrast(c(fg), bg);
+                assert!(r >= 4.5, "{name} on {on}: {r:.2}");
+            }
+        }
+        let r = contrast(c(&t.on_accent), c(&t.accent));
+        assert!(r >= 4.5, "on_accent on accent: {r:.2}");
+        // Control edges: 3 to 1 against the card and the window.
+        for bg in [back, card, widget] {
+            let r = contrast(c(&t.card_edge), bg);
+            assert!(r >= 3.0, "card_edge {r:.2}");
+        }
+        // Edge lines on the part, and on the white faces of hidden lines.
+        let edges = c(t.edges.as_ref().unwrap());
+        assert!(contrast(edges, c(t.part.as_ref().unwrap())) >= 3.0);
+        assert!(contrast(edges, Color32::from_gray(232)) >= 3.0);
+        // The part stands out from the viewport.
+        let top = c(&t.viewport.as_ref().unwrap()[0]);
+        assert!(contrast(c(t.part.as_ref().unwrap()), top) >= 3.0);
     }
 
     #[test]
