@@ -488,7 +488,7 @@ impl App {
                     );
                     // A picture only of the result as it is shown, for the design it answers.
                     if revision == self.doc.revision {
-                        self.picture_due = Some(Due {
+                        self.picture_due.push_back(Due {
                             study: self.doc.design.history[i].clone(),
                             tab,
                             frames: 4,
@@ -501,14 +501,17 @@ impl App {
             }
         }
         let current = self.scene_is_current();
-        let Some(due) = &mut self.picture_due else {
+        // One at a time, oldest first; each waits for its own frames.
+        let Some(due) = self.picture_due.front_mut() else {
             return;
         };
         let shown = self.space == crate::shell::Space::Part
             && self.tab == due.tab
             && self.view_rect.is_positive();
         if !shown {
-            self.picture_due = None;
+            // Its result is no longer on screen: it stays without a picture.
+            self.picture_due.pop_front();
+            ctx.request_repaint();
             return;
         }
         if due.frames > 0 {
@@ -519,7 +522,7 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        let study = Box::new(self.picture_due.take().unwrap().study);
+        let study = Box::new(self.picture_due.pop_front().unwrap().study);
         let (view, ppp, mail, wake) = (
             self.view_rect,
             ctx.pixels_per_point(),
@@ -605,15 +608,65 @@ impl App {
                     self.report_pick.is_some(),
                     egui::Button::new("Delete study"),
                 )
-                .on_hover_text("Take the selected study out of the project")
+                .on_hover_text("Take the selected study out of the project, after asking")
                 .on_disabled_hover_text("Click a study's name to select it first");
             if r.clicked() {
-                if let Some(i) = self.report_pick.take() {
-                    delete(&mut self.doc.design, &mut self.report_ticks, i);
-                }
+                self.ask_delete_study();
             }
         });
+        self.delete_prompt(ui);
         ui.separator();
+    }
+
+    /// Asks before taking the selected study out; the Report tab shows the question.
+    pub(crate) fn ask_delete_study(&mut self) {
+        if let Some(i) = self
+            .report_pick
+            .filter(|&i| i < self.doc.design.history.len())
+        {
+            self.delete_asked = Some(i);
+            self.delete_focus = true;
+            if self.ribbon != crate::shell::Ribbon::Report {
+                self.set_ribbon(crate::shell::Ribbon::Report);
+            }
+        }
+    }
+
+    /// "Delete <title>? Delete / Cancel". Cancel has the keyboard first; Tab reaches Delete,
+    /// Esc cancels.
+    fn delete_prompt(&mut self, ui: &mut egui::Ui) {
+        let Some(i) = self.delete_asked else { return };
+        let Some(title) = self.doc.design.history.get(i).map(|s| s.title.clone()) else {
+            self.delete_asked = None;
+            return;
+        };
+        let fresh = std::mem::take(&mut self.delete_focus);
+        let mut answer = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(format!("Delete {title}? It cannot be undone."));
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    answer = Some(true);
+                }
+                let cancel = ui.button("Cancel");
+                if fresh {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() || ui.input(|k| k.key_pressed(egui::Key::Escape)) {
+                    answer = Some(false);
+                }
+            });
+        });
+        match answer {
+            Some(true) => {
+                delete(&mut self.doc.design, &mut self.report_ticks, i);
+                self.report_pick = None;
+                self.delete_asked = None;
+                self.say(crate::Level::Info, format!("Deleted the study {title}."));
+            }
+            Some(false) => self.delete_asked = None,
+            None => {}
+        }
     }
 
     /// The project report of the ticked studies, as PDF or HTML.

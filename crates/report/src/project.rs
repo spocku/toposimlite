@@ -669,6 +669,17 @@ mod tests {
     }
 
     #[test]
+    fn pdf_holds_only_listed_studies() {
+        let d = design(3, true);
+        let mut files = HashMap::new();
+        let src = typst_source(&d, &[], &[0, 2], &mut files);
+        assert!(src.contains("Study_A") && src.contains("Study_C"));
+        assert!(!src.contains("Study_B"));
+        let pdf = project_pdf(&d, &[], &[0, 2]).unwrap();
+        assert!(pdf.starts_with(b"%PDF"));
+    }
+
+    #[test]
     fn pdf_with_curves_compiles() {
         let pdf = project_pdf(&design(2, true), &["Box".into()], &[0, 1]).unwrap();
         assert!(pdf.starts_with(b"%PDF"));

@@ -210,7 +210,11 @@ pub struct App {
     /// Finished runs and pictures on their way into the project's studies.
     studies: (Sender<history::Mail>, Receiver<history::Mail>),
     /// A study waiting for its picture of the view.
-    picture_due: Option<history::Due>,
+    picture_due: VecDeque<history::Due>,
+    /// The study waiting for the user to confirm its deletion.
+    delete_asked: Option<usize>,
+    /// The question just opened: Cancel takes the keyboard.
+    delete_focus: bool,
     /// Which studies go into the report (Report tab), and the one selected.
     report_ticks: Vec<bool>,
     report_pick: Option<usize>,
@@ -451,7 +455,9 @@ impl App {
             still_bend: false,
             probe_pin: None,
             studies: channel(),
-            picture_due: None,
+            picture_due: VecDeque::new(),
+            delete_asked: None,
+            delete_focus: false,
             report_ticks: vec![],
             report_pick: None,
         }
@@ -732,6 +738,9 @@ impl App {
             }
             Action::Verify => has() && !self.busy() && !self.verifying(),
             Action::Pause => self.busy(),
+            Action::DeleteStudy => self
+                .report_pick
+                .is_some_and(|i| i < self.doc.design.history.len()),
             Action::Stop => self.busy() || self.verifying() || self.bench.running(),
             Action::Bend => has() || self.bench.outcome().is_some_and(|o| o.view.is_some()),
             Action::RunTest => {
@@ -831,7 +840,7 @@ impl App {
             Action::ExportStl => self.export_stl(ctx),
             Action::ExportObj => self.export_obj(ctx),
             Action::ExportCsv => self.export_csv(ctx),
-            Action::ExportReport => self.export_report(ctx),
+            Action::ExportReport => self.export_studies(ctx, false),
             Action::Tour => {
                 self.tour = if self.tour.is_some() { None } else { Some(0) };
             }
@@ -867,7 +876,8 @@ impl App {
             Action::ImportPart => self.import_part(),
             Action::ExportDxf => self.export_dxf(ctx),
             Action::ExportDrawing => self.export_drawing(ctx),
-            Action::ExportPdf => self.export_pdf(ctx),
+            Action::ExportPdf => self.export_studies(ctx, true),
+            Action::DeleteStudy => self.ask_delete_study(),
         }
     }
 

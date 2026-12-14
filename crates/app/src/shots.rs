@@ -158,7 +158,16 @@ const WALKS: [(&str, &[&str]); 16] = [
         ],
     ),
     ("window", &["w-main", "w-window", "w-panel", "w-docked"]),
-    ("studies", &["r-analyze", "r-tension", "r-report", "r-home"]),
+    (
+        "studies",
+        &[
+            "r-analyze",
+            "r-tension",
+            "r-report",
+            "r-delete-ask",
+            "r-home",
+        ],
+    ),
     (
         "shell",
         &[
@@ -533,6 +542,10 @@ impl App {
                         })
                         .collect();
                     s.notes.push(format!("r-report: {}", kept.join(" / ")));
+                }
+                "r-delete-ask" => {
+                    self.report_pick = Some(0);
+                    self.do_action(ctx, Action::DeleteStudy);
                 }
                 "r-home" => self.go_home(),
                 "4-report" => {
@@ -1110,7 +1123,7 @@ impl App {
                     crate::history::TEST
                 };
                 !busy
-                    && self.picture_due.is_none()
+                    && self.picture_due.is_empty()
                     && self
                         .doc
                         .design

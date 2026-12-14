@@ -42,6 +42,7 @@ pub enum Action {
     ExportDrawing,
     ExportPdf,
     LowPower,
+    DeleteStudy,
 }
 
 pub struct Info {
@@ -110,7 +111,7 @@ pub const ACTIONS: &[Info] = &[
     info(Action::NextTheme, "next-theme", "Theme", "Next theme", NONE, Key::F9),
     info(Action::ExportObj, "export-obj", "Export OBJ...", "Save the shown solid as an OBJ mesh (mm)", CTRL_SHIFT, Key::E),
     info(Action::ExportCsv, "export-csv", "Export results (CSV)...", "Save the last test's or run's numbers as a table", CTRL_SHIFT, Key::C),
-    info(Action::ExportReport, "export-report", "Report (HTML)...", "Save a one-page report with a picture; print it to PDF from a browser", CTRL, Key::R),
+    info(Action::ExportReport, "export-report", "Report (HTML)...", "The project report as a web page: the part and the ticked studies (Report tab)", CTRL, Key::R),
     info(Action::Tour, "tour", "Show me around", "A short guided tour of the steps", NONE, Key::F11),
     info(Action::LeftPanel, "left-panel", "Left panel", "Show or hide the steps on the left", CTRL, Key::L),
     info(Action::RightPanel, "right-panel", "Right panel", "Show or hide the results on the right", CTRL, Key::K),
@@ -118,7 +119,8 @@ pub const ACTIONS: &[Info] = &[
     info(Action::ImportPart, "import-part", "Import STL/OBJ...", "Bring in a part made elsewhere as the solid, a must-stay region or a hole", CTRL, Key::I),
     info(Action::ExportDxf, "export-dxf", "Export DXF outline...", "Cut the shown solid at mid-depth and save the outline for CAD or laser cutting (mm)", CTRL_SHIFT, Key::D),
     info(Action::ExportDrawing, "export-drawing", "Drawing (ISO 128, SVG)...", "Three first-angle views with hidden lines, overall dimensions and a title block", CTRL_SHIFT, Key::W),
-    info(Action::ExportPdf, "export-pdf", "Report (PDF)...", "The report as a PDF, with the picture and the drawing sheet", CTRL_SHIFT, Key::R),
+    info(Action::ExportPdf, "export-pdf", "Report (PDF)...", "The project report as a PDF: the part and the ticked studies (Report tab)", CTRL_SHIFT, Key::R),
+    info(Action::DeleteStudy, "delete-study", "Delete study...", "Take the study selected on the Report tab out of the project, after asking", CTRL_SHIFT, Key::Delete),
     info(Action::LowPower, "low-power", "Low power", "For older or integrated-graphics computers: smaller models, slower redraws, no effects", CTRL_SHIFT, Key::P),
 ];
 
@@ -146,7 +148,7 @@ mod tests {
 
     #[test]
     fn every_action_is_listed() {
-        // LowPower is the last variant.
-        assert_eq!(ACTIONS.len(), Action::LowPower as usize + 1);
+        // DeleteStudy is the last variant.
+        assert_eq!(ACTIONS.len(), Action::DeleteStudy as usize + 1);
     }
 }

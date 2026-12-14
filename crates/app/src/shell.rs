@@ -289,8 +289,9 @@ const DRAWING: &[&[Button]] = &[
 #[rustfmt::skip]
 const REPORT: &[&[Button]] = &[
     &[
-        b("PDF report", Icon::Pdf, Act(Action::ExportPdf), "The report as a PDF, with a picture and the drawing sheet"),
-        b("HTML report", Icon::Html, Act(Action::ExportReport), "A one-page report with a picture, for any browser"),
+        b("PDF report", Icon::Pdf, Act(Action::ExportPdf), "The project report as a PDF: the part and the studies ticked in the list"),
+        b("HTML report", Icon::Html, Act(Action::ExportReport), "The project report as a web page: the part and the studies ticked in the list"),
+        b("Delete study", Icon::Cancel, Act(Action::DeleteStudy), "Take the selected study out of the project, after asking"),
         b("Results CSV", Icon::Table, Act(Action::ExportCsv), "Save the last test's or run's numbers as a table"),
     ],
 ];
@@ -303,7 +304,7 @@ pub const MENUS: &[(&str, &[Action])] = &[
     ("File", &[Action::New, Action::Open, Action::Save, Action::SaveAs]),
     ("Import", &[Action::ImportPart]),
     ("Export", &[Action::ExportStl, Action::ExportObj, Action::ExportDxf, Action::ExportDrawing, Action::ExportCsv]),
-    ("Report", &[Action::ExportPdf, Action::ExportReport]),
+    ("Report", &[Action::ExportPdf, Action::ExportReport, Action::DeleteStudy]),
     ("Edit", &[Action::Undo, Action::Redo, Action::Delete]),
     ("Go to", &[Action::Model, Action::Sketch, Action::Tests]),
     ("Panels", &[Action::LeftPanel, Action::RightPanel]),
@@ -1689,6 +1690,15 @@ mod tests {
                     _ => {}
                 }
             }
+        }
+        // The report commands are the project report of the ticked studies, with their
+        // shortcuts, and deleting a study is a menu command too.
+        assert_eq!(
+            menu("Report"),
+            [Action::ExportPdf, Action::ExportReport, Action::DeleteStudy]
+        );
+        for a in [Action::ExportPdf, Action::ExportReport] {
+            assert!(crate::actions::get(a).hint.contains("ticked studies"));
         }
         // The standard views and display styles show the shortcuts of their actions.
         for &a in menu("Standard views") {
