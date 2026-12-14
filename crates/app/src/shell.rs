@@ -410,7 +410,7 @@ pub fn icon_button(
             egui::Stroke::new(1.0, ink.accent.gamma_multiply(0.7)),
             egui::StrokeKind::Inside,
         );
-    } else if enabled && (resp.hovered() || resp.has_focus()) {
+    } else if enabled && resp.hovered() {
         p.rect_filled(rect, r, ink.hover);
         p.rect_stroke(
             rect,
@@ -419,8 +419,18 @@ pub fn icon_button(
             egui::StrokeKind::Inside,
         );
     }
+    // A keyboard focus ring in the accent, on top of any other state.
+    if enabled && resp.has_focus() {
+        p.rect_stroke(
+            rect,
+            r,
+            egui::Stroke::new(2.0, ink.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // Half strength keeps a disabled label at 3 to 1 or more on the panel.
     let fg = if !enabled {
-        ink.text.gamma_multiply(0.35)
+        ink.text.gamma_multiply(0.5)
     } else if on {
         ink.accent
     } else {
@@ -689,11 +699,17 @@ impl App {
                 ui.label(RichText::new("TopoSimLite").strong().color(ink.text));
                 ui.add_space(10.0);
             }
+            // Menu names are plain words until pointed at, as in any desktop menu bar.
+            let saved = ui.visuals().widgets.inactive;
+            let w = &mut ui.visuals_mut().widgets.inactive;
+            w.bg_stroke = egui::Stroke::NONE;
+            w.weak_bg_fill = Color32::TRANSPARENT;
             if tiny {
                 ui.menu_button("Menu", |ui| self.menus(ui));
             } else {
                 self.menus(ui);
             }
+            ui.visuals_mut().widgets.inactive = saved;
             ui.add_space(10.0);
             let quick = [
                 (Icon::Home, None),
@@ -969,7 +985,7 @@ impl App {
     pub fn command_bar_height(&self) -> f32 {
         let t = self.theme();
         let small = (t.text_size * 0.86).max(11.0);
-        (t.text_size + 14.0) + (24.0 + small + 22.0)
+        (t.text_size + 14.0) + (24.0 + small + 26.0)
     }
 
     pub fn command_bar(&mut self, ui: &mut Ui) {
@@ -1520,7 +1536,12 @@ impl App {
                     self.dim_text(ui, format!("frame {m:.1} / {w:.0} ms"));
                 }
                 if !self.arrangement.tiny_top {
-                    self.dim_text(ui, self.solver_name.clone());
+                    // Walks write pictures for the documents: no product names in them.
+                    let name = match self.solver_name.split_once(" (") {
+                        Some((_, kind)) if self.scripted => format!("Graphics card ({kind}"),
+                        _ => self.solver_name.clone(),
+                    };
+                    self.dim_text(ui, name);
                 }
                 ui.separator();
                 egui::ComboBox::from_id_salt("units")

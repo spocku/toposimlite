@@ -44,7 +44,7 @@ fn short(v: f64) -> String {
 
 /// A plot with a line across it at `cursor` along x (SI), such as the moment played back.
 pub fn plot_at(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2, cursor: Option<f64>) {
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let p = ui.painter_at(rect);
     let font = FontId::proportional(t.text_size * 0.85);
     let (ink, dim) = (color(&t.text), color(&t.text_dim));
@@ -94,14 +94,47 @@ pub fn plot_at(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2, curs
             hi[a] = hi[a].max(q[a]);
         }
     }
-    let title = c.title.to_string();
-    p.text(
-        rect.left_top() + Vec2::new(6.0, 4.0),
-        Align2::LEFT_TOP,
-        title,
+    // Title and y axis cut short to the plot's width; the whole of both on hover.
+    let room = rect.width() - 12.0;
+    let (title, cut) = crate::fit::line(ui, &c.title, font.clone(), ink, room);
+    p.galley(rect.left_top() + Vec2::new(6.0, 4.0), title, ink);
+    let axis = |name: &str, unit: &str| {
+        if unit.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} ({unit})")
+        }
+    };
+    let y_name = axis(&c.y.label, uy);
+    // Line names sit at the right of the y axis row, outside the plotted area, so a line
+    // never runs through them. With one line its name is the y axis already.
+    let names: Vec<(usize, std::sync::Arc<egui::Galley>)> = if c.lines.len() > 1 {
+        c.lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                (
+                    i,
+                    ui.painter().layout_no_wrap(l.0.clone(), font.clone(), ink),
+                )
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let names_w: f32 = names.iter().map(|(_, g)| g.size().x + 30.0).sum();
+    let (y_galley, y_cut) = crate::fit::line(
+        ui,
+        &y_name,
         font.clone(),
-        ink,
+        dim,
+        room - names_w.min(room * 0.6),
     );
+    let y_w = y_galley.size().x;
+    p.galley(rect.left_top() + Vec2::new(6.0, 22.0), y_galley, dim);
+    if cut || y_cut {
+        resp.on_hover_text(format!("{}\n{y_name}", c.title));
+    }
     if !lo[0].is_finite() {
         p.text(
             rect.center(),
@@ -182,25 +215,10 @@ pub fn plot_at(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2, curs
             v += s;
         }
     }
-    let axis = |name: &str, unit: &str| {
-        if unit.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{name} ({unit})")
-        }
-    };
     p.text(
         Pos2::new(area.center().x, rect.bottom() - 2.0),
         Align2::CENTER_BOTTOM,
         axis(&c.x.label, ux),
-        font.clone(),
-        dim,
-    );
-    // Under the title rather than beside it, so the two never run into each other.
-    p.text(
-        Pos2::new(rect.left() + 6.0, rect.top() + 22.0),
-        Align2::LEFT_TOP,
-        axis(&c.y.label, uy),
         font.clone(),
         dim,
     );
@@ -217,21 +235,22 @@ pub fn plot_at(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2, curs
         let c32 = colours[i % colours.len()];
         let path: Vec<Pos2> = line.iter().map(|q| to(*q)).collect();
         p.add(egui::Shape::line(path, Stroke::new(2.0, c32)));
-        let y = area.top() + 4.0 + 15.0 * i as f32;
+    }
+    // Right to left from the plot's right edge, as many names as fit beside the y axis.
+    let mut x = rect.right() - 8.0;
+    for (i, g) in names.iter().rev() {
+        let w = g.size().x + 22.0;
+        if x - w < rect.left() + 6.0 + y_w + 12.0 {
+            break;
+        }
+        x -= w;
+        let y = rect.top() + 22.0 + g.size().y / 2.0;
         p.line_segment(
-            [
-                Pos2::new(area.left() + 8.0, y + 6.0),
-                Pos2::new(area.left() + 24.0, y + 6.0),
-            ],
-            Stroke::new(2.0, c32),
+            [Pos2::new(x, y), Pos2::new(x + 16.0, y)],
+            Stroke::new(2.0, colours[*i % colours.len()]),
         );
-        p.text(
-            Pos2::new(area.left() + 28.0, y),
-            Align2::LEFT_TOP,
-            &c.lines[i].0,
-            font.clone(),
-            ink,
-        );
+        p.galley(Pos2::new(x + 20.0, rect.top() + 22.0), g.clone(), ink);
+        x -= 10.0;
     }
     if let Some(x) = cursor.filter(|_| !c.log[0]) {
         let x = to([x / kx, lo[1]]).x;

@@ -190,17 +190,15 @@ impl App {
     pub(crate) fn material_form(&mut self, ui: &mut Ui) {
         let materials = library();
         let name = self.doc.design.material.name.clone();
-        egui::ComboBox::from_id_salt("material")
-            .selected_text(name)
-            .width(ui.available_width() - 8.0)
-            .show_ui(ui, |ui| {
-                for m in materials {
-                    let on = self.doc.design.material == m;
-                    if ui.selectable_label(on, &m.name).clicked() {
-                        self.doc.design.material = m;
-                    }
+        let design = &mut self.doc.design;
+        crate::fit::combo(ui, "material", name, |ui| {
+            for m in materials {
+                let on = design.material == m;
+                if ui.selectable_label(on, &m.name).clicked() {
+                    design.material = m;
                 }
-            });
+            }
+        });
         self.material_values(ui);
     }
 

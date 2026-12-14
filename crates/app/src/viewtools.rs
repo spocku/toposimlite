@@ -323,6 +323,7 @@ impl App {
             }
             if optimized {
                 ui.label("Show above");
+                ui.add_space(4.0);
                 ui.add(egui::Slider::new(&mut self.options.threshold, 0.1..=0.9).fixed_decimals(2))
                     .on_hover_text("Cells fuller than this are drawn");
             }
@@ -458,8 +459,28 @@ impl App {
                 }
             }
             if facing > 0.35 {
-                let font = FontId::proportional((9.0 + 3.0 * facing).min(12.0));
-                p.text(c, Align2::CENTER_CENTER, label, font, ink.text);
+                // Smaller on a face seen at a slant, so the name stays inside its face.
+                let room = 2.0 * au.length() * 0.74;
+                let mut size = (9.0 + 3.0 * facing).min(12.0);
+                let wide = |z: f32| {
+                    ui.painter()
+                        .layout_no_wrap(label.into(), FontId::proportional(z), ink.text)
+                        .size()
+                        .x
+                };
+                let w = wide(size);
+                if w > room {
+                    size *= room / w;
+                }
+                if size >= 7.5 {
+                    p.text(
+                        c,
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(size),
+                        ink.text,
+                    );
+                }
             }
         }
         resp.widget_info(|| {
@@ -569,12 +590,19 @@ impl App {
         let stops = t.result_stops();
         let bands = t.bands();
         let small = FontId::proportional(t.text_size * 0.8);
+        // A scale that stops below the peak on purpose (a hot spot would wash out the rest)
+        // says so on its top band, so the top tick never reads as the largest value.
+        // Safety factors stop at 5 by design.
+        let clipped = !l.signed
+            && (l.peak > l.high + 1e-9 * l.high.abs().max(1e-30)
+                || (self.scene.mode == Mode::Safety && l.title.is_none()));
         let ticks: Vec<String> = (0..7)
             .map(|i| {
                 let v = l.low + (l.high - l.low) * i as f64 / 6.0;
                 match (l.signed, i) {
                     (true, 0) => format!("{} compression", show(v)),
                     (true, 6) => format!("{} tension", show(v)),
+                    (false, 6) if clipped => format!("\u{2265} {}", show(v)),
                     _ => show(v),
                 }
             })
@@ -612,12 +640,15 @@ impl App {
             } else {
                 56.0
             };
-        let h = (rect.bottom() - 110.0 - (top + 52.0) - 28.0).clamp(80.0, 280.0);
+        // Without a highest value line the bar moves up under the title.
+        let head = if peak.is_empty() { 34.0 } else { 52.0 };
+        let foot = if low.is_empty() { 14.0 } else { 30.0 };
+        let h = (rect.bottom() - 110.0 - (top + head) - 28.0).clamp(80.0, 280.0);
         let card = Rect::from_min_size(
             Pos2::new(rect.left() + 10.0, top),
-            Vec2::new(width, h + 52.0 + 30.0),
+            Vec2::new(width, h + head + foot),
         );
-        let bar = Rect::from_min_size(card.left_top() + Vec2::new(10.0, 52.0), Vec2::new(18.0, h));
+        let bar = Rect::from_min_size(card.left_top() + Vec2::new(10.0, head), Vec2::new(18.0, h));
         let back = color(&t.card[1]).to_opaque().gamma_multiply(0.9);
         p.rect_filled(card, CornerRadius::same(t.radius), back);
         p.rect_stroke(

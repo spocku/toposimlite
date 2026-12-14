@@ -4,6 +4,7 @@ mod actions;
 mod crt;
 mod dock;
 mod export;
+mod fit;
 mod history;
 mod home;
 mod icons;

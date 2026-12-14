@@ -2430,13 +2430,11 @@ fn choose(
         .find(|(k, _)| k == v)
         .map(|(_, n)| n.clone())
         .unwrap_or_else(|| "(pick one)".into());
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(shown)
-        .show_ui(ui, |ui| {
-            for (k, n) in list {
-                ui.selectable_value(v, *k, n);
-            }
-        });
+    crate::fit::combo(ui, id, shown, |ui| {
+        for (k, n) in list {
+            ui.selectable_value(v, *k, n);
+        }
+    });
 }
 
 fn feature_checks(ui: &mut Ui, features: &mut Vec<usize>, solids: &[(usize, String)]) {
@@ -2501,15 +2499,13 @@ fn plane_choice(
         .unwrap_or_else(|| "Picked face".into());
     ui.horizontal(|ui| {
         ui.label("Plane");
-        egui::ComboBox::from_id_salt(id)
-            .selected_text(shown)
-            .show_ui(ui, |ui| {
-                for (n, p) in list {
-                    if ui.selectable_label(false, n).clicked() {
-                        *plane = p.clone();
-                    }
+        crate::fit::combo(ui, id, shown, |ui| {
+            for (n, p) in list {
+                if ui.selectable_label(false, n).clicked() {
+                    *plane = p.clone();
                 }
-            });
+            }
+        });
     });
 }
 

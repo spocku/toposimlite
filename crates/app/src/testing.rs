@@ -223,13 +223,12 @@ impl App {
                     }
                     Kind::Choice(list) => {
                         let mut i = v as usize;
-                        egui::ComboBox::from_id_salt(p.key)
-                            .selected_text(list.get(i).cloned().unwrap_or_default())
-                            .show_ui(ui, |ui| {
-                                for (k, name) in list.iter().enumerate() {
-                                    ui.selectable_value(&mut i, k, name);
-                                }
-                            });
+                        let shown = list.get(i).cloned().unwrap_or_default();
+                        crate::fit::combo(ui, p.key, shown, |ui| {
+                            for (k, name) in list.iter().enumerate() {
+                                ui.selectable_value(&mut i, k, name);
+                            }
+                        });
                         v = i as f64;
                     }
                     Kind::Switch => {

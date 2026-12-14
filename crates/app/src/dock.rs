@@ -106,8 +106,9 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let hide = if drawer { "Close" } else { "Hide" };
+                // Same size as the place buttons beside it.
                 if ui
-                    .small_button(hide)
+                    .add(egui::Button::new(RichText::new(hide).small()))
                     .on_hover_text("Hide this panel (View menu brings it back)")
                     .clicked()
                 {
