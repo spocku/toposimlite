@@ -86,24 +86,36 @@ const MARGIN_CELLS: f64 = 2.0;
 /// (first if there was none). Picked faces follow: indices of other solids are kept pointing at
 /// the same solid, and faces on the model (and, when the model is the only body, every
 /// support and load box) move with it. Boxes picked in the 3D view move when they sit on the
-/// model and stay when they sit on another part. An empty build removes the model solid and
-/// forgets the faces and boxes picked on it.
+/// model and stay when they sit on another part. An empty (or failed) build empties the model
+/// solid but keeps its place, the design box and every pick: a sketch mid-edit often builds
+/// nothing for a moment, and the picks follow the next part that does build.
 pub fn apply(design: &mut Design, built: &Built) {
     let had_model = design.solids.iter().any(|s| s.from_model);
+    if built.tris.is_empty() {
+        for s in design.solids.iter_mut().filter(|s| s.from_model) {
+            if !s.part.triangles().is_empty() {
+                s.part = Part::new(s.part.name.clone(), vec![]);
+            }
+        }
+        return;
+    }
+    // The model was emptied by an earlier build: boxes picked on it are the ones not on
+    // another part.
+    let old_empty = had_model
+        && design
+            .solids
+            .iter()
+            .filter(|s| s.from_model)
+            .all(|s| s.part.triangles().is_empty());
     let at = design.solids.iter().position(|s| s.from_model).unwrap_or(0);
-    let keep = !built.tris.is_empty();
     // New index of every old solid: others shift around the one model solid at `at`.
     let mut map: Vec<Option<usize>> = vec![];
     let mut others = 0;
     for s in &design.solids {
         if s.from_model {
-            map.push(keep.then_some(at));
+            map.push(Some(at));
         } else {
-            map.push(Some(if keep && others >= at {
-                others + 1
-            } else {
-                others
-            }));
+            map.push(Some(if others >= at { others + 1 } else { others }));
             others += 1;
         }
     }
@@ -123,6 +135,9 @@ pub fn apply(design: &mut Design, built: &Built) {
     let on_old_model = |r: &Region| {
         let c: V3 = std::array::from_fn(|a| 0.5 * (r.min[a] + r.max[a]));
         let reach = (0..3).map(|a| r.max[a] - r.min[a]).fold(0.0, f64::max);
+        if old_empty {
+            return nearest(c, false) > reach + 2.0 * h_old;
+        }
         let m = nearest(c, true);
         m <= reach + 2.0 * h_old && m <= nearest(c, false)
     };
@@ -143,7 +158,7 @@ pub fn apply(design: &mut Design, built: &Built) {
         .collect();
     design.solids.retain(|s| !s.from_model);
     let mut delta = [0.0; 3];
-    if keep {
+    {
         let (lo, hi) = topo_core::mesh::bounds(&built.tris);
         let ext = sub(hi, lo);
         let cells = design.cells.max(2) as f64;
@@ -179,7 +194,7 @@ pub fn apply(design: &mut Design, built: &Built) {
             },
         );
     }
-    let only_model = keep && design.solids.len() == 1 && design.shapes.is_empty();
+    let only_model = design.solids.len() == 1 && design.shapes.is_empty();
     let fix = |faces: &mut Option<Faces>, region: &mut Region| {
         let mut on_model = false;
         if let Some(f) = faces {
@@ -220,7 +235,7 @@ pub fn apply(design: &mut Design, built: &Built) {
                 },
                 other if on_model => {
                     other.shift(delta);
-                    keep
+                    true
                 }
                 _ => true,
             }
@@ -1001,10 +1016,11 @@ mod tests {
         assert!(d2.solids[1].from_model);
         assert_eq!(d2.supports[0].faces.unwrap().solid, 1);
         assert_eq!(picked(&d2).solid, 0);
-        // Removing the model forgets faces picked on it and keeps the others.
+        // An empty build empties the model but keeps every face, on it or not.
         apply(&mut d2, &Built::default());
-        assert_eq!(d2.solids.len(), 1);
-        assert!(d2.supports[0].faces.is_none());
+        assert_eq!(d2.solids.len(), 2);
+        assert!(d2.solids[1].part.triangles().is_empty());
+        assert_eq!(d2.supports[0].faces.unwrap().solid, 1);
         assert_eq!(picked(&d2).solid, 0);
     }
 
@@ -1070,9 +1086,90 @@ mod tests {
             );
         }
         assert_eq!(k, on_cube, "the box on the imported cube stays put");
-        // Removing the model forgets the box picked on it and keeps the other.
+        // An empty build keeps both boxes; the next build moves only the one on the model.
         apply(&mut d, &Built::default());
-        assert_eq!(d.loads[0].picks, vec![Place::Region(on_cube)]);
+        assert_eq!(d.loads[0].picks, vec![Place::Region(m), Place::Region(k)]);
+        apply(&mut d, &rebuild(&model(box_model())));
+        let Place::Region(m2) = d.loads[0].picks[0] else {
+            unreachable!()
+        };
+        let (lo3, _) = topo_core::mesh::bounds(d.solids[0].part.triangles());
+        for a in 0..3 {
+            assert!((m2.min[a] + 0.0005 - lo3[a]).abs() < 1e-9);
+        }
+        assert_eq!(d.loads[0].picks[1], Place::Region(on_cube));
+    }
+
+    #[test]
+    fn picks_survive_an_empty_build_and_follow_the_next_one() {
+        use topo_core::design::{Faces, Load, LoadKind, Place, Region, Support, SupportKind};
+        let mut d = applied();
+        let (lo, hi) = topo_core::mesh::bounds(d.solids[0].part.triangles());
+        let bottom = [lo[0] + 0.005, (lo[1] + hi[1]) / 2.0, lo[2]];
+        let corner = Region {
+            min: lo,
+            max: lo.map(|v| v + 0.001),
+        };
+        d.supports.push(Support {
+            name: "Bottom".into(),
+            region: corner,
+            fix: [true; 3],
+            kind: SupportKind::Fixed,
+            faces: None,
+            picks: vec![
+                Place::Faces(Faces {
+                    solid: 0,
+                    seed: bottom,
+                    angle: 30.0,
+                    spread: 180.0,
+                }),
+                Place::Region(corner),
+            ],
+        });
+        d.loads.push(Load {
+            name: "Corner".into(),
+            region: corner,
+            kind: LoadKind::Force([0.0, 0.0, -10.0]),
+            case: 0,
+            faces: None,
+            picks: vec![Place::Region(corner)],
+        });
+        let before = d.clone();
+        // A sketch mid-edit (a line deleted to be redrawn) builds nothing.
+        apply(&mut d, &Built::default());
+        assert_eq!(d.supports, before.supports, "support picks kept");
+        assert_eq!(d.loads, before.loads, "load picks kept");
+        assert_eq!(d.solids.len(), 1);
+        assert!(d.solids[0].from_model && d.solids[0].part.triangles().is_empty());
+        assert_eq!(d.size, before.size);
+        assert_eq!(d.model_offset, before.model_offset);
+        // A second empty build changes nothing either.
+        let once = d.clone();
+        apply(&mut d, &Built::default());
+        assert_eq!(d, once);
+        // The redrawn part is bigger: the picks follow it as if the empty build never was.
+        let f = vec![
+            rect_on(Plane::front(), [0.0, 0.0], [0.06, 0.02]),
+            extrude(0, 0.03, false),
+        ];
+        let built = rebuild(&model(f));
+        let mut direct = before.clone();
+        apply(&mut direct, &built);
+        apply(&mut d, &built);
+        assert_eq!(d, direct);
+        let (lo2, _) = topo_core::mesh::bounds(d.solids[0].part.triangles());
+        let Place::Region(r) = d.loads[0].picks[0] else {
+            unreachable!()
+        };
+        for a in 0..3 {
+            assert!((r.min[a] - lo2[a]).abs() < 1e-9, "box follows the model");
+        }
+        let Place::Faces(f) = d.supports[0].picks[0] else {
+            unreachable!()
+        };
+        assert_eq!(f.solid, 0);
+        let h = d.size.iter().fold(0.0f64, |m, v| m.max(*v)) / d.cells as f64;
+        assert!(face_distance(&d, f.seed) < h);
     }
 
     fn applied() -> Design {
@@ -1105,12 +1202,13 @@ mod tests {
             assert!(lo[a] > 0.0 && hi[a] < d.size[a]);
             assert!((lo[a] - 0.1 * (b.hi[a] - b.lo[a])).abs() < 1e-9);
         }
-        // Applying again replaces the solid; an empty build removes it.
+        // Applying again replaces the solid; an empty build empties it in place.
         let mut d2 = d.clone();
         apply(&mut d2, &b);
         assert_eq!(d2.solids.len(), 1);
         apply(&mut d2, &Built::default());
-        assert!(d2.solids.is_empty());
+        assert_eq!(d2.solids.len(), 1);
+        assert!(d2.solids[0].part.triangles().is_empty());
     }
 
     #[test]

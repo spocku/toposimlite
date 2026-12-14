@@ -7,7 +7,9 @@ use crate::surface::Surface;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use topo_core::design::{Design, Faces, Load, LoadKind, Locus, Place, Region, Support};
+use topo_core::design::{
+    Design, Faces, Load, LoadKind, Locus, Place, Region, Support, SupportKind,
+};
 use topo_core::mesh::Tri;
 use topo_core::{Cell, Problem};
 
@@ -326,10 +328,29 @@ impl Part {
                 if nodes.is_empty() {
                     return Err(ShapeError::Misses(s.name.clone()));
                 }
-                for n in &nodes {
-                    for a in 0..3 {
-                        // A plate keeps its freedom to thin out.
-                        fixed[3 * n + a] |= s.fix[a] && !(design.two_d && a == 2);
+                // What each group of points holds: a roller holds the axis nearest each
+                // picked place's normal, as on the grid.
+                let one = |axis: usize| -> [bool; 3] { std::array::from_fn(|a| a == axis) };
+                let groups: Vec<(Vec<usize>, [bool; 3])> = match s.kind {
+                    SupportKind::Fixed | SupportKind::Pin => vec![(nodes.clone(), s.fix)],
+                    SupportKind::Roller if s.picks.is_empty() => {
+                        vec![(nodes.clone(), one(design.face_axis(s)))]
+                    }
+                    SupportKind::Roller => s
+                        .picks
+                        .iter()
+                        .map(|q| {
+                            let at = place_points(design, model, cell, q);
+                            (at, one(design.place_axis(q)))
+                        })
+                        .collect(),
+                };
+                for (at, fix) in groups {
+                    for n in at {
+                        for a in 0..3 {
+                            // A plate keeps its freedom to thin out.
+                            fixed[3 * n + a] |= fix[a] && !(design.two_d && a == 2);
+                        }
                     }
                 }
                 of.push(nodes);
@@ -893,6 +914,34 @@ fn spacing_for(field: &ShapeField, cell: f64, budget: usize) -> (f64, f64) {
     (s.max(0.5 * cell), volume)
 }
 
+/// Notes on how the supports and loads are put on the mesh, the same as the grid's.
+fn held_notes(design: &Design) -> Vec<String> {
+    let mut out = vec![];
+    if design
+        .supports
+        .iter()
+        .any(|s| s.kind == SupportKind::Roller)
+    {
+        out.push("Roller supports hold the nearest axis to the face normal on the grid.".into());
+    }
+    for l in &design.loads {
+        if let LoadKind::Mass { .. } = l.kind {
+            let mut g = [0.0; 3];
+            for o in design.loads.iter().filter(|o| o.case == l.case) {
+                if let LoadKind::Gravity(x) = o.kind {
+                    for a in 0..3 {
+                        g[a] += if design.two_d && a == 2 { 0.0 } else { x[a] };
+                    }
+                }
+            }
+            if g == [0.0; 3] {
+                out.push(format!("Point mass {} has no gravity in its case.", l.name));
+            }
+        }
+    }
+    out
+}
+
 /// Builds the final shape of a result and analyses it on two meshes.
 pub fn verify(
     design: &Design,
@@ -908,7 +957,7 @@ pub fn verify(
     let cell = problem.grid.h;
     let field = ShapeField::new(design, problem, density);
     let (fine, _) = spacing_for(&field, cell, budget);
-    let mut warnings = vec![];
+    let mut warnings = held_notes(design);
     let (e, nu) = (problem.e0, problem.nu);
     let run = |s: f64, from: f32, name: &str| -> Result<(Part, Vec<CaseResult>), ShapeError> {
         if stop() {
@@ -1175,6 +1224,89 @@ mod tests {
                 / (0.05f64.powi(2) + 0.1f64.powi(2)).sqrt();
             assert!(off < 1.5 * h, "{x:?} is {off} from the edge");
         }
+    }
+
+    #[test]
+    fn a_roller_holds_only_the_direction_into_its_face() {
+        use topo_core::design::{Place, SupportKind};
+        let mut d = Design::examples().remove(0);
+        d.cells = 32;
+        let end = |x: f64| Region {
+            min: [x, 0.0, 0.0],
+            max: [x, 0.1, 0.05],
+        };
+        // A roller on the far end (picked) and one on the top (its box): fix says all three,
+        // as a support turned into a roller keeps it.
+        let roller = |name: &str, picks, region| Support {
+            name: name.into(),
+            region,
+            fix: [true; 3],
+            kind: SupportKind::Roller,
+            faces: None,
+            picks,
+        };
+        let top = Region {
+            min: [0.08, 0.1, 0.0],
+            max: [0.12, 0.1, 0.05],
+        };
+        d.supports
+            .push(roller("End", vec![Place::Region(end(0.2))], end(0.2)));
+        d.supports.push(roller("Top", vec![], top));
+        let p = d.build(1_000_000).unwrap().problem;
+        let f = ShapeField::new(&d, &p, None);
+        let part = Part::new(&d, f.mesh(p.grid.h), &|x| f.value(x), p.grid.h).unwrap();
+        let h = p.grid.h;
+        let (mut end_held, mut top_held) = (0, 0);
+        for (n, x) in part.model.points.iter().enumerate() {
+            let held = [0, 1, 2].map(|a| part.fixed[3 * n + a]);
+            if x[0] < 0.6 * h {
+                continue; // the wall
+            }
+            if x[0] > 0.2 - 0.6 * h && held[0] {
+                end_held += 1;
+            }
+            if x[1] > 0.1 - 0.6 * h && held[1] {
+                top_held += 1;
+            }
+            let on_end = x[0] > 0.2 - 0.6 * h;
+            let on_top = x[1] > 0.1 - 0.6 * h;
+            assert!(!held[2], "{x:?} is held in z");
+            assert!(!held[0] || on_end, "{x:?} is held in x off the end");
+            assert!(!held[1] || on_top, "{x:?} is held in y off the top");
+        }
+        assert!(end_held > 0 && top_held > 0, "{end_held} {top_held}");
+        // The final-shape analysis says how a roller is held.
+        let (c, q) = quiet();
+        let v = verify(&d, &p, None, 30_000, &c, &q).unwrap();
+        assert!(
+            v.warnings.iter().any(|w| w.contains("Roller")),
+            "{:?}",
+            v.warnings
+        );
+    }
+
+    #[test]
+    fn a_point_mass_without_gravity_is_warned_about() {
+        let mut d = Design::examples().remove(0);
+        d.cells = 32;
+        d.loads.push(Load {
+            name: "Motor".into(),
+            region: d.loads[0].region,
+            kind: LoadKind::Mass { kg: 2.0 },
+            case: 0,
+            faces: None,
+            picks: vec![],
+        });
+        let p = d.build(1_000_000).unwrap().problem;
+        let (c, q) = quiet();
+        let v = verify(&d, &p, None, 30_000, &c, &q).unwrap();
+        assert!(
+            v.warnings
+                .iter()
+                .any(|w| w == "Point mass Motor has no gravity in its case."),
+            "{:?}",
+            v.warnings
+        );
     }
 
     #[test]
