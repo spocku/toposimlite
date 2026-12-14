@@ -217,6 +217,8 @@ pub struct App {
     delete_focus: bool,
     /// Which studies go into the report (Report tab), and the one selected.
     report_ticks: Vec<bool>,
+    /// An analysis or test asked for while the part was rebuilding: started once it is done.
+    held: Option<Action>,
     report_pick: Option<usize>,
 }
 
@@ -459,6 +461,7 @@ impl App {
             delete_asked: None,
             delete_focus: false,
             report_ticks: vec![],
+            held: None,
             report_pick: None,
         }
     }
@@ -664,6 +667,7 @@ impl App {
         self.doc.replace(d, None);
         self.report_ticks.clear();
         self.report_pick = None;
+        self.held = None;
         self.space = Space::Part;
         self.panel = Panel::Tree;
         self.editing_before = None;
@@ -723,6 +727,21 @@ impl App {
         }
     }
 
+    /// The part has an edit not yet rebuilt into the design.
+    pub fn rebuilding(&self) -> bool {
+        self.modeler.waiting(self.doc.design.cad.as_ref())
+    }
+
+    /// Why an action is off for now, when the reason is a rebuild still running.
+    pub fn waiting_hint(&self, a: Action) -> Option<&'static str> {
+        let waits = matches!(
+            a,
+            Action::Analyze | Action::Optimize | Action::Verify | Action::RunTest
+        );
+        (waits && self.rebuilding())
+            .then_some("Rebuilding the part\u{2026} it starts when the rebuild is done")
+    }
+
     pub fn enabled(&self, a: Action) -> bool {
         let has = || {
             self.run
@@ -733,6 +752,11 @@ impl App {
             Action::Undo => self.doc.can_undo(),
             Action::Redo => self.doc.can_redo(),
             Action::Delete => self.sketch.selected.is_some() || self.model_can_delete(),
+            Action::Analyze | Action::Optimize | Action::Verify | Action::RunTest
+                if self.rebuilding() =>
+            {
+                false
+            }
             Action::Analyze | Action::Optimize => {
                 !self.busy() && matches!(*self.gpu.lock().unwrap(), Some(Ok(_)))
             }
@@ -765,6 +789,13 @@ impl App {
     }
 
     pub fn do_action(&mut self, ctx: &egui::Context, a: Action) {
+        if self.waiting_hint(a).is_some() {
+            // Asked for by its shortcut while the part rebuilds: started when it is done.
+            if self.held.replace(a) != Some(a) {
+                self.say(Level::Info, "Waiting for the part to finish rebuilding...");
+            }
+            return;
+        }
         if !self.enabled(a) {
             return;
         }
@@ -1596,7 +1627,12 @@ impl eframe::App for App {
 
         self.fit_window(&ctx);
         self.model_follow();
-        let before = self.doc.design.clone();
+        if !self.rebuilding() {
+            if let Some(a) = self.held.take() {
+                self.queue.push(a);
+            }
+        }
+        let before = self.doc.snapshot();
         let none = egui::Frame::NONE;
         let menu = self.theme().text_size.max(14.0) + 22.0;
         let part = self.space == Space::Part;

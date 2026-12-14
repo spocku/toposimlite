@@ -612,6 +612,19 @@ impl Modeler {
             .is_some_and(|(n, _)| self.applied != *n)
     }
 
+    /// Whether the design's model `cad` has a build not yet in the design: it is not sent
+    /// yet, or sent and not back. Analyses and tests wait for it, so they never run on, or
+    /// get recorded against, the part as it was before the edit.
+    pub fn waiting(&self, cad: Option<&Model>) -> bool {
+        let Some(cad) = cad else {
+            return false;
+        };
+        match &self.submitted {
+            Some((n, m)) => *n != self.applied || m != cad,
+            None => true,
+        }
+    }
+
     /// Builds again even if nothing changed.
     pub fn force(&mut self) {
         self.submitted = None;
@@ -2706,6 +2719,30 @@ mod tests {
             assert!(t.elapsed().as_secs() < 30, "no build");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_pending_rebuild_is_waited_for() {
+        let mut m = Modeler::new(|| {});
+        let mut doc = Doc::new(part());
+        // Not yet sent, then sent and not back: both wait.
+        assert!(m.waiting(doc.design.cad.as_ref()));
+        let mut out = None;
+        m.follow(&mut doc, &mut out);
+        wait_built(&mut m, &mut doc, &mut out);
+        assert!(!m.waiting(doc.design.cad.as_ref()));
+        // An edit not yet sent waits again, until its build is in the design.
+        if let Some(Feature::Extrude { depth, .. }) =
+            doc.design.cad.as_mut().map(|c| &mut c.features[1].feature)
+        {
+            *depth = 0.02;
+        }
+        assert!(m.waiting(doc.design.cad.as_ref()));
+        out = None;
+        wait_built(&mut m, &mut doc, &mut out);
+        assert!(!m.waiting(doc.design.cad.as_ref()));
+        // A design with no model never waits.
+        assert!(!m.waiting(None));
     }
 
     #[test]

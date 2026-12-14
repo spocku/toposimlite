@@ -46,11 +46,22 @@ impl Doc {
         self.design != self.saved
     }
 
+    /// The design without its saved studies, to hand back to `commit` after a frame: cheap
+    /// to copy and compare however many study pictures the project holds.
+    pub fn snapshot(&mut self) -> Design {
+        let history = std::mem::take(&mut self.design.history);
+        let d = self.design.clone();
+        self.design.history = history;
+        d
+    }
+
     /// Call after the interface may have changed the design. `settled` is false during a drag,
     /// so one drag becomes one undo step.
     pub fn commit(&mut self, mut before: Design, settled: bool) {
-        // Saved studies are a record of what was run, not an edit: undo never takes them away.
-        before.history.clone_from(&self.design.history);
+        // Saved studies are a record of what was run, not an edit: undo never takes them away,
+        // so undo steps do not hold them, and comparisons leave them out.
+        before.history = vec![];
+        let history = std::mem::take(&mut self.design.history);
         if self.design != before {
             if key(&self.design) != key(&before) {
                 self.revision += 1;
@@ -58,8 +69,7 @@ impl Doc {
             self.pending.get_or_insert(before);
         }
         if settled {
-            if let Some(mut p) = self.pending.take() {
-                p.history.clone_from(&self.design.history);
+            if let Some(p) = self.pending.take() {
                 if p != self.design {
                     self.undo.push(p);
                     if self.undo.len() > UNDO_LIMIT {
@@ -69,10 +79,13 @@ impl Doc {
                 }
             }
         }
+        self.design.history = history;
     }
 
+    /// Puts `to` in place of the design, keeping the studies; the old design comes back
+    /// without them.
     fn swap(&mut self, mut to: Design) -> Design {
-        to.history.clone_from(&self.design.history);
+        to.history = std::mem::take(&mut self.design.history);
         if key(&to) != key(&self.design) {
             self.revision += 1;
         }
@@ -101,7 +114,9 @@ impl Doc {
 
     /// Replaces the project; the old one can be undone back to.
     pub fn replace(&mut self, d: Design, path: Option<PathBuf>) {
-        let old = std::mem::replace(&mut self.design, d);
+        let mut old = std::mem::replace(&mut self.design, d);
+        // Undo keeps the studies that are open, as every undo does.
+        old.history = vec![];
         self.undo.push(old);
         self.redo.clear();
         self.pending = None;
@@ -206,5 +221,55 @@ mod tests {
         assert!(other.open(&file).is_err());
         assert_eq!((other.design, other.revision), (before, r));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn with_a_study(picture: &str) -> topo_core::cad::Study {
+        topo_core::cad::Study {
+            kind: "test".into(),
+            title: "Pull".into(),
+            when: "now".into(),
+            inputs: vec![],
+            rows: vec![],
+            curves: vec![],
+            warnings: vec![],
+            assumptions: vec![],
+            valid: true,
+            picture_png: Some(picture.into()),
+        }
+    }
+
+    #[test]
+    fn undo_steps_hold_no_study_pictures() {
+        let mut doc = Doc::new(Design::empty());
+        doc.design.history.push(with_a_study(&"A".repeat(100_000)));
+        for i in 0..5 {
+            change(&mut doc, false, |d| d.cells = 40 + i);
+            change(&mut doc, true, |d| d.size[0] = 0.1 + i as f64 * 0.01);
+        }
+        // Opening another project keeps the old one to undo back to.
+        let mut other = Design::empty();
+        other.history.push(with_a_study("B"));
+        doc.replace(other, None);
+        doc.undo();
+        doc.undo();
+        assert!(!doc.undo.is_empty() && !doc.redo.is_empty());
+        for d in doc.undo.iter().chain(&doc.redo).chain(&doc.pending) {
+            assert!(
+                d.history.is_empty(),
+                "an undo step holds {} studies",
+                d.history.len()
+            );
+        }
+        // Undo and redo still never take studies away.
+        assert_eq!(doc.design.history.len(), 1);
+        doc.redo();
+        assert_eq!(doc.design.history.len(), 1);
+        // A snapshot for comparing a frame's changes holds none either, and changes nothing.
+        let before = doc.design.clone();
+        let snap = doc.snapshot();
+        assert!(snap.history.is_empty());
+        assert_eq!(doc.design, before);
+        doc.commit(snap, true);
+        assert_eq!(doc.design, before);
     }
 }

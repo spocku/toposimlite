@@ -544,7 +544,11 @@ impl App {
         match b.cmd {
             Act(a) => {
                 let s = actions::get(a).shortcut;
-                format!("{} ({})", b.tip, ui.ctx().format_shortcut(&s))
+                let tip = format!("{} ({})", b.tip, ui.ctx().format_shortcut(&s));
+                match self.waiting_hint(a) {
+                    Some(w) => format!("{tip}\n{w}"),
+                    None => tip,
+                }
             }
             Feature(_) if self.doc.design.cad.is_none() => {
                 format!("{}. Start a new part (File, New) to model in 3D.", b.tip)
@@ -807,7 +811,7 @@ impl App {
         let r = ui
             .add_enabled(self.enabled(a), b)
             .on_hover_text(i.hint)
-            .on_disabled_hover_text(i.hint);
+            .on_disabled_hover_text(self.waiting_hint(a).unwrap_or(i.hint));
         if r.clicked() {
             self.queue.push(a);
             ui.close();

@@ -65,7 +65,11 @@ impl App {
                 ui.add_enabled(enabled, egui::Button::selectable(on, label))
             })
             .inner
-            .on_hover_text(hint);
+            .on_hover_text(&hint)
+            .on_disabled_hover_text(match self.waiting_hint(a) {
+                Some(w) => format!("{hint}\n{w}"),
+                None => hint.clone(),
+            });
         if r.clicked() {
             self.queue.push(a);
         }
@@ -570,15 +574,16 @@ impl App {
                 let size: Vec<String> = (0..3)
                     .map(|a| u.text(Quantity::Length, hi[a] - lo[a]))
                     .collect();
-                ui.label(
-                    RichText::new(format!(
+                let text = if s.part.triangles().is_empty() {
+                    "Empty: the model builds nothing at the moment".to_string()
+                } else {
+                    format!(
                         "{} triangles, {}",
                         s.part.triangles().len(),
                         size.join(" x ")
-                    ))
-                    .small()
-                    .weak(),
-                );
+                    )
+                };
+                ui.label(RichText::new(text).small().weak());
                 // Moving by a typed amount: the change applies when the field is left.
                 let mut shift = [0.0f64; 3];
                 ui.horizontal_wrapped(|ui| {
@@ -1073,7 +1078,8 @@ pub fn seconds(s: f64) -> String {
 
 /// Number of imported parts, and the middle of the first one (where a new face pick starts).
 fn parts_centre(d: &topo_core::Design) -> (usize, [f64; 3]) {
-    let centre = d.solids.first().map_or([0.0; 3], |s| {
+    let first = d.solids.iter().find(|s| !s.part.triangles().is_empty());
+    let centre = first.map_or([0.0; 3], |s| {
         let (lo, hi) = topo_core::mesh::bounds(s.part.triangles());
         [0, 1, 2].map(|a| 0.5 * (lo[a] + hi[a]))
     });
