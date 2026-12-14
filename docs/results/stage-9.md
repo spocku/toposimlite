@@ -6,6 +6,11 @@
 ![Charpy playing back, held at the striker's highest force](../images/stage-9-charpy.png)
 ![Report tab: the project's studies, ticked for the report](../images/stage-9-report.png)
 ![Home screen](../images/stage-9-home.png)
+![A fillet being edited](../images/stage-9-modelling.png)
+![Optimization with the live graph](../images/stage-9-live-graph.png)
+![Hidden lines in the Amber theme](../images/stage-9-hidden-lines.png)
+
+The pictures are in the Amber theme, the default from 2.0 (`--theme Amber` on the walk).
 
 Measured on the development laptop (NVIDIA RTX 5050 Laptop GPU, 16 processor threads),
 14 December 2026. Release build.
@@ -81,6 +86,19 @@ starts):
 - Analysis of the bracket example (80 cells): one solve of 1.72 s (run 5) and 1.67 s (run 6);
   peak von Mises 40.4 MPa under 500 N, safety factor 6.19 against the A36 yield strength.
   These are stresses on cubes, marked PRELIMINARY in the app; Verify was not run in the walk.
+
+### In the Amber theme
+
+The pictures above come from a seventh run with `--theme Amber` and four solver threads
+(`TOPO_THREADS=4`), made after the interface polish, while other programs kept the processor
+fully busy. Idle frames: median 6.06 ms, 99 % 7.66 ms, worst 175 ms (3 266 frames, 4 over
+16 ms). Solving frames: median 6.35 ms, 99 % 16.6 ms, worst 420 ms (5 479 frames). Every step
+from the home screen to the Charpy set-up kept a median of 6.05-6.08 ms; the busy steps were
+Charpy playback (median 6.20 ms, worst 18.3 ms, the test itself taking 30.3 s instead of
+15.5 s), the live optimization graph (9.21 ms, worst 23.8 ms) and the Report tab (9.45 ms,
+worst 18.0 ms). Amber draws no screen effects, so it does no more work per frame than
+Workbench; the slower steps follow the shared processor, not the theme. Charpy's results were
+the same as in runs 5 and 6.
 
 ## Found and fixed in this task
 

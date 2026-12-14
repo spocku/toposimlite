@@ -10,6 +10,8 @@
 - Each project keeps a history of the analyses and tests actually run; a report (PDF or HTML) holds only the studies you tick.
 - Three new examples made from features: Bracket with holes, Flanged shaft, Shelled box.
 - Project files are version 3; files from 1.x still open.
+- The new dark Amber theme is the default for new installs: the CRT colours with the system font and no screen effects, every text colour at 4.5:1 contrast or more. Saved theme choices are kept; View > Theme lists all six.
+- Interface polish: graph titles, drop-downs and the status bar cut long text with "..." and show it whole on hover; graph line names sit outside the plotted lines; the legend's top band reads "≥" when the scale stops below the peak; view cube names fit their faces; plain menu names, equal panel buttons, a keyboard focus ring on toolbar buttons and readable disabled labels.
 - CREDITS.md, a generated list of library licences, and privacy, warranty and affiliation notes.
 
 ## 1.2.0 (3 December 2026)

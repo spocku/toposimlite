@@ -9,7 +9,10 @@ TopoSimLite 2.0 is a workbench: you model a part from sketches and features, hol
 - The **Command bar** under it has tabs: **Features**, **Sketch**, **Simulation**, **Optimize**, **Tests**, **Drawing** and **Report**, each a row of labelled buttons. Hover a button to see what it does.
 - On the left, the **Feature tree** lists the sketches and features of the part, then its fixtures, loads and studies. While you edit something it turns into **Properties**, with **OK** and **Cancel** at the top.
 - In the middle is the **3D view**, with the view tools above it, the view cube in the corner and the axis triad. Drag with the left button to turn, with the right or middle button to move, and use the wheel to zoom.
-- The **status bar** at the bottom says what the app is doing and holds the units and the version.
+- The **status bar** at the bottom says what the app is doing and holds the units and the version. A message too long for it ends in "..."; hold the pointer over it for the whole text (graph titles and long choices in drop-downs work the same way).
+- The app starts in the dark **Amber** theme. **View > Theme** switches to the light **Workbench** theme or CRT, CRT Console, Azure and White Paper; the choice is remembered.
+
+![Home screen](images/stage-9-home.png)
 
 ## Your first part in five minutes
 
@@ -31,7 +34,7 @@ Open the **Simulation** tab.
 
 ## Seeing the stress
 
-Press **Analyze** (F5). The part is coloured blue to red by stress, with the scale on the left: its lowest and highest values and, for stress, the yield strength. **View > Results colours** chooses blue to red or the theme's colours, smooth or banded; the view tools show the deformed shape and a section. Hold the pointer over the part: the probe reads the value there.
+Press **Analyze** (F5). The part is coloured blue to red by stress, with the scale on the left: its lowest and highest values and, for stress, the yield strength. The scale stops just below the highest value so a single hot spot does not wash out the rest; its top band then reads "≥", and everything above it is drawn in that colour. **View > Results colours** chooses blue to red or the theme's colours, smooth or banded; the view tools show the deformed shape and a section. Hold the pointer over the part: the probe reads the value there.
 
 - **PRELIMINARY** means stress was computed on small cubes. Trust the overall pattern, not single peaks. Press **Verify** (F4) for real values: the shape is smoothed and analysed again on a mesh that follows its surface. These stresses are not preliminary.
 - **Optimize** (F6), in the **Optimize** tab, removes material that carries little load. A graph of the objective and the volume draws as each step finishes.
@@ -128,11 +131,13 @@ The app runs on graphics built into the processor (for example Intel HD 620 in a
 
 Impact tests (free fall, Charpy, Izod) and Test to Failure run on the graphics card when it is a real one, which is many times faster than the processor.
 
+![Stress on the bracket example](images/stage-9-stress.png)
+
 ## Your own themes
 
 Copy a file from `assets/themes` into `%APPDATA%\toposimlite\themes` and change it; the app reloads it within a second of saving. Fonts go in `%APPDATA%\toposimlite\fonts`.
 
-The CRT, CRT Console, Azure and White Paper themes use VCR OSD Mono if `VCR_OSD_MONO_1.001.ttf` is in that fonts folder. It is not included because its author published no licence text; without it the app uses VT323.
+Amber and Workbench use the Segoe UI font that comes with Windows. The CRT, CRT Console, Azure and White Paper themes use VCR OSD Mono if `VCR_OSD_MONO_1.001.ttf` is in that fonts folder. It is not included because its author published no licence text; without it the app uses VT323.
 
 ## Trouble
 

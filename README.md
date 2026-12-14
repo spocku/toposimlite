@@ -28,9 +28,14 @@ Needs Windows 10 or 11. A dedicated graphics card is fastest (tested on an NVIDI
 - **Virtual tests:** tension, compression, hanging, spinning, buckling, fatigue, crack prediction, drops onto a floor, Charpy and Izod (standard bar or your own part) and pulling to failure, each with its assumptions and warnings. Tests play back in the view with the rig drawn (play, pause, scrub, speed, loop), statics tests as a labelled load ramp; graphs draw while the test runs
 - **Library and reports:** a home screen with New, Open, Examples and Recent work; each project keeps the history of the analyses and tests actually run, and a PDF or HTML report holds only the ones you tick
 - **Imports and exports:** STL and OBJ in; STL, OBJ, DXF outlines, an ISO 128 drawing sheet (three first-angle views, hidden lines, section A-A, hole and overall dimensions, title block) and CSV out
-- **Layout:** menu bar, Command bar with tabs, Feature tree and Properties, view cube and status bar, in a light Workbench theme or the four older ones (CRT, CRT Console, Azure, White Paper). The layout follows common conventions of professional CAD software. Panels dock, float or open in their own windows; the interface scales with the window; a Low power mode for older laptops
+- **Layout:** menu bar, Command bar with tabs, Feature tree and Properties, view cube and status bar, in the dark Amber theme (black with amber text, the default) or the light Workbench theme and the four older ones (CRT, CRT Console, Azure, White Paper), chosen in **View > Theme**. The layout follows common conventions of professional CAD software. Panels dock, float or open in their own windows; the interface scales with the window; a Low power mode for older laptops
 
 ![Charpy test playing back with its graph](docs/images/stage-9-charpy.png)
+
+| | |
+|---|---|
+| ![Home screen with recent work](docs/images/stage-9-home.png) | ![A fillet being edited in Properties](docs/images/stage-9-modelling.png) |
+| ![A force along a picked edge, turned into the face](docs/images/stage-9-load-at-an-angle.png) | ![Optimization with its live graph](docs/images/stage-9-live-graph.png) |
 
 Results are study-grade estimates. They are not certification for safety-critical parts.
 
