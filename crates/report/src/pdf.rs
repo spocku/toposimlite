@@ -100,7 +100,7 @@ impl World for Doc {
 }
 
 /// A Typst string literal.
-fn lit(s: &str) -> String {
+pub(crate) fn lit(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -165,35 +165,39 @@ pub fn source(r: &Report) -> String {
 
 /// Typesets a report into PDF bytes.
 pub fn report_pdf(r: &Report) -> Result<Vec<u8>, String> {
-    let typeset = typeset(r)?;
-    typst_pdf::pdf(&typeset, &typst_pdf::PdfOptions::default()).map_err(|errors| {
-        let first: Vec<String> = errors
-            .iter()
-            .take(3)
-            .map(|e| e.message.to_string())
-            .collect();
-        format!("The PDF could not be written: {}", first.join("; "))
-    })
+    pdf_bytes(&typeset(r)?)
 }
 
 fn typeset(r: &Report) -> Result<PagedDocument, String> {
+    let mut files = HashMap::new();
+    if let Some(p) = r.picture {
+        files.insert("/picture.png".to_string(), p.to_vec());
+    }
+    if let Some((svg, _)) = r.drawing {
+        files.insert("/drawing.svg".to_string(), svg.as_bytes().to_vec());
+    }
+    typeset_source(source(r), files)
+}
+
+/// Typesets Typst source with the given virtual files (path such as "/picture.png" to bytes).
+pub(crate) fn typeset_source(
+    text: String,
+    files: HashMap<String, Vec<u8>>,
+) -> Result<PagedDocument, String> {
     if fonts().is_empty() {
         return Err("No fonts found in the Windows font folder (Arial, Consolas).".into());
     }
     let main = file_id("/main.typ");
-    let mut files = HashMap::new();
-    if let Some(p) = r.picture {
-        files.insert(file_id("/picture.png"), Bytes::new(p.to_vec()));
-    }
-    if let Some((svg, _)) = r.drawing {
-        files.insert(file_id("/drawing.svg"), Bytes::new(svg.as_bytes().to_vec()));
-    }
+    let files = files
+        .into_iter()
+        .map(|(k, v)| (file_id(&k), Bytes::new(v)))
+        .collect();
     let doc = Doc {
         library: LazyHash::new(Library::default()),
         book: LazyHash::new(FontBook::from_fonts(fonts().iter())),
         main,
         files,
-        source: Source::new(main, source(r)),
+        source: Source::new(main, text),
     };
     typst::compile::<PagedDocument>(&doc)
         .output
@@ -205,6 +209,18 @@ fn typeset(r: &Report) -> Result<PagedDocument, String> {
                 .collect();
             format!("The report could not be typeset: {}", first.join("; "))
         })
+}
+
+/// PDF bytes of a typeset document.
+pub(crate) fn pdf_bytes(typeset: &PagedDocument) -> Result<Vec<u8>, String> {
+    typst_pdf::pdf(typeset, &typst_pdf::PdfOptions::default()).map_err(|errors| {
+        let first: Vec<String> = errors
+            .iter()
+            .take(3)
+            .map(|e| e.message.to_string())
+            .collect();
+        format!("The PDF could not be written: {}", first.join("; "))
+    })
 }
 
 #[cfg(test)]

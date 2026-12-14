@@ -1,10 +1,10 @@
 //! The Tests tab: pick a virtual test, set it up, run it, read what it found.
 use crate::actions::Action;
-use crate::plot::plot;
+use crate::live::Live;
 use crate::task::Task;
 use crate::theme::color;
 use crate::{App, Level, Tab};
-use eframe::egui::{self, RichText, Ui, Vec2};
+use eframe::egui::{self, RichText, Ui};
 use std::collections::HashMap;
 use std::sync::Arc;
 use topo_core::Quantity;
@@ -20,12 +20,18 @@ pub struct Bench {
     pub layer: usize,
     /// Counts started runs, so each result gets its own picture.
     pub number: u64,
+    /// The running test's curves as they arrive.
+    pub live: Option<Live>,
 }
 
 pub struct TestRun {
     pub task: Task<Outcome>,
     pub revision: u64,
     pub name: &'static str,
+    /// What was asked for, for the project's studies.
+    pub inputs: Vec<(String, String)>,
+    /// The user pressed Stop: nothing of it goes into the studies.
+    pub cancelled: bool,
 }
 
 impl Default for Bench {
@@ -38,6 +44,7 @@ impl Default for Bench {
             run: None,
             layer: 0,
             number: 0,
+            live: None,
         }
     }
 }
@@ -96,7 +103,15 @@ impl App {
             .entry(id)
             .or_insert_with(|| Values::defaults(test.as_ref(), &input.design))
             .clone();
+        let inputs = crate::history::test_inputs(
+            test.as_ref(),
+            &input.design,
+            &values,
+            input.density.is_some(),
+        );
         let wake = ctx.clone();
+        let (live, tx) = Live::new(id);
+        let ping = ctx.clone();
         let gpu = match &*self.gpu.lock().unwrap() {
             Some(Ok(g)) => Some(g.clone()),
             _ => None,
@@ -108,10 +123,17 @@ impl App {
                     .into_iter()
                     .find(|t| t.id() == id)
                     .expect("the test is registered");
+                // Each sample goes to the graphs under the view, which draw it at once.
+                let sample = |i: usize, p: [f64; 2]| {
+                    if tx.send((i, p)).is_ok() {
+                        ping.request_repaint();
+                    }
+                };
                 let ctl = topo_tests::Ctl {
                     cancel: c.cancel,
                     progress: c.progress,
                     gpu,
+                    live: &sample,
                 };
                 topo_tests::run(t.as_ref(), &input, &values, &ctl)
             },
@@ -120,9 +142,12 @@ impl App {
             task,
             revision: self.doc.revision,
             name,
+            inputs,
+            cancelled: false,
         });
         b.layer = 0;
         b.number += 1;
+        b.live = Some(live);
         self.tab = Tab::Tests;
         self.say(Level::Info, format!("{name}: running..."));
     }
@@ -198,13 +223,12 @@ impl App {
                     }
                     Kind::Choice(list) => {
                         let mut i = v as usize;
-                        egui::ComboBox::from_id_salt(p.key)
-                            .selected_text(list.get(i).cloned().unwrap_or_default())
-                            .show_ui(ui, |ui| {
-                                for (k, name) in list.iter().enumerate() {
-                                    ui.selectable_value(&mut i, k, name);
-                                }
-                            });
+                        let shown = list.get(i).cloned().unwrap_or_default();
+                        crate::fit::combo(ui, p.key, shown, |ui| {
+                            for (k, name) in list.iter().enumerate() {
+                                ui.selectable_value(&mut i, k, name);
+                            }
+                        });
                         v = i as f64;
                     }
                     Kind::Switch => {
@@ -291,55 +315,39 @@ impl App {
         );
     }
 
-    /// Picture of the tested part above, plots below.
+    /// Picture of the tested part above, its player and graphs below: live while it runs,
+    /// the finished ones after.
     pub fn tests_center(&mut self, ui: &mut Ui) {
-        let Some(o) = self.bench.outcome() else {
-            self.viewport(ui);
-            return;
-        };
-        let full = ui.available_size();
-        let plots = if o.curves.is_empty() {
-            0.0
-        } else {
-            (full.y * 0.38).max(180.0)
-        };
-        ui.allocate_ui(Vec2::new(full.x, full.y - plots), |ui| self.viewport(ui));
-        if plots > 0.0 {
-            let n = o.curves.len() as f32;
-            let w = (full.x - 8.0 * (n - 1.0)) / n;
-            let units = self.doc.design.units;
-            let theme = self.theme().clone();
-            ui.horizontal(|ui| {
-                for c in &o.curves {
-                    plot(ui, c, units, &theme, Vec2::new(w, plots - 8.0));
-                }
-            });
+        if let Some(l) = &mut self.bench.live {
+            l.drain();
         }
-    }
-
-    /// Layers to colour the tested part by.
-    pub fn test_bar(&mut self, ui: &mut Ui) {
-        let Some(o) = self.bench.outcome() else {
-            return;
+        let running = self.bench.running();
+        let outcome = self.bench.outcome().filter(|_| !running);
+        let (curves, cursor, bar) = match &outcome {
+            Some(o) => {
+                let view = o.view.as_ref();
+                let frames = view.is_some_and(|v| !v.frames.is_empty());
+                let timeline = view.map(|v| v.timeline);
+                let cursor = (frames && timeline == Some(topo_tests::Timeline::Time))
+                    .then_some(self.player.t);
+                let bar = match view {
+                    Some(v) if frames => crate::player::Bar::Player(v.timeline),
+                    Some(_) => crate::player::Bar::Still,
+                    None => crate::player::Bar::None,
+                };
+                (o.curves.clone(), cursor, bar)
+            }
+            None if running => (
+                self.bench
+                    .live
+                    .as_ref()
+                    .map(|l| l.curves.clone())
+                    .unwrap_or_default(),
+                None,
+                crate::player::Bar::None,
+            ),
+            None => (vec![], None, crate::player::Bar::None),
         };
-        let Some(v) = &o.view else { return };
-        ui.horizontal_wrapped(|ui| {
-            for (i, l) in v.layers.iter().enumerate() {
-                if ui
-                    .add(egui::Button::selectable(self.bench.layer == i, &l.name))
-                    .clicked()
-                {
-                    self.bench.layer = i;
-                }
-            }
-            for a in [
-                Action::ViewIso,
-                Action::ViewFront,
-                Action::ViewSide,
-                Action::Bend,
-            ] {
-                self.button(ui, a);
-            }
-        });
+        self.center(ui, bar, &curves, cursor, running);
     }
 }

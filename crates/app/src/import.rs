@@ -160,6 +160,7 @@ impl App {
                 d.solids.push(Solid {
                     part,
                     role: imp.role,
+                    from_model: false,
                 });
                 if d.name == "Untitled" || imp.replace {
                     d.name = imp.name.clone();
@@ -248,6 +249,7 @@ mod tests {
         d.solids.push(Solid {
             part,
             role: Role::Design,
+            from_model: false,
         });
         let g = d.grid().unwrap();
         let cells = d.voxels(&g);

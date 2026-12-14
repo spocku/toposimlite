@@ -338,7 +338,9 @@ mod tests {
                     max: [0.0, 0.1, 0.05],
                 },
                 fix: [true, false, false],
+                kind: topo_core::design::SupportKind::Fixed,
                 faces: None,
+                picks: vec![],
             },
             Support {
                 name: "y".into(),
@@ -347,7 +349,9 @@ mod tests {
                     max: [0.0, 0.0, 0.05],
                 },
                 fix: [false, true, false],
+                kind: topo_core::design::SupportKind::Fixed,
                 faces: None,
+                picks: vec![],
             },
             Support {
                 name: "z".into(),
@@ -356,7 +360,9 @@ mod tests {
                     max: [0.0, 0.1, 0.0],
                 },
                 fix: [false, false, true],
+                kind: topo_core::design::SupportKind::Fixed,
                 faces: None,
+                picks: vec![],
             },
         ];
         d.loads[0].region = Region {

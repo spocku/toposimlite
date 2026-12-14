@@ -126,6 +126,19 @@ impl App {
             .save_file()
     }
 
+    pub(crate) fn pick_file(&self, what: &str, ext: &str) -> Option<PathBuf> {
+        self.pick(what, ext)
+    }
+
+    pub(crate) fn write_file_later(
+        &self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        make: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    ) {
+        self.write_later(ctx, path, make)
+    }
+
     fn write_later(
         &self,
         ctx: &egui::Context,
@@ -375,14 +388,9 @@ impl App {
         self.say(Level::Info, "Drawing the views...");
     }
 
-    /// The report as a PDF with the picture and, when there is a solid, its drawing sheet.
-    pub fn export_pdf(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.pick("Report (PDF)", "pdf") else {
-            return;
-        };
-        self.pdf_to(ctx, path);
-    }
-
+    /// A sheet of the current result as a PDF, with the picture and, when there is a solid, its
+    /// drawing sheet. Only walk-throughs make it now: the Report commands make the project
+    /// report of the ticked studies.
     pub fn pdf_to(&mut self, ctx: &egui::Context, path: PathBuf) {
         let (sections, notes) = self.report_sections();
         let title = format!("toposimlite report: {}", self.doc.design.name);
@@ -417,14 +425,6 @@ impl App {
         });
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(shot));
         self.say(Level::Info, "Making the PDF report...");
-    }
-
-    /// Asks for a picture of the window; the page is written when it arrives.
-    pub fn export_report(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.pick("Report (HTML)", "html") else {
-            return;
-        };
-        self.report_to(ctx, path);
     }
 
     /// Writes the report to `path` once the window's picture arrives.

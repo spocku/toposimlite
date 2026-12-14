@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0 (14 December 2026)
+
+- Stage 9, the 3D workbench. Parts are now modelled in 3D: sketches on the Front, Top or Right plane, an offset plane or a flat face, with dimensions, relations and an under / fully / over defined status; extrudes and cuts (blind, through all, mid-plane, draft), revolves, sweeps, lofts, fillets and chamfers, shells, holes (simple, counterbore, countersink), linear and circular patterns, mirrors and reference planes, all kept in a Feature tree where each can be edited, suppressed, reordered or deleted and the part rebuilds.
+- New layout: menu bar, Command bar with tabs, Feature tree that turns into Properties while a feature is edited, view toolbar, view cube and a status bar; a home screen with New, Open, Examples and Recent work; the light Workbench theme (the four older themes stay).
+- Fixtures (fixed, roller, pin) and loads (force, pressure, torque, point mass, gravity, spin) are picked on faces, edges and points of the part in the 3D view from any side; a force can point along a picked edge or face normal, tilted by an angle.
+- Results as a blue-to-red fringe plot, smooth or banded, with a probe that reads the value under the pointer.
+- Tests play back in the view with play, pause, scrub and speed; statics tests are labelled as a load ramp; graphs draw while a test or an optimization runs.
+- Each project keeps a history of the analyses and tests actually run; a report (PDF or HTML) holds only the studies you tick.
+- Three new examples made from features: Bracket with holes, Flanged shaft, Shelled box.
+- Project files are version 3; files from 1.x still open.
+- The new dark Amber theme is the default for new installs: the CRT colours with the system font and no screen effects, every text colour at 4.5:1 contrast or more. Saved theme choices are kept; View > Theme lists all six.
+- Interface polish: graph titles, drop-downs and the status bar cut long text with "..." and show it whole on hover; graph line names sit outside the plotted lines; the legend's top band reads "≥" when the scale stops below the peak; view cube names fit their faces; plain menu names, equal panel buttons, a keyboard focus ring on toolbar buttons and readable disabled labels.
+- CREDITS.md, a generated list of library licences, and privacy, warranty and affiliation notes.
+
 ## 1.2.0 (3 December 2026)
 
 - Stage 8: Test to Failure on the graphics card (17 times faster, same results); Charpy and Izod on the drawn part as well as the standard bar; supports and loads on faces of imported parts, picked in the Sketch tab; drawing sheets with section A-A, hatching, the cutting plane and hole dimensions; panels that open in their own windows.

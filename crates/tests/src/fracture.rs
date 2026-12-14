@@ -1,7 +1,7 @@
 //! Fracture prediction: where a crack would start, the way it would go, how long it may get,
 //! and how many cycles that takes. The crack does not change the stress; see Test to Failure
 //! for a simulation that does.
-use crate::rig::{layers, view};
+use crate::rig::{layers, ramp, still, support_bodies, view};
 use crate::{choice, number, Ctl, Curve, Input, Kind, Outcome, Param, Path, Test, Values};
 use std::collections::HashMap;
 use topo_core::{Design, Quantity};
@@ -391,6 +391,13 @@ impl Test for Fracture {
         // The pull is the layer that matters here.
         w.layers.swap(0, 1);
         w.paths = paths;
+        let bodies = support_bodies(
+            model,
+            &r.part.supports,
+            &crate::statics::names(&input.design),
+        );
+        let n = bodies.len();
+        ramp(&mut w, bodies, true, still(n));
         o.view = Some(w);
         Ok(o)
     }

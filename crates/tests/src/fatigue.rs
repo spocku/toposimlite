@@ -1,5 +1,5 @@
 //! High-cycle fatigue: Basquin with Goodman's mean-stress correction and a surface factor.
-use crate::rig::{layers, view};
+use crate::rig::{layers, ramp, still, support_bodies, view};
 use crate::{choice, number, Ctl, Curve, Input, Kind, Layer, Outcome, Param, Test, Values};
 use topo_core::material::Basquin;
 use topo_core::{Design, Quantity};
@@ -228,12 +228,20 @@ impl Test for Fatigue {
                 signed: false,
             },
         );
-        o.view = Some(view(
+        let mut w = view(
             &r.part.mesh,
             std::sync::Arc::new(model.clone()),
             case.displacement.clone(),
             l,
-        ));
+        );
+        let bodies = support_bodies(
+            model,
+            &r.part.supports,
+            &crate::statics::names(&input.design),
+        );
+        let n = bodies.len();
+        ramp(&mut w, bodies, false, still(n));
+        o.view = Some(w);
         Ok(o)
     }
 }
@@ -288,5 +296,9 @@ mod tests {
         let got = o.value("Life").unwrap();
         assert!((got / want).ln().abs() < 0.3, "{got} {want}");
         assert!((o.value("Stress amplitude").unwrap() / 75e6 - 1.0).abs() < 0.03);
+        // A safety factor does not grow with the load: the ramp shows it as it is.
+        let v = o.view.as_ref().unwrap();
+        assert_eq!(v.timeline, crate::Timeline::Ramp);
+        assert!(!v.linear_layer);
     }
 }

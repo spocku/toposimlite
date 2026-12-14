@@ -7,7 +7,7 @@
 //! step size, broken elements, peak stress and each rigid body's force, travel and speed.
 //! `run` replays the caller's per-step check on those lines, then copies the whole state
 //! back, so a test reads the result exactly as after a processor run.
-use super::explicit::{Explicit, Shape};
+use super::explicit::{Explicit, Shape, Snapshot};
 use crate::gpu::{GpuContext, GpuError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::Buffer;
@@ -956,9 +956,41 @@ impl Explicit {
         gpu: &GpuContext,
         limit: f64,
         cancel: &AtomicBool,
+        each: impl FnMut(&Explicit) -> bool,
+    ) -> Result<bool, GpuError> {
+        self.run_on_snapping(gpu, limit, cancel, each, |_, _| {})
+    }
+
+    /// As `run_on`; after every batch the card finishes, `snap` sees the run with a way to read
+    /// the movement of every point (and, once something has broken, which elements are left)
+    /// at that moment. Reading costs a copy from the card, so `snap` reads only when it keeps a
+    /// snapshot.
+    pub fn run_on_snapping(
+        &mut self,
+        gpu: &GpuContext,
+        limit: f64,
+        cancel: &AtomicBool,
         mut each: impl FnMut(&Explicit) -> bool,
+        mut snap: impl FnMut(&Explicit, &dyn Fn() -> Result<Snapshot, String>),
     ) -> Result<bool, GpuError> {
         let g = GpuExplicit::new(gpu, self)?;
+        let (n, ne) = (self.x0.len(), self.tets.len());
+        let read = |broken: bool| -> Result<Snapshot, String> {
+            let node: Vec<[f32; 4]> = gpu.read(&g.nodes).map_err(|e| e.to_string())?;
+            let u = (0..n)
+                .map(|i| {
+                    let v = node[i * NODE_VEC4 + 1];
+                    [v[0] as f64, v[1] as f64, v[2] as f64]
+                })
+                .collect();
+            let alive = if broken {
+                let elem: Vec<[f32; 4]> = gpu.read(&g.elems).map_err(|e| e.to_string())?;
+                Some((0..ne).map(|e| elem[e * ELEM_VEC4 + 11][3] > 0.5).collect())
+            } else {
+                None
+            };
+            Ok(Snapshot { u, alive })
+        };
         let start = self.energy;
         let mut finished = true;
         'outer: while self.time < limit {
@@ -995,6 +1027,9 @@ impl Explicit {
                     break 'outer;
                 }
             }
+            // The card's state is that of the batch's last line, which `self` now holds.
+            let broken = self.broken() > 0;
+            snap(self, &|| read(broken));
         }
         self.download(gpu, &g, start)?;
         Ok(finished)

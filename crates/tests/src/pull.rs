@@ -1,6 +1,6 @@
 //! Tension between two grips and compression between two platens, with plasticity.
-use crate::rig::{layers, view, Rig, AXES};
-use crate::{choice, number, Ctl, Curve, Input, Kind, Outcome, Param, Test, Values};
+use crate::rig::{body, box_tris, grip_bodies, layers, ramp, shifted, view, Rig, AXES};
+use crate::{choice, number, Body, Ctl, Curve, Input, Kind, Outcome, Param, Test, Values, REST};
 use topo_core::{Design, Quantity};
 use topo_solver::recover::von_mises;
 use topo_solver::tet::buckle::buckling;
@@ -128,6 +128,7 @@ fn march(
         yielded: 0.0,
         ended: "Reached the chosen end.".into(),
     };
+    (ctl.live)(0, h.load[0]);
     let mut at = 0.0;
     let mut step = first * 0.5;
     let mut fails = 0;
@@ -144,7 +145,9 @@ fn march(
             Ok(()) => {
                 at = to;
                 fails = 0;
-                h.load.push([at, force(n)]);
+                let p = [at, force(n)];
+                h.load.push(p);
+                (ctl.live)(0, p);
                 let (w, t) = n.worst();
                 h.worst = w;
                 h.worst_at = t;
@@ -433,7 +436,13 @@ impl Test for Tension {
             "Break: one element's mean plastic strain reaches ln(1 + elongation). Elongation is a gauge-length average, so at notches this depends on the mesh.".into(),
             format!("Flow curve: {}", law.flow.source),
         ];
-        finish(&mut o, &rig, &n);
+        let pulled = h.load.last().map_or(0.0, |p| p[0]);
+        let bodies = grip_bodies(rig.lo, rig.hi, axis, grip);
+        finish(&mut o, &rig, &n, bodies, |s| {
+            let mut t = [0.0; 3];
+            t[axis] = s * pulled;
+            vec![REST, shifted(t)]
+        });
         Ok(o)
     }
 }
@@ -479,7 +488,14 @@ fn beyond_the_data(
     out
 }
 
-fn finish(o: &mut Outcome, rig: &Rig, n: &Nonlinear) {
+/// The picture, played as a load ramp with the grips or platens moving along.
+fn finish(
+    o: &mut Outcome,
+    rig: &Rig,
+    n: &Nonlinear,
+    bodies: Vec<Body>,
+    poses: impl Fn(f64) -> Vec<[f64; 12]>,
+) {
     if rig.dropped > 0 {
         o.warnings.push(format!(
             "{} separate piece(s) were left out; only the largest was tested.",
@@ -487,7 +503,29 @@ fn finish(o: &mut Outcome, rig: &Rig, n: &Nonlinear) {
         ));
     }
     let l = layers(&n.corner_stress(), Some(n.corner_plastic()));
-    o.view = Some(view(&rig.mesh, rig.model.clone(), n.u.clone(), l));
+    let mut w = view(&rig.mesh, rig.model.clone(), n.u.clone(), l);
+    ramp(&mut w, bodies, false, poses);
+    o.view = Some(w);
+}
+
+/// Two platens beyond the ends of a part along `axis`: the fixed one first.
+fn platen_bodies(lo: [f64; 3], hi: [f64; 3], axis: usize) -> Vec<Body> {
+    let cross = (0..3)
+        .filter(|a| *a != axis)
+        .map(|a| hi[a] - lo[a])
+        .fold(0.0, f64::max);
+    let thick = 0.1 * cross.max(hi[axis] - lo[axis]);
+    let plate = |from: f64, to: f64| {
+        let mut a = lo.map(|v| v - 0.3 * cross);
+        let mut b = hi.map(|v| v + 0.3 * cross);
+        a[axis] = from;
+        b[axis] = to;
+        box_tris(a, b)
+    };
+    vec![
+        body("Fixed platen", plate(lo[axis] - thick, lo[axis])),
+        body("Moving platen", plate(hi[axis], hi[axis] + thick)),
+    ]
 }
 
 /// Whether two far-apart places of the surface now overlap or nearly touch.
@@ -685,7 +723,13 @@ impl Test for Compression {
             "Rigid platens with Coulomb friction. Self-contact is not modelled; the run stops when struts meet.".into(),
             format!("Flow curve: {}", law.flow.source),
         ];
-        finish(&mut o, &rig, &n);
+        let pushed = h.load.last().map_or(0.0, |p| p[0]);
+        let bodies = platen_bodies(rig.lo, rig.hi, axis);
+        finish(&mut o, &rig, &n, bodies, |s| {
+            let mut t = [0.0; 3];
+            t[axis] = -s * pushed;
+            vec![REST, shifted(t)]
+        });
         Ok(o)
     }
 }
@@ -745,6 +789,52 @@ mod tests {
             "{:?}",
             o.warnings
         );
+    }
+
+    fn small_bar(v: &mut Values) {
+        v.set("grip", 0.01);
+        v.set("most", 0.01);
+        v.set("detail", 0.0);
+    }
+
+    #[test]
+    fn statics_frames_ramp_to_the_result() {
+        let i = block([0.1, 0.02, 0.02], 20);
+        let o = go(&Tension, &i, small_bar).unwrap();
+        let v = o.view.unwrap();
+        assert_eq!(v.timeline, crate::Timeline::Ramp);
+        assert_eq!(v.frames.len(), crate::RAMP_FRAMES);
+        assert_eq!(v.frames[0].t, 0.0);
+        assert!(v.frames.windows(2).all(|w| w[1].t > w[0].t));
+        let last = v.frames.last().unwrap();
+        assert_eq!(last.t, 1.0);
+        // No copies: the player scales the view's own answer by t.
+        assert!(v
+            .frames
+            .iter()
+            .all(|f| f.displacement.is_empty() && f.values.is_none() && f.alive.is_none()));
+        assert!(v.displacement.iter().any(|d| *d != 0.0));
+        // Plastic stress does not grow in step with the load: the final layer is shown.
+        assert!(!v.linear_layer);
+        // Two grips; the far one moves along the bar with the ramp, the near one stays.
+        assert_eq!(v.bodies.len(), 2);
+        for f in v.frames.iter() {
+            assert_eq!(f.poses.len(), 2);
+            assert_eq!(f.poses[0], crate::REST);
+        }
+        let moved = last.poses[1][9];
+        assert!(moved > 0.0, "{moved}");
+        assert!(v.bodies.iter().all(|b| !b.tris.is_empty()));
+    }
+
+    #[test]
+    fn live_samples_match_final_curve() {
+        let i = block([0.1, 0.02, 0.02], 20);
+        let (o, seen) = crate::testing::go_live(&Tension, &i, small_bar);
+        let o = o.unwrap();
+        let got: Vec<[f64; 2]> = seen.iter().filter(|s| s.0 == 0).map(|s| s.1).collect();
+        assert!(got.len() > 3);
+        assert_eq!(got, o.curves[0].lines[0].1);
     }
 
     #[test]

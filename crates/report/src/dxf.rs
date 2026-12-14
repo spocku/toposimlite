@@ -1,4 +1,4 @@
-//! Outlines of a part cut by a plane, written as DXF (AutoCAD R12 text), in millimetres.
+//! Outlines of a part cut by a plane, written as DXF (release 12 text form), in millimetres.
 //! R12 is the version every CAD and laser-cutting program still reads.
 use std::collections::HashMap;
 use std::fmt::Write;

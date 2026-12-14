@@ -15,34 +15,6 @@ pub enum Tool {
     Load,
 }
 
-impl Tool {
-    pub const ALL: [(Tool, &'static str, &'static str); 7] = [
-        (Tool::Select, "Select", "Click to select, drag to move"),
-        (
-            Tool::Rect,
-            "Rectangle",
-            "Drag a corner to the opposite corner",
-        ),
-        (Tool::Circle, "Circle", "Drag from the middle outwards"),
-        (
-            Tool::Polygon,
-            "Polygon",
-            "Click the corners; click the first one or press Enter to close",
-        ),
-        (Tool::Brush, "Brush", "Drag to paint"),
-        (
-            Tool::Support,
-            "Support",
-            "Click a point, or drag along an edge or over an area",
-        ),
-        (
-            Tool::Load,
-            "Load",
-            "Click a point, or drag along an edge or over an area",
-        ),
-    ];
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     Shape(usize),
@@ -225,7 +197,9 @@ impl Sketch {
                 name: format!("Support {}", d.supports.len() + 1),
                 region,
                 fix: [true; 3],
+                kind: topo_core::design::SupportKind::Fixed,
                 faces: None,
+                picks: vec![],
             });
             self.selected = Some(Pick::Support(d.supports.len() - 1));
         } else {
@@ -235,6 +209,7 @@ impl Sketch {
                 kind: LoadKind::Force([0.0, -1000.0, 0.0]),
                 case: 0,
                 faces: None,
+                picks: vec![],
             });
             self.selected = Some(Pick::Load(d.loads.len() - 1));
         }
@@ -530,6 +505,10 @@ impl Sketch {
                 LoadKind::Torque(_) => {
                     p.circle_stroke(m, 14.0, Stroke::new(width, c));
                     p.text(m, Align2::CENTER_CENTER, "T", font.clone(), c);
+                }
+                LoadKind::Mass { .. } => {
+                    p.circle_filled(m, 6.0, c);
+                    p.text(m, Align2::LEFT_BOTTOM, " kg", font.clone(), c);
                 }
                 LoadKind::Spin { point, axis, .. } => {
                     let m = f.to([point[0], point[1]]);

@@ -4,9 +4,15 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Ui, Vec2};
 use topo_core::Units;
 use topo_tests::Curve;
 
-/// Round tick spacing for a span.
+/// Round tick spacing for a span, about five ticks.
+#[cfg(test)]
 fn step(span: f64) -> f64 {
-    let raw = span / 5.0;
+    step_n(span, 5.0)
+}
+
+/// Round tick spacing for a span, about `n` ticks.
+fn step_n(span: f64, n: f64) -> f64 {
+    let raw = span / n;
     let p = 10f64.powf(raw.log10().floor());
     let m = raw / p;
     p * if m < 1.5 {
@@ -36,8 +42,9 @@ fn short(v: f64) -> String {
     }
 }
 
-pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+/// A plot with a line across it at `cursor` along x (SI), such as the moment played back.
+pub fn plot_at(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2, cursor: Option<f64>) {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let p = ui.painter_at(rect);
     let font = FontId::proportional(t.text_size * 0.85);
     let (ink, dim) = (color(&t.text), color(&t.text_dim));
@@ -87,15 +94,55 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
             hi[a] = hi[a].max(q[a]);
         }
     }
-    let title = c.title.to_string();
-    p.text(
-        rect.left_top() + Vec2::new(6.0, 4.0),
-        Align2::LEFT_TOP,
-        title,
+    // Title and y axis cut short to the plot's width; the whole of both on hover.
+    let room = rect.width() - 12.0;
+    let (title, cut) = crate::fit::line(ui, &c.title, font.clone(), ink, room);
+    p.galley(rect.left_top() + Vec2::new(6.0, 4.0), title, ink);
+    let axis = |name: &str, unit: &str| {
+        if unit.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} ({unit})")
+        }
+    };
+    let y_name = axis(&c.y.label, uy);
+    // Line names sit at the right of the y axis row, outside the plotted area, so a line
+    // never runs through them. With one line its name is the y axis already.
+    let names: Vec<(usize, std::sync::Arc<egui::Galley>)> = if c.lines.len() > 1 {
+        c.lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                (
+                    i,
+                    ui.painter().layout_no_wrap(l.0.clone(), font.clone(), ink),
+                )
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let names_w: f32 = names.iter().map(|(_, g)| g.size().x + 30.0).sum();
+    let (y_galley, y_cut) = crate::fit::line(
+        ui,
+        &y_name,
         font.clone(),
-        ink,
+        dim,
+        room - names_w.min(room * 0.6),
     );
+    let y_w = y_galley.size().x;
+    p.galley(rect.left_top() + Vec2::new(6.0, 22.0), y_galley, dim);
+    if cut || y_cut {
+        resp.on_hover_text(format!("{}\n{y_name}", c.title));
+    }
     if !lo[0].is_finite() {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Waiting for the first points...",
+            font.clone(),
+            dim,
+        );
         return;
     }
     for a in 0..2 {
@@ -120,7 +167,17 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
     };
     let grid = Stroke::new(1.0, dim.gamma_multiply(0.25));
     for a in 0..2 {
-        let s = if c.log[a] { 1.0 } else { step(hi[a] - lo[a]) };
+        // A narrow plot gets fewer ticks along x, so their labels never run together.
+        let room = if a == 0 {
+            (area.width() / 64.0).clamp(2.0, 5.0) as f64
+        } else {
+            (area.height() / 26.0).clamp(2.0, 5.0) as f64
+        };
+        let s = if c.log[a] {
+            1.0
+        } else {
+            step_n(hi[a] - lo[a], room)
+        };
         let mut v = (lo[a] / s).ceil() * s;
         while v <= hi[a] + 1e-9 * s {
             let label = if c.log[a] {
@@ -158,25 +215,10 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
             v += s;
         }
     }
-    let axis = |name: &str, unit: &str| {
-        if unit.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{name} ({unit})")
-        }
-    };
     p.text(
         Pos2::new(area.center().x, rect.bottom() - 2.0),
         Align2::CENTER_BOTTOM,
         axis(&c.x.label, ux),
-        font.clone(),
-        dim,
-    );
-    // Under the title rather than beside it, so the two never run into each other.
-    p.text(
-        Pos2::new(rect.left() + 6.0, rect.top() + 22.0),
-        Align2::LEFT_TOP,
-        axis(&c.y.label, uy),
         font.clone(),
         dim,
     );
@@ -193,21 +235,31 @@ pub fn plot(ui: &mut Ui, c: &Curve, units: Units, t: &Theme, size: Vec2) {
         let c32 = colours[i % colours.len()];
         let path: Vec<Pos2> = line.iter().map(|q| to(*q)).collect();
         p.add(egui::Shape::line(path, Stroke::new(2.0, c32)));
-        let y = area.top() + 4.0 + 15.0 * i as f32;
+    }
+    // Right to left from the plot's right edge, as many names as fit beside the y axis.
+    let mut x = rect.right() - 8.0;
+    for (i, g) in names.iter().rev() {
+        let w = g.size().x + 22.0;
+        if x - w < rect.left() + 6.0 + y_w + 12.0 {
+            break;
+        }
+        x -= w;
+        let y = rect.top() + 22.0 + g.size().y / 2.0;
         p.line_segment(
-            [
-                Pos2::new(area.left() + 8.0, y + 6.0),
-                Pos2::new(area.left() + 24.0, y + 6.0),
-            ],
-            Stroke::new(2.0, c32),
+            [Pos2::new(x, y), Pos2::new(x + 16.0, y)],
+            Stroke::new(2.0, colours[*i % colours.len()]),
         );
-        p.text(
-            Pos2::new(area.left() + 28.0, y),
-            Align2::LEFT_TOP,
-            &c.lines[i].0,
-            font.clone(),
-            ink,
-        );
+        p.galley(Pos2::new(x + 20.0, rect.top() + 22.0), g.clone(), ink);
+        x -= 10.0;
+    }
+    if let Some(x) = cursor.filter(|_| !c.log[0]) {
+        let x = to([x / kx, lo[1]]).x;
+        if (area.left()..=area.right()).contains(&x) {
+            p.line_segment(
+                [Pos2::new(x, area.top()), Pos2::new(x, area.bottom())],
+                Stroke::new(1.5, color(&t.accent)),
+            );
+        }
     }
     for (name, q) in &marks {
         let at = to(*q);
@@ -237,6 +289,7 @@ mod tests {
         assert_eq!(step(10.0), 2.0);
         assert_eq!(step(0.37), 0.05);
         assert_eq!(step(1234.0), 200.0);
+        assert_eq!(step_n(2.5, 2.5), 1.0);
         assert_eq!(short(0.25), "0.250");
         assert_eq!(short(250.0), "250");
         assert_eq!(short(1.5e6), "1.5e6");
