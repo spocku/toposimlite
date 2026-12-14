@@ -6,12 +6,25 @@ use crate::{recent, App};
 use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, RichText, Sense, Ui, Vec2};
 use topo_core::Design;
 
-/// Every ready-made example: the drawn ones, then the parts made from a feature tree.
-pub fn examples() -> Vec<Design> {
+/// Names of every ready-made example: the drawn ones, then the parts made from a feature
+/// tree. Worked out once; listing them every frame builds nothing.
+pub fn example_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        Design::examples()
+            .into_iter()
+            .map(|d| d.name)
+            .chain(topo_cad::examples::NAMES.iter().map(|n| n.to_string()))
+            .collect()
+    })
+}
+
+/// The example called `name`, made when asked for (a model part is built then).
+pub fn example(name: &str) -> Option<Design> {
     Design::examples()
         .into_iter()
-        .chain(topo_cad::examples())
-        .collect()
+        .find(|d| d.name == name)
+        .or_else(|| topo_cad::example(name))
 }
 
 /// What a recent-work card asks for.
@@ -121,13 +134,14 @@ impl App {
         ui.add_space(14.0);
         ui.label(RichText::new("Examples").strong().color(ink.dim));
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-            for d in examples() {
-                let name = d.name.clone();
+            for name in example_names() {
                 let r = ui
-                    .selectable_label(false, &name)
+                    .selectable_label(false, name)
                     .on_hover_text(format!("Open the example \"{name}\""));
                 if r.clicked() {
-                    self.load(d);
+                    if let Some(d) = example(name) {
+                        self.load(d);
+                    }
                 }
             }
         });
@@ -354,19 +368,44 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::{example, example_names};
+
     #[test]
     fn examples_list_has_drawn_and_model_parts() {
-        let all = super::examples();
-        let names: Vec<&str> = all.iter().map(|d| d.name.as_str()).collect();
+        let names = example_names();
         for want in ["Bracket with holes", "Flanged shaft", "Shelled box"] {
-            assert!(names.contains(&want), "{want} missing from {names:?}");
+            assert!(
+                names.iter().any(|n| n == want),
+                "{want} missing from {names:?}"
+            );
         }
         assert_eq!(
-            all.len(),
-            topo_core::Design::examples().len() + topo_cad::examples().len()
+            names.len(),
+            topo_core::Design::examples().len() + topo_cad::examples::NAMES.len()
         );
-        // Opening a model example shows its part: the model and its built solid are there.
-        let shaft = all.iter().find(|d| d.name == "Flanged shaft").unwrap();
+        // Each name opens its example; a model part comes with its model and built solid.
+        for n in names {
+            let d = example(n).unwrap_or_else(|| panic!("{n} does not open"));
+            assert_eq!(&d.name, n);
+        }
+        let shaft = example("Flanged shaft").unwrap();
         assert!(shaft.cad.is_some() && shaft.solids.iter().any(|s| s.from_model));
+        assert!(example("No such part").is_none());
+    }
+
+    #[test]
+    fn listing_examples_builds_nothing() {
+        // The home screen and the Examples menu list them every frame. A model rebuild takes
+        // about 0.15 s, so a thousand listings far under that build nothing.
+        let _ = example_names();
+        let t = std::time::Instant::now();
+        let mut count = 0;
+        for _ in 0..1000 {
+            count += example_names().len();
+        }
+        assert_eq!(count, 1000 * example_names().len());
+        assert!(t.elapsed().as_secs_f64() < 0.01, "{:?}", t.elapsed());
+        // The same list each time: worked out once.
+        assert!(std::ptr::eq(example_names(), example_names()));
     }
 }

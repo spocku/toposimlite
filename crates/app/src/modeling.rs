@@ -570,8 +570,11 @@ pub struct Modeler {
     serial: u64,
     /// The number of the build last put into the design.
     applied: u64,
-    /// The design came from a file or the undo list with its solid already built.
-    pub fresh: bool,
+    /// The design was opened with its solid already built; its model's first submission is
+    /// not sent yet.
+    opened: bool,
+    /// The number of that first submission: its build is checked against the saved solid.
+    fresh: Option<u64>,
     pub selected: Option<Sel>,
     pub pick: Option<PickFor>,
     pub hover: Option<Hover>,
@@ -590,7 +593,8 @@ impl Modeler {
             submitted: None,
             serial: 0,
             applied: 0,
-            fresh: false,
+            opened: false,
+            fresh: None,
             selected: None,
             pick: None,
             hover: None,
@@ -617,7 +621,8 @@ impl Modeler {
     /// model is built again. `built` says the design already holds its model's solid.
     pub fn reset(&mut self, built: bool) {
         self.submitted = None;
-        self.fresh = built;
+        self.opened = built;
+        self.fresh = None;
         self.editor = None;
         self.pick = None;
         self.hover = None;
@@ -628,9 +633,10 @@ impl Modeler {
     }
 
     /// Sends a changed model to be rebuilt and puts each finished build into the design.
-    /// True when a build arrived that only the view needs (its edges): the first build of a
-    /// part opened with its solid already made. The design and its revision are left alone,
-    /// so results asked for meanwhile are kept.
+    /// True when a build arrived that only the view needs (its edges): the build of the model
+    /// as it was opened, when it matches the solid saved with it. The design and its revision
+    /// are then left alone, so results asked for meanwhile are kept. A build that differs from
+    /// the saved solid (an old or edited file), or of a model edited since, is applied.
     pub fn follow(&mut self, doc: &mut Doc, out: &mut Option<Arc<Built>>) -> bool {
         let Some(model) = doc.design.cad.as_ref() else {
             *out = None;
@@ -644,27 +650,57 @@ impl Modeler {
             let n = self.serial;
             self.rebuilder.submit(n, model.clone());
             self.submitted = Some((n, model.clone()));
+            if std::mem::take(&mut self.opened) {
+                self.fresh = Some(n);
+            }
         }
         let want = self.submitted.as_ref().map(|s| s.0);
         if let Some((n, built)) = self.rebuilder.latest() {
             if Some(n) == want && n != self.applied {
                 self.applied = n;
                 *out = Some(built.clone());
-                if self.fresh {
-                    // A saved part already holds this mesh; only the scene needs the edges.
-                    self.fresh = false;
+                let as_opened = self.fresh.take() == Some(n);
+                let mut after = doc.design.clone();
+                apply(&mut after, &built);
+                if as_opened && same_solid(&doc.design, &after) {
+                    // The saved solid is this build; only the scene needs the edges.
                     return true;
-                } else {
-                    let before = doc.design.clone();
-                    apply(&mut doc.design, &built);
-                    if doc.design != before {
-                        doc.revision += 1;
-                    }
+                }
+                if after != doc.design {
+                    doc.design = after;
+                    doc.revision += 1;
                 }
             }
         }
         false
     }
+}
+
+/// Whether two designs hold the same model solid and box, to the 32-bit precision project
+/// files keep triangles in.
+fn same_solid(a: &Design, b: &Design) -> bool {
+    let tol = 1e-6
+        * a.size
+            .iter()
+            .chain(&b.size)
+            .fold(0.0f64, |m, v| m.max(v.abs()));
+    let near = |x: &[f64; 3], y: &[f64; 3]| (0..3).all(|k| (x[k] - y[k]).abs() <= tol);
+    a.solids.len() == b.solids.len()
+        && near(&a.size, &b.size)
+        && near(&a.model_offset, &b.model_offset)
+        && a.solids.iter().zip(&b.solids).all(|(s, t)| {
+            s.from_model == t.from_model
+                && s.role == t.role
+                && if s.from_model {
+                    let (p, q) = (s.part.triangles(), t.part.triangles());
+                    p.len() == q.len()
+                        && p.iter()
+                            .zip(q)
+                            .all(|(u, v)| (0..3).all(|k| near(&u[k], &v[k])))
+                } else {
+                    s.part == t.part
+                }
+        })
 }
 
 /// Labels of an index list, for forms.
@@ -2743,6 +2779,83 @@ mod tests {
             assert!(t.elapsed().as_secs() < 30, "the edit was not built");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Follows until a build of the current model is in, saying whether any was view-only.
+    fn follow_until_built(m: &mut Modeler, doc: &mut Doc, out: &mut Option<Arc<Built>>) -> bool {
+        let t = std::time::Instant::now();
+        let mut view_only = false;
+        loop {
+            view_only |= m.follow(doc, out);
+            if out.is_some() && !m.busy() {
+                return view_only;
+            }
+            assert!(t.elapsed().as_secs() < 30, "no build");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn model_depth(d: &Design) -> f64 {
+        let s = d.solids.iter().find(|s| s.from_model).unwrap();
+        let (lo, hi) = topo_core::mesh::bounds(s.part.triangles());
+        hi[2] - lo[2]
+    }
+
+    #[test]
+    fn a_reopened_file_is_view_only() {
+        // Saved triangles come back as 32-bit numbers: still the same solid.
+        let d = topo_cad::examples().remove(0);
+        let reopened = Design::from_json(&d.to_json()).unwrap();
+        let mut m = Modeler::new(|| {});
+        let mut doc = Doc::new(reopened);
+        m.reset(true);
+        let (design, revision) = (doc.design.clone(), doc.revision);
+        let mut out = None;
+        assert!(follow_until_built(&mut m, &mut doc, &mut out));
+        assert_eq!(doc.revision, revision);
+        assert_eq!(doc.design, design);
+    }
+
+    #[test]
+    fn an_edit_before_the_first_build_is_not_lost() {
+        let d = topo_cad::examples().remove(0);
+        let mut m = Modeler::new(|| {});
+        let mut doc = Doc::new(d);
+        m.reset(true);
+        let revision = doc.revision;
+        let mut out = None;
+        // The opened model is sent; before its build lands the user changes the depth.
+        assert!(!m.follow(&mut doc, &mut out));
+        if let Some(Feature::Extrude { depth, .. }) =
+            doc.design.cad.as_mut().map(|c| &mut c.features[1].feature)
+        {
+            *depth = 0.045;
+        }
+        assert!(!follow_until_built(&mut m, &mut doc, &mut out));
+        assert_ne!(doc.revision, revision, "the edit reached the design");
+        assert!((model_depth(&doc.design) - 0.045).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_saved_solid_that_does_not_match_its_model_is_replaced() {
+        // A file whose solid is not what its model builds (old or edited by hand).
+        let mut d = topo_cad::examples().remove(0);
+        let i = d.solids.iter().position(|s| s.from_model).unwrap();
+        let squashed: Vec<_> = d.solids[i]
+            .part
+            .triangles()
+            .iter()
+            .map(|t| t.map(|p| [p[0], p[1], p[2] * 0.5]))
+            .collect();
+        d.solids[i].part = topo_core::mesh::Part::new(d.name.clone(), squashed);
+        let mut m = Modeler::new(|| {});
+        let mut doc = Doc::new(d);
+        m.reset(true);
+        let revision = doc.revision;
+        let mut out = None;
+        assert!(!follow_until_built(&mut m, &mut doc, &mut out));
+        assert_ne!(doc.revision, revision);
+        assert!((model_depth(&doc.design) - 0.03).abs() < 1e-3);
     }
 
     #[test]

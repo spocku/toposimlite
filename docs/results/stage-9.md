@@ -46,43 +46,59 @@ The examples' volumes are within 0.2 % of the values worked out by hand from the
 `toposimlite --shots <folder> --walk workbench` opens the home screen, starts a part, sketches a
 60 x 40 mm rectangle, extrudes it 20 mm, fillets a side edge, fixes the left face, pushes on the
 back face along its top edge turned 30 degrees into the face (800 N), analyses it, opens the
-Bracket with holes example and analyses it, runs Charpy on the 3D cantilever in aluminium 6061-T6
-and holds the playback at the striker's highest force, optimizes with the live graph showing,
-and ends on the Report tab. In the final run every step saved its picture and none timed out.
+Bracket with holes example and presses Analyze at once, runs Charpy on the 3D cantilever in
+aluminium 6061-T6 and holds the playback at the striker's highest force, optimizes with the live
+graph showing, and ends on the Report tab.
 
-Frame times from the walk's own log (time between frames, half a second after each step
-starts). The walk was run four times; the pictures are from run 3. Run 4 was made after the
-rebuild fix, with the window on the laptop screen.
+The walk was run six times on 14 December. Runs 1 to 4 were made before the fixes below and
+their numbers are not kept here. Runs 5 and 6 are the release build as committed, with the
+window on the laptop screen (`--at -1900 20`); the pictures are from run 5. In both, every step
+saved its picture and none timed out.
+
+Frame times from the walk's own log (time between frames, from half a second after each step
+starts):
 
 | Run | Idle frames, median / 99 % / worst | Solving frames, median / 99 % / worst |
 |---|---|---|
-| 1 | 6.07 / 9.80 / 628 ms (68 777 frames) | 5.98 / 8.10 / 865 ms (3 539 frames) |
-| 2 | 6.07 / 10.55 / 591 ms (2 988 frames) | 5.96 / 8.08 / 329 ms (3 731 frames) |
-| 3 | 12.00 / 15.30 / 555 ms (1 846 frames) | 11.31 / 14.96 / 319 ms (2 324 frames) |
-| 4 | 6.07 / 9.52 / 594 ms (2 989 frames) | 5.97 / 8.17 / 876 ms (3 710 frames) |
+| 5 | 6.06 / 8.58 / 35.4 ms (3 383 frames) | 5.97 / 8.19 / 527 ms (3 607 frames) |
+| 6 | 6.06 / 7.06 / 35.3 ms (3 450 frames) | 5.97 / 8.15 / 509 ms (3 551 frames) |
 
-- Run 1 counts 65 000 extra idle frames because the bracket step waited until its time limit
-  (the result was cleared by the first rebuild; see below). Run 3's medians are about twice runs 1 and 2's; its window opened at a different
-  size and scale (1280 x 800 pictures instead of 1602 x 1002), so it was most likely on a
-  different screen with a slower refresh. The processor time per frame was 0.7-2.3 ms median
-  in every step of every run.
-- The worst frames come from the first step (the home screen, 5 frames of 540-590 ms while the
-  window, fonts and graphics start) and from opening the bracket example (one frame of
-  510-876 ms). Every other step's worst frame was under 35 ms.
-- Charpy ran in 15.6-16.8 s; absorbed energy 26.2 J, 31.5 J on the coarser mesh (16.8 %
-  change), unexplained energy 3.0 %, valid. The GPU was not shared during these runs.
-- Analysis of the bracket example (80 cells): one solve of 1.56-1.82 s; peak von Mises
-  40.4 MPa under 500 N, safety factor 6.19 against the A36 yield strength. These are stresses
-  on cubes, marked PRELIMINARY in the app; Verify was not run in the walk.
+| Step (runs 5 / 6) | Median | Worst |
+|---|---|---|
+| Home screen | 6.07 / 6.07 ms | 7.0 / 7.0 ms |
+| Sketch, extrude, fillet, fixture, force at an angle | 6.04-6.07 ms | 7.0-12.0 ms |
+| Analysis of the drawn part | 6.06 / 6.05 ms | 33.5 / 33.7 ms |
+| Opening and analysing the bracket example | 6.07 / 6.06 ms | 527 / 509 ms |
+| Charpy playback | 5.96 / 5.96 ms | 8.7 / 10.5 ms |
+| Optimization with the live graph | 5.99 / 5.95 ms | 8.7 / 8.3 ms |
+| Report tab | 6.00 / 6.01 ms | 25.6 / 26.7 ms |
+
+- The one long frame is the click that opens the bracket and starts its analysis. Run 6
+  timed it: making the example (its model rebuilt once) took 176 ms and starting Analyze took
+  331 ms, both on the interface thread. Every other frame of both runs was under 36 ms.
+- Charpy ran in 15.5 s in both runs; absorbed energy 26.2 J, 31.5 J on the coarser mesh
+  (16.8 % change), unexplained energy 3.0 %, valid. llama-server was not running when checked.
+- Analysis of the bracket example (80 cells): one solve of 1.72 s (run 5) and 1.67 s (run 6);
+  peak von Mises 40.4 MPa under 500 N, safety factor 6.19 against the A36 yield strength.
+  These are stresses on cubes, marked PRELIMINARY in the app; Verify was not run in the walk.
 
 ## Found and fixed in this task
 
+- The home screen and the Examples menu used to build all three model examples on every
+  frame they were shown (about half a second a frame: the home screen's 540-630 ms frames in
+  the first walks). They now list names worked out once and build an example only when it is
+  clicked. Test `listing_examples_builds_nothing`; the home screen's frames went from a median of
+  538-571 ms (runs 1-4) to 6.07 ms, with a worst of 7.0 ms.
 - Opening a project with a model rebuilds it, and that first rebuild used to count as a change
   to the design, so a result asked for before it finished was cleared ("The design changed, so
-  the old results were cleared"). The first rebuild of a part opened with its solid already
-  made now only refreshes the view; the design and its revision stay as they were. The test
-  `opening_a_built_part_keeps_its_revision` checks it, and the walk's bracket step now presses
-  Analyze the moment the example opens (run 4 below: the result was kept).
+  the old results were cleared"). Now only the build of the model as it was opened is checked
+  against the saved solid: when they match (to the 32-bit precision files keep) it only
+  refreshes the view and the design and its revision stay; when they differ (an old or
+  hand-edited file) the new solid is put in. An edit made before that build lands is built and
+  applied as usual. Tests `opening_a_built_part_keeps_its_revision`,
+  `a_reopened_file_is_view_only`, `an_edit_before_the_first_build_is_not_lost` and
+  `a_saved_solid_that_does_not_match_its_model_is_replaced`; in the walk the result asked for
+  at once was kept.
 - A study's picture is taken from the 3D view without its tools for three frames; the walk now
   waits for it, so its pictures keep the legend and the view tools.
 

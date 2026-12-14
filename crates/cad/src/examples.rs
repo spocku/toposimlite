@@ -251,9 +251,22 @@ fn shelled_box() -> Design {
     )
 }
 
+/// Names of the ready-made parts, in order. Listing them builds nothing.
+pub const NAMES: [&str; 3] = ["Bracket with holes", "Flanged shaft", "Shelled box"];
+
+/// The ready-made part called `name`, built (each takes a rebuild of about a sixth of a second).
+pub fn example(name: &str) -> Option<Design> {
+    match NAMES.iter().position(|n| *n == name)? {
+        0 => Some(bracket()),
+        1 => Some(flanged_shaft()),
+        _ => Some(shelled_box()),
+    }
+}
+
 /// The ready-made parts made from a feature tree: a bracket, a flanged shaft and a box.
+/// Builds all three; to list them, use [`NAMES`].
 pub fn examples() -> Vec<Design> {
-    vec![bracket(), flanged_shaft(), shelled_box()]
+    NAMES.iter().filter_map(|n| example(n)).collect()
 }
 
 #[cfg(test)]
@@ -315,5 +328,8 @@ mod tests {
             );
             assert!(d.history.is_empty() && !d.supports.is_empty() && !d.loads.is_empty());
         }
+        let names: Vec<String> = examples().into_iter().map(|d| d.name).collect();
+        assert_eq!(names, NAMES);
+        assert!(example("No such part").is_none());
     }
 }

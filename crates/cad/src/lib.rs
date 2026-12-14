@@ -9,7 +9,7 @@ pub mod profile;
 pub mod sketch;
 
 pub use build::{apply, edge_near, rebuild, rebuild_upto, Built};
-pub use examples::examples;
+pub use examples::{example, examples};
 pub use profile::{path, profile, Profile};
 pub use sketch::{
     drag, mirror, offset, pattern_circular, pattern_linear, sketch_fillet, solve, trim, Status,

@@ -1045,19 +1045,26 @@ impl App {
                 "wb-example" => {
                     // A ready-made part from the feature tree, analysed as it opens.
                     self.close_properties(crate::shell::FormResult::Ok);
-                    match crate::home::examples()
-                        .into_iter()
-                        .find(|d| d.name == "Bracket with holes")
-                    {
+                    let t = Instant::now();
+                    let made = crate::home::example("Bracket with holes");
+                    let built = t.elapsed().as_secs_f64() * 1e3;
+                    match made {
                         Some(d) => self.load(d),
                         None => s.notes.push("wb-example: no bracket example".into()),
                     }
+                    let loaded = t.elapsed().as_secs_f64() * 1e3 - built;
                     self.show_tab(Tab::Model);
                     self.camera
                         .look(crate::viewtools::ISO.0, crate::viewtools::ISO.1);
                     // Asked for at once, before the part's first build: the result must stay.
+                    let t = Instant::now();
                     self.do_action(ctx, Action::Analyze);
                     self.options.mode = Mode::VonMises;
+                    s.notes.push(format!(
+                        "wb-example: made in {built:.0} ms, opened in {loaded:.0} ms, \
+                         Analyze started in {:.0} ms",
+                        t.elapsed().as_secs_f64() * 1e3
+                    ));
                 }
                 "wb-report" => self.set_ribbon(crate::shell::Ribbon::Report),
                 "7-drawn-bar" => {
